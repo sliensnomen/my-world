@@ -89,3 +89,5 @@
 | [docs/设计路线/superpowers/specs/2026-10-28-documentation-governance-design.md](设计路线/superpowers/specs/2026-10-28-documentation-governance-design.md) | 设计路线 | 现行 | 本轮文档治理的已确认设计规格 | 已实施，后续文档政策变化时同步 |
 | [docs/设计路线/superpowers/plans/2026-10-28-documentation-governance.md](设计路线/superpowers/plans/2026-10-28-documentation-governance.md) | 设计路线 | 历史 | 本轮文档治理的逐步实施计划 | 已执行，保留红绿验证与验收记录 |
 | [docs/设计路线/superpowers/plans/2026-11-04-conclusion-assertions.md](设计路线/superpowers/plans/2026-11-04-conclusion-assertions.md) | 设计路线 | 历史 | 结论断言与干净所有权模型（B 方案）的分期实施计划（已完成） | 执行时逐项勾选，完成后转为历史；对应 GitHub issue #10 的后续部分 |
+| [docs/设计路线/superpowers/specs/2026-12-05-unified-world-design.md](设计路线/superpowers/specs/2026-12-05-unified-world-design.md) | 设计路线 | 草案 | canonlint/classlint 统一世界、双视图、Registry、迁移与写事务设计 | 40 项方案拍板已完成；书面审阅、范围或接口决策变化时同步 |
+| [docs/设计路线/superpowers/plans/2026-12-05-unified-world.md](设计路线/superpowers/plans/2026-12-05-unified-world.md) | 设计路线 | 草案 | 统一世界的 17 项逐测试、逐提交实施计划 | 规格已通过；任务接口、验收或执行方式变化时同步 |
