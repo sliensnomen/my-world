@@ -5,7 +5,7 @@
 | 文件 | 管什么 |
 |---|---|
 | `store/contract.py` | **契约的唯一读取口**：读 `world.schema.json`、校验结构、算指纹、兼容模式（见下） |
-| `store/parse.py` | **读卡代码的唯一一份**：id 语法、frontmatter 切分、契约词表、关系名归一化、`Relation`/`RawEntry` |
+| `store/parse.py` | **读卡代码的唯一一份**：id 语法、`frontmatter`（卡头）切分、契约词表、关系名归一化、`Relation`/`RawEntry` |
 | `store/model.py` | 条目模型（`Entry`）、字段表、从 `RawEntry` 长成 `Entry`（挂上 `edges` 视图） |
 | `store/policy.py` | **判定口径**：各引擎的 `JudgmentPolicy` 显式常量（depends_on 注解严格度、近失换名建边） |
 | `store/layout.py` | 目录布局（`ENTRY_DIRS`/`SKIP_DIRS`/`TYPE_DIRS`）、扫描与 id 索引 |
@@ -54,10 +54,10 @@
 ### 改完必须跑的命令
 
 ```sh
-python3 tests/run_tests.py            # 15 种快照跑法 + 意图断言，共 75 项检查
+python3 tests/run_tests.py            # 19 种快照跑法 + 意图断言，共 112 项检查
 python3 tests/test_schema.py          # 契约与代码常量不漂移（12 项）
-python3 tests/test_store.py           # 存储层边界，包括本文件的规矩（30 项）
-python3 tests/test_serve.py           # 接口与前端数据合同（35 项）
+python3 tests/test_store.py           # 存储层边界，包括本文件的规矩（33 项）
+python3 tests/test_serve.py           # 接口与前端数据合同（33 项）
 python3 tests/test_docs.py            # 文档数字、链接与总索引（15 项）
 python3 classlint/tests/run_tests.py  # classlint 的 31 个夹具世界
 ```
