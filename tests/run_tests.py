@@ -46,6 +46,10 @@ CASES: list[tuple[str, list[str]]] = [
     ("world-middle-earth", ["tests/world-middle-earth"]),
     ("world-econ", ["tests/world-econ"]),
     ("world-econ+pack-econ", ["tests/world-econ", "--pack", "econ"]),
+    # 1.4 econ 食物链（协议 1.34）：缺口 warning 与 import/justification 放行一起钉住。
+    # 默认 exit=0、--strict exit=1，证明 CA603 缺口确实是 warning。
+    ("world-econ-food+pack-econ", ["tests/world-econ-food", "--pack", "econ"]),
+    ("world-econ-food+pack-econ+strict", ["tests/world-econ-food", "--pack", "econ", "--strict"]),
     ("world-crash", ["tests/world-crash"]),
     # CA504 只能靠 --impact 触发；这是它的第一条覆盖。
     # 钉住的是「报告行长什么样」与「它仍然是 exit=0」。
@@ -59,6 +63,10 @@ CASES: list[tuple[str, list[str]]] = [
     ("world-ledger+ledger", ["ledger", "tests/world-ledger"]),
     # 真实作品的流水：冰火世界补了期初与 9 笔账，ledger 输出是 dogfood 的验收物
     ("world-westeros+ledger", ["ledger", "tests/world-westeros"]),
+    # 1.4 事件优先（协议 1.33）：未被事件引用的实体卡报 CA721（warning）。
+    # 默认 exit=0 与 --strict exit=1 一起钉住「warning 是真的 warning」。
+    ("world-event-first", ["tests/world-event-first"]),
+    ("world-event-first+strict", ["tests/world-event-first", "--strict"]),
 ]
 
 # 崩溃守卫的意图断言：(说明, 规则编号, 必须出现在同一条发现里的条目路径)
@@ -616,6 +624,8 @@ def check_econ_figures_are_shape_checked() -> list[str]:
          "不是有限数字"),
         ("value 是 inf", "figures:\n  grain:\n    value: .inf\n    unit: 石\n",
          "不是有限数字"),
+        ("value 超出浮点范围", "figures:\n  grain:\n    value: " + "9" * 400
+         + "\n    unit: 石\n", "不是有限数字"),
         ("value 为负", "figures:\n  grain:\n    value: -5\n    unit: 石\n",
          "不能为负"),
         ("零人口有军队", "figures:\n  population:\n    value: 0\n    unit: 人\n"
@@ -625,7 +635,9 @@ def check_econ_figures_are_shape_checked() -> list[str]:
     for label, extra, want in cases:
         tmp, world = _temp_world("canonlint-econ-", {"a-node": _card("a-node", extra)})
         with tmp:
-            _, out, _ = _judge(world, "--pack", "econ")
+            _, out, err = _judge(world, "--pack", "econ")
+            if err:
+                problems.append(f"{label}：CA601 把 traceback 写到了 stderr：\n{err.strip()}")
             rule = "CA602" if want == "零人口不可能供养军队" else "CA601"
             if rule not in out or want not in out:
                 problems.append(f"{label}：应当报 {rule}（含「{want}」）\n{out.strip()}")
@@ -636,6 +648,104 @@ def check_econ_figures_are_shape_checked() -> list[str]:
         _, out, _ = _judge(world, "--pack", "econ")
         if "CA601" in out:
             problems.append(f"合法的 figures 不该报 CA601：{out.strip()}")
+    return problems
+
+
+def check_econ_food_chain() -> list[str]:
+    """1.4 econ 食物链（CA603）：缺口只报告、不写回卡；import/justification 放行。
+
+    世界根 `econ.yaml` 给一组 `food_per_person_day`，卡上 `figures.population` ×
+    该比例得需求，`grain_supply`（可加 `grain_import`）低于需求时 warning。
+    配置本身坏（缺 params / value / unit）是 error，不再推缺口。
+    """
+    problems = []
+    config = (
+        "params:\n"
+        "  food_per_person_day:\n"
+        "    value: 0.6\n"
+        "    unit: kg_grain/person/day\n"
+    )
+
+    def run(entries: dict[str, str], conf: str | None = config) -> str:
+        tmp, world = _temp_world("canonlint-econ-food-", entries)
+        with tmp:
+            if conf is not None:
+                (world / "econ.yaml").write_text(conf, encoding="utf-8")
+            _code, out, err = _judge(world, "--pack", "econ")
+            if err:
+                problems.append(f"CA603 断言世界 traceback：\n{err}")
+            return out
+
+    def figs(pop: int, supply: int, extra: str = "",
+             supply_extra: str = "") -> str:
+        return ("figures:\n"
+                f"  population: {{value: {pop}, unit: persons}}\n"
+                f"  grain_supply: {{value: {supply}, unit: kg_grain/day"
+                f"{supply_extra}}}\n"
+                f"{extra}")
+
+    def has603(out: str, word: str = "食物缺口") -> bool:
+        return any("[CA603]" in ln and word in ln for ln in out.splitlines())
+
+    # 1) 1000 人 × 0.6 = 600 > 500：缺口 warning
+    out = run({"a": _card("a", figs(1000, 500))})
+    if not has603(out):
+        problems.append(f"人口 1000、粮 500 应报 CA603 食物缺口：\n{out}")
+    if "[CA603] error" in out:
+        problems.append(f"食物缺口应是 warning，不是 error：\n{out}")
+
+    # 2) 700 粮足够：不报
+    out = run({"a": _card("a", figs(1000, 700))})
+    if "CA603" in out:
+        problems.append(f"粮 700 足够（需求 600），不应报 CA603：\n{out}")
+
+    # 3) grain_import 补足 100：不报
+    out = run({"a": _card("a", figs(
+        1000, 500, "  grain_import: {value: 100, unit: kg_grain/day}\n"))})
+    if "CA603" in out:
+        problems.append(f"grain_import 100 补足后不应报 CA603：\n{out}")
+
+    # 4) justification 放行（偏差合法化）
+    out = run({"a": _card("a", figs(
+        1000, 500, supply_extra=", justification: \"海运未到，账上先记缺口\""))})
+    if "CA603" in out:
+        problems.append(f"带 justification 的缺口不应报 CA603：\n{out}")
+
+    # 5) 无 econ.yaml：整条规则沉默
+    out = run({"a": _card("a", figs(1000, 0))}, conf=None)
+    if "CA603" in out:
+        problems.append(f"没有 econ.yaml 时 CA603 应沉默：\n{out}")
+
+    # 6) grain_import 形状坏：CA601 负责，CA603 不得把它当成 0 伪造缺口
+    out = run({"a": _card("a", figs(
+        1000, 500, "  grain_import: {value: nope, unit: kg_grain/day}\n"))})
+    if "CA601" not in out:
+        problems.append(f"坏的 grain_import 应报 CA601：\n{out}")
+    if "CA603" in out:
+        problems.append(f"坏的 grain_import 不该再伪造 CA603 缺口：\n{out}")
+
+    # 7) 配置错误分支：每条都必须是 CA603 error，且不再推缺口
+    bad_configs = [
+        ("缺 params", "food_per_person_day:\n  value: 0.6\n  unit: kg\n", "params"),
+        ("params 不是映射", "params: 1\n", "params"),
+        ("缺 food_per_person_day", "params: {}\n", "food_per_person_day"),
+        ("value 非数字", config.replace("value: 0.6", "value: nope"), "有限正数"),
+        ("value 为 0", config.replace("value: 0.6", "value: 0"), "有限正数"),
+        ("value 为负", config.replace("value: 0.6", "value: -0.6"), "有限正数"),
+        ("value 是 bool", config.replace("value: 0.6", "value: true"), "有限正数"),
+        ("value 溢出", config.replace("value: 0.6", "value: " + "9" * 400), "有限正数"),
+        ("unit 非字符串", config.replace("unit: kg_grain/person/day", "unit: 1"),
+         "非空字符串"),
+        ("unit 为空", config.replace("unit: kg_grain/person/day", "unit: \"\""),
+         "非空字符串"),
+        ("YAML 解析失败", "params: [\n", "解析失败"),
+    ]
+    for label, conf, want in bad_configs:
+        out = run({"a": _card("a", figs(1000, 0))}, conf=conf)
+        if not has603(out, "econ.yaml") or not has603(out, want):
+            problems.append(f"{label}：应报 CA603 error（含 econ.yaml/{want}）：\n{out}")
+        if has603(out):
+            problems.append(f"{label}：配置坏了不该继续推食物缺口：\n{out}")
     return problems
 
 
@@ -3009,6 +3119,131 @@ def check_self_transfer_is_reported() -> list[str]:
     return problems
 
 
+def check_event_first_unreferenced_entities() -> list[str]:
+    """1.4 事件优先（协议 1.33）：CA721 的引用口径矩阵、豁免与 CA401 回归。
+
+    引用口径（拍板）：事件五腿（by/to/object/from/result）∪ 事件卡 canon_refs
+    （规范形写法同判）；实体间关系与正文 mention 不计入。
+    豁免：archived 实体卡（降级处置已终结它的账）；事件卡自身；无 type: event
+    卡的 1.x 存量世界整体沉默。draft 照报（warning 不替作者做决定，只提示）。
+    """
+    problems = []
+
+    def ev(eid: str, extra: str, template_relations: bool = True) -> str:
+        return _card(eid, extra=extra, template_relations=template_relations).replace(
+            "type: location", "type: event")
+
+    def run(cards: dict[str, str]) -> str:
+        tmp, world = _temp_world("canonlint-ca721-", cards)
+        with tmp:
+            _code, out, err = _judge(world)
+            if err:
+                problems.append(f"CA721 断言世界 traceback：\n{err}")
+            return out
+
+    def has721(out: str, name: str) -> bool:
+        return any("[CA721]" in ln and f"entries/{name}.md" in ln
+                   for ln in out.splitlines())
+
+    def expect(out: str, name: str, want: bool, why: str) -> None:
+        if has721(out, name) != want:
+            state = "应报" if want else "不应报"
+            problems.append(f"CA721：{name} {state}（{why}）：\n{out}")
+
+    create_b = "event_kind: create\nwhen: 元年\nwhen_sort: 1\nobject:\n  - b\n"
+
+    # 1) 基本守卫：有事件卡的世界里，未被引用的实体卡必须报；被 object 引用的不报
+    out = run({"a": _card("a"), "b": _card("b"), "ev1": ev("ev1", create_b)})
+    expect(out, "a", True, "未被任何事件引用")
+    expect(out, "b", False, "被事件 object 腿引用")
+
+    # 2) 腿口径：from（transfer）与 result（transform）引用的实体不报
+    out = run({
+        "a": _card("a"), "s": _card("s"), "u": _card("u"), "v": _card("v"),
+        "ev1": ev("ev1", "event_kind: transfer\nwhen: 元年\nwhen_sort: 1\n"
+                         "by:\n  - u\nfrom:\n  - a\nto:\n  - v\nobject:\n  - s\n"),
+    })
+    expect(out, "a", False, "被 transfer 的 from 腿引用")
+    out = run({
+        "a": _card("a"), "old-x": _card("old-x"),
+        "ev1": ev("ev1", "event_kind: transform\nwhen: 元年\nwhen_sort: 1\n"
+                         "object:\n  - old-x\nresult:\n  - a\n"),
+    })
+    expect(out, "a", False, "被 transform 的 result 腿引用")
+
+    # 3) 事件卡 canon_refs 引用（旧写法与规范形同判）：被引用的实体不报
+    out = run({
+        "a": _card("a"),
+        "ev1": ev("ev1", "when: 元年\n", ).replace(
+            "canon_refs: []", "canon_refs: [a]"),
+    })
+    expect(out, "a", False, "被事件卡 canon_refs 引用")
+    out = run({
+        "a": _card("a"),
+        "ev1": ev("ev1", "when: 元年\nrelations:\n"
+                         "  - type: canon_refs\n    target: a\n"),
+    })
+    expect(out, "a", False, "被事件卡规范形 relations 的 canon_refs 引用")
+
+    # 4) 豁免：archived 未被引用不报；draft 照报；事件卡自身不是检查对象
+    out = run({
+        "a": _card("a", status="archived"), "b": _card("b"),
+        "ev1": ev("ev1", create_b),
+    })
+    expect(out, "a", False, "archived 豁免（账已由 CA405/CA718 处置）")
+    out = run({
+        "a": _card("a", status="draft"), "b": _card("b"),
+        "ev1": ev("ev1", create_b),
+    })
+    expect(out, "a", True, "draft 照报（warning 只提示不决定）")
+    out = run({
+        "ev1": ev("ev1", "when: 元年\n"),
+        "ev2": ev("ev2", "when: 二年\n"),
+    })
+    expect(out, "ev1", False, "事件卡不要求被引用（它是主叙述）")
+    expect(out, "ev2", False, "事件卡不要求被引用（它是主叙述）")
+
+    # 5) 1.x 存量豁免：没有 type: event 卡的世界整体沉默
+    out = run({"a": _card("a"), "b": _card("b")})
+    if "[CA721]" in out:
+        problems.append(f"无事件卡的世界 CA721 应整体沉默：\n{out}")
+
+    # 6) 口径边界：实体间关系（depends_on）不计入「事件引用」
+    out = run({
+        "a": _card("a", extra="depends_on:\n"
+                              "  - id: b\n    kind: economy\n    critical: true\n"),
+        "b": _card("b"),
+        "ev1": ev("ev1", "when: 元年\n"),
+    })
+    expect(out, "b", True, "被实体 depends_on 引用不算被事件引用")
+    expect(out, "a", True, "有 depends_on 出边的实体自己也要被事件引用才算")
+
+    # 6b) 反向边界：实体卡 canon_refs、事件卡 depends_on/conflicts_with 都不算事件引用
+    out = run({
+        "a": _card("a"),
+        "b": _card("b", extra="relations:\n"
+                              "  - type: canon_refs\n    target: a\n",
+                  template_relations=False),
+        "ev1": ev("ev1", "when: 元年\ndepends_on:\n"
+                         "  - id: a\n    kind: economy\n    critical: false\n"),
+        "ev2": ev("ev2", "when: 元年\nrelations:\n"
+                         "  - type: conflicts_with\n    target: a\n",
+                  template_relations=False),
+    })
+    expect(out, "a", True, "实体 canon_refs 与事件 depends_on/conflicts_with 都不算事件引用")
+
+    # 7) CA401 显式回归（1.4 计划 §5.1.3）：事件腿指向不存在的 id 必须报
+    out = run({
+        "x": _card("x"),
+        "ev1": ev("ev1", "event_kind: move\nwhen: 元年\nwhen_sort: 1\n"
+                         "object:\n  - x\nto:\n  - ghost-place\n"),
+    })
+    if not any("[CA401]" in ln and "ghost-place" in ln
+               for ln in out.splitlines()):
+        problems.append(f"事件腿悬空 id（ghost-place）应报 CA401：\n{out}")
+    return problems
+
+
 def check_member_chain_is_paired() -> list[str]:
     """#38 成员链：leave 之前必须有过 join，或用 member_of 说明初始成员。"""
     problems = []
@@ -3789,7 +4024,7 @@ def check_registry_caches_econ_module_but_keeps_duplicate_selection() -> list[st
 
 
 def check_registry_core_ca_pack() -> list[str]:
-    """core-ca 的注册面：44 条规则逐条登记、遍历域与级别齐全；CA504 只进 report。"""
+    """core-ca 的注册面：48 条规则逐条登记、遍历域与级别齐全；CA504 只进 report。"""
     problems = []
     try:
         import canonlint
@@ -3806,13 +4041,13 @@ def check_registry_core_ca_pack() -> list[str]:
         "CA501", "CA502", "CA503", "CA504", "CA505",
         "CA701", "CA702", "CA703", "CA704", "CA705", "CA706",
         "CA707", "CA708", "CA709", "CA710", "CA711", "CA712", "CA713",
-        "CA714", "CA715", "CA716", "CA717", "CA718", "CA719", "CA720",
+        "CA714", "CA715", "CA716", "CA717", "CA718", "CA719", "CA720", "CA721",
     }
     world_rules = {
         "CA114", "CA201", "CA403", "CA405", "CA502", "CA504", "CA505",
         "CA701", "CA703", "CA704", "CA705", "CA707", "CA708", "CA709",
         "CA710", "CA711", "CA712", "CA713", "CA714", "CA715", "CA716", "CA717",
-        "CA718", "CA719", "CA720",
+        "CA718", "CA719", "CA720", "CA721",
         "CA718",
     }
     index_rules = {"CA501", "CA503"}
@@ -3978,6 +4213,7 @@ def main() -> int:
     ("拼错一个字符的关系名按规范名判定（自定义名仍 fail-open）",
      check_near_miss_names_are_judged_under_the_canonical_name),
     ("econ 的 figures 形状（非映射 / unit 非字符串）都报 CA601", check_econ_figures_are_shape_checked),
+    ("econ 食物链缺口只报告（CA603），import/justification 放行", check_econ_food_chain),
         ("--dup-threshold 越界是用法错误（不退化成静默关规则）", check_dup_threshold_range_is_usage_error),
         ("--impact 从不把主体列进自己的下游", check_impact_never_lists_the_subject),
         ("提示性规则不阻断 draft（CA301 只对定档条目报）", check_advisory_rules_do_not_gate_drafts),
@@ -4057,6 +4293,8 @@ def main() -> int:
         ("issue #38 承接链要落在定档且同类的条目上（CA718）", check_supersede_chain_is_checked),
         ("issue #38 成员链 join/leave 必须配对（CA719）", check_member_chain_is_paired),
         ("issue #38 自己转给自己报 CA720", check_self_transfer_is_reported),
+        ("1.4 事件优先：未被事件引用的实体卡报 CA721（口径/豁免矩阵 + CA401 回归）",
+         check_event_first_unreferenced_entities),
         ("issue #40 F4：规范形 relations 与旧字段二选一（协议 1.30）", check_canonical_relations_satisfy_required_fields),
         ("issue #38 泄压阀：CA505 不认 event 卡的 layer", check_ca505_ignores_event_layer),
         ("issue #38 名分依据也过状态门（CA404 看 derives_legitimacy_from）", check_ca404_covers_legitimacy_relations),
@@ -4067,7 +4305,7 @@ def main() -> int:
         ("Registry 加载失败矩阵与不可变元数据", check_registry_loading_matrix),
         ("econ 模块只加载一次且重复选择保留两次",
          check_registry_caches_econ_module_but_keeps_duplicate_selection),
-        ("core-ca 注册面：44 条规则登记齐全、CA504 只进 report、econ 重复执行两次",
+        ("core-ca 注册面：48 条规则登记齐全、CA504 只进 report、econ 重复执行两次",
          check_registry_core_ca_pack),
         ("econ 只遍历 index_parseable（不审被遮蔽条目）",
          check_registry_econ_skips_shadowed_entries),

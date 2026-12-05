@@ -9,11 +9,14 @@
 
 > 你在给 `my-world` 仓库（世界存储 + 确定性判定的工具集）改代码。先按顺序读这几份：
 >
-> 1. `README.md` —— 30 秒知道这是什么、命令有哪些
+> 1. `README.md` —— 知道项目现在能做什么，以及从哪里进入
 > 2. `world.schema.json` —— 条目格式的唯一契约（自定义字段一律 `x-` 前缀，不要另开 `extensions` 键）
-> 3. `store/README.md` —— 存储层边界、常见改动菜谱
-> 4. `docs/README.md` —— 全部项目文档的分类、时效状态与更新触发
-> 5. 你要改的那一层（见 §1 的表）
+> 3. `docs/使用参考/功能指南/README.md` —— 找到对应功能的操作步骤和维护边界
+> 4. `store/README.md` —— 存储层边界、常见改动菜谱
+> 5. `docs/README.md` —— 全部项目文档的分类、时效状态与更新触发
+> 6. `docs/1.4-事件优先卡模型.md` —— 现行产品方向，部分交付；不要把计划当现状
+> 7. 只有动 `spine/` 冻结区时才读 `CHARTER.md` 和 `spine/README.md`；它们是历史路线，不是当前方向
+> 8. 你要改的那一层（见 §1 的表）
 >
 > **铁律（越线会被测试抓住）**
 >
@@ -23,7 +26,7 @@
 >   在 PR 里单独说明，并把「改期望值」做成一个独立提交。
 > - **自定义字段必须 `x-` 前缀；引用只认 id，不认文件路径。**
 > - **不要改 CI 里的检查名**（`canonlint (3.12)` 等四个名字被分支保护依赖）。
-> - **提交前必须跑完 §4 的六条命令**，并把输出摘要写进 PR 描述。
+> - **提交前必须跑完 §4 的六条核心命令和 spine 冻结区检查**，并把输出摘要写进 PR 描述。
 
 ---
 
@@ -50,16 +53,17 @@ pip install pyyaml
 git clone https://github.com/sliensnomen/my-world && cd my-world
 git switch -c fix/your-topic
 
-# ① 建立基线：六条命令都该绿
+# ① 建立基线：六条核心命令和冻结区检查都该绿
 python3 tests/run_tests.py
 python3 tests/test_schema.py
 python3 tests/test_store.py
 python3 tests/test_serve.py
 python3 tests/test_docs.py
 python3 classlint/tests/run_tests.py
+python3 spine/tests/run_tests.py
 ```
 
-② 挑改动（菜谱见下）→ ③ 改 → ④ 重跑那六条 → ⑤ 提交 → ⑥ 开 PR（见 §5）。
+② 挑改动（菜谱见下）→ ③ 改 → ④ 重跑六条核心和冻结区检查 → ⑤ 提交 → ⑥ 开 PR（见 §5）。
 
 ### 菜谱 A：加一个字段
 
@@ -78,7 +82,7 @@ python3 classlint/tests/run_tests.py
 
 1. 默认实现改 `judges/ca/`、`judges/cl/`、`judges/pe/` 或 `judges/econ_pack.py` 中对应的 Rule
    （Registry 是唯一后端，没有第二份实现要同步）；
-2. **同步 `PROTOCOL.md` §6.3 的规则表**（那是 47 条规则的清单，`tests/test_docs.py` 要求两边条数与编号一致）；
+2. **同步 `PROTOCOL.md` §6.3 的规则表**（那是 48 条规则的清单，`tests/test_docs.py` 要求两边条数与编号一致）；
 3. **加一个夹具**：在 `tests/world-*` 里造出会/不会触发它的条目，跑 `python3 tests/run_tests.py --update`
    更新快照，然后 **`git diff tests/snapshots/` 逐行看**——快照的 diff 就是这次行为变更的说明书；
 4. 如果是新规则编号，记得在 `PROTOCOL.md` §6.1 的编号段里给它一个位置。
@@ -95,7 +99,7 @@ python3 classlint/tests/run_tests.py
 3. 在 `judges/registry.py` 登记内置模块并继续经统一 `select_packs` 加载；实验 Pack 必须显式选择，
    本期不加入口点发现或热重载。重复规则 id、重复 order、非法 scope/级别和当前选择集的
    `ca106_fields` 冲突都要在审计前失败；classlint Pack 不得占用 canonlint 的 CA106 字段命名空间。
-4. 跑 §4 的六套。新规则或判语文案属于协议变更，
+4. 跑 §4 的六套核心和 spine 冻结区检查。新规则或判语文案属于协议变更，
    不得混进「等价迁移」提交；版本、规则表、快照和文档按实际变化单独说明。
 
 ---
@@ -116,16 +120,18 @@ python3 classlint/tests/run_tests.py
 ## 4. 验证命令（改完必须跑）
 
 ```bash
-python3 tests/run_tests.py            # 15 个世界夹具 + 106 项检查，逐字节比对快照（9 个 tests/world-* 目录、15 种跑法）
+python3 tests/run_tests.py            # 19 个世界夹具 + 112 项检查，逐字节比对快照（11 个 tests/world-* 目录、19 种跑法）
 python3 tests/test_schema.py          # 契约 ↔ 代码常量
 python3 tests/test_store.py           # 存储层边界与写入路径
 python3 tests/test_serve.py           # 接口（serve.py）与解析器（wgp-client.js），含后端 fail-fast
 python3 tests/test_docs.py            # 文档里的数字 ↔ 代码
 python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
+python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契约自检 + 依赖方向锁 + 迁移对账
 ```
 
-以上命令直接走 Registry（唯一判定后端）。改判定加载或执行日程时，六条命令就是
-回归网本身；快照逐字节钉死输出，意图断言钉死守卫生效。
+以上命令直接走 Registry（唯一判定后端）。改判定加载或执行日程时，六条核心命令就是
+回归网本身；快照逐字节钉死输出，意图断言钉死守卫生效。spine 冻结区上第七条同样必须绿
+（CI 对七个脚本一视同仁）。
 
 两个 Python 版本都要过（CI 跑 3.12 与 3.14；本机可用
 `~/.pyenv/versions/3.12.10/bin/python3` 交叉验证）。
@@ -139,7 +145,7 @@ python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
 
 | 检查名（分支保护依赖） | 跑什么 |
 |---|---|
-| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` |
+| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `spine/tests/run_tests.py`（spine 冻结区） |
 | `classlint (3.12)` / `classlint (3.14)` | `classlint/tests/run_tests.py` |
 
 **CI 不审计这个仓库本身**（为什么：本仓库没有 `entries/` 之类的入口目录，`canonlint . --strict`
@@ -151,7 +157,7 @@ python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
 - **合并方式**：`Merge`（不用 squash/rebase——保留每个提交作为可整体回滚的单元）。
 - **CODEOWNERS** 目前只有仓库所有者 `@sliensnomen`。**「Require review from Code Owners」是刻意关着的**：
   GitHub 不允许自己 approve 自己的 PR，开了等于把自己的 PR 锁死。等有第二位 code owner 再开。
-- 细节（状态机 ↔ git 操作的映射、世界数据仓库该保护什么）见 [docs/协作流程.md](docs/协作流程.md)。
+- 细节（状态机 ↔ git 操作的映射、世界数据仓库该保护什么）见 [docs/使用参考/协作流程.md](docs/使用参考/协作流程.md)。
 
 ## 7. 硬规矩
 
