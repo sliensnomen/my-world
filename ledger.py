@@ -91,7 +91,7 @@ def is_experimental_kind(kind) -> bool:
 
 def is_complete_event(v: EventView) -> bool:
     """完整事件 = event_kind 落在词表里。x- 实验值是事件但腿表未知（不判腿）。"""
-    return v.kind in EVENT_KINDS
+    return isinstance(v.kind, str) and v.kind in EVENT_KINDS
 
 
 def is_event_card(e: Entry) -> bool:

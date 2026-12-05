@@ -4154,6 +4154,35 @@ def check_registry_schedule_rejects_unscheduled_rules() -> list[str]:
     return []
 
 
+def check_bad_event_kind_and_empty_index_are_isolated():
+    problems = []
+    for bad_id in ('[transfer]', '{transfer: true}'):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'entries').mkdir()
+            (root / 'entries/ev.md').write_text(
+                '---\nid: ev\ntitle: ev\ntype: event\nevent_kind: ' + bad_id + '\n---\n',
+                encoding='utf-8')
+            audit_rc, audit_out, audit_err = run_case([str(root)])
+            if audit_rc != 1 or 'CA102' not in audit_out or 'Traceback' in audit_err:
+                problems.append((bad_id, 'audit', audit_rc, audit_out, audit_err))
+            ledger_rc, ledger_out, ledger_err = run_case(['ledger', str(root)])
+            if ledger_rc != 0 or 'Traceback' in ledger_err:
+                problems.append((bad_id, 'ledger', ledger_rc, ledger_out, ledger_err))
+            export_rc, export_out, export_err = run_case(['export', str(root)])
+            if export_rc != 0 or 'CA102' not in export_out or 'Traceback' in export_err:
+                problems.append((bad_id, 'export', export_rc, export_out, export_err))
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / 'entries').mkdir()
+        (root / 'entries/bad.md').write_text(
+            '---\nid: 123\ntitle: bad\ntype: item\n---\n', encoding='utf-8')
+        rc, out, err = run_case([str(root)])
+        if rc != 1 or 'CA105' not in out or 'RegistryError' in err:
+            problems.append(('empty-index', rc, out, err))
+    return problems
+
+
 def main() -> int:
     update = "--update" in sys.argv[1:]
     failures: list[str] = []
@@ -4309,6 +4338,8 @@ def main() -> int:
          check_registry_core_ca_pack),
         ("econ 只遍历 index_parseable（不审被遮蔽条目）",
          check_registry_econ_skips_shadowed_entries),
+        ("坏 event_kind 与空索引被隔离：不 traceback、不误报 CA503",
+         check_bad_event_kind_and_empty_index_are_isolated),
     ]
     for label, check in extras:
         problems = check()
