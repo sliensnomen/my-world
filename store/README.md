@@ -5,7 +5,7 @@
 | 文件 | 管什么 |
 |---|---|
 | `store/contract.py` | **契约的唯一读取口**：读 `world.schema.json`、校验结构、算指纹、兼容模式（见下） |
-| `store/parse.py` | **读卡代码的唯一一份**：id 语法、frontmatter 切分、契约词表、关系名归一化、`Relation`/`RawEntry` |
+| `store/parse.py` | **读卡代码的唯一一份**：id 语法、`frontmatter`（卡头）切分、契约词表、关系名归一化、`Relation`/`RawEntry` |
 | `store/model.py` | 条目模型（`Entry`）、字段表、从 `RawEntry` 长成 `Entry`（挂上 `edges` 视图） |
 | `store/policy.py` | **判定口径**：各引擎的 `JudgmentPolicy` 显式常量（depends_on 注解严格度、近失换名建边） |
 | `store/layout.py` | 目录布局（`ENTRY_DIRS`/`SKIP_DIRS`/`TYPE_DIRS`）、扫描与 id 索引 |

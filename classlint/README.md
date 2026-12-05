@@ -4,8 +4,8 @@
 作者写文本，工具建模型，模型展示结构，审计报出作者看不见的矛盾。
 
 [项目文书](项目文书.md)（定位与三层架构） · [开发计划](开发计划.md) · [ROADMAP](ROADMAP.md)
-姊妹项目：[canonlint](../README.md)（本工具的条目格式与 lint 架构来源）。**读卡代码两个引擎共用一份**：
-id 语法、frontmatter 切分、契约词表、关系名归一化都在 [`store/parse.py`](../store/parse.py)，
+姊妹项目：[canonlint](../README.md)（本工具的条目格式与 lint（审计）架构来源）。**读卡代码两个引擎共用一份**：
+id 语法、`frontmatter`（卡头）切分、契约词表、关系名归一化都在 [`store/parse.py`](../store/parse.py)，
 `classlint.py` 只转发（`tests/test_store.py` 的结构锁 + 行为锁守着）。classlint 自己保留的
 只有**判定**侧的东西：规则与它自己的字段政策（`depends_on` 这里收裸字符串，canonlint 要求
 `{id, kind, critical}` 对象——这是两边协议的真实分歧，改任一边都要同时改两处文档）。
@@ -66,7 +66,7 @@ git -C ~/worlds/econ diff main..alt-history                     # 看两条世�
 
 `mentions` 是正文别名报告：`{entity, alias, count}`。别名来自 `codex/entities.yaml`；缺文件或没有匹配时为 `[]`。匹配区分大小写、最长别名优先且不重叠，英文/数字别名要求词边界。它是只读报告，不改变 findings、CL/PE 判定、文本输出或 graph；坏注册表返回退出码 2。
 
-`--impact ID...` 只改 `reports`：不改 `findings`，也不改退出码。
+`--impact ID...` 只改 `reports`：不改 `findings`（判定结果），也不改退出码。
 
 ## 审计规则（协议 v0.10，见 [PROTOCOL.md](PROTOCOL.md)）
 

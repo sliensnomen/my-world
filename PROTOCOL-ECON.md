@@ -6,7 +6,7 @@
 
 ## 1. 启用
 
-世界仓库声明启用本包后，lint 才运行 CA6xx 规则并接受 `figures` 字段（未启用时 `figures` 按 CA106 报未定义字段）。
+世界仓库声明启用本包后，lint（审计）才运行 CA6xx 规则并接受 `figures` 字段（未启用时 `figures` 按 CA106 报未定义字段）。
 
 ## 2. `figures` 字段（可选，映射）
 

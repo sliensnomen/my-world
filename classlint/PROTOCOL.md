@@ -8,7 +8,7 @@
 
 ## 1. 条目
 
-条目是世界的最小审计单元。**一个条目 = `codex/` 目录下一个 UTF-8 Markdown 文件**，由 YAML frontmatter 头与正文组成：
+条目是世界的最小审计单元。**一个条目 = `codex/` 目录下一个 UTF-8 Markdown 文件**，由 YAML `frontmatter`（卡头）与正文组成：
 
 ```markdown
 ---
@@ -288,7 +288,7 @@ after: 商行抽成
 
 - **关系图**：`classlint graph <仓库> [--format dot|json]`——节点 = 有效 id 条目，边 = 已建关系边（含契约关系与规范形自定义关系；悬空目标不进图）；DOT 可直接喂 Graphviz，JSON 供任意前端消费。
 - **影响报告**：`classlint check <仓库> --impact ID...`——指定条目的 `depends_on` 反向传递闭包（"改 A 炸 B"的待复核队列），参考 WGP 的 CA504。**不含主体自身**：环会把主体带回自己的下游，而「改 A 会炸 A」是环的结论（由结构规则报），不是影响报告的结论——与 CA504 同口径。
-- **正文提及报告**：`check --json` 的每个可解析条目带 `mentions: [{entity, alias, count}]`，把 `codex/entities.yaml` 注册的别名映射到稳定 id。匹配区分大小写、最长优先且不重叠，英文/数字别名要求词边界；缺文件或无匹配为 `[]`。只读正文，不改原文、findings、CL/PE、文本输出或 graph；坏注册表是配置错误（退出码 2）。
+- **正文提及报告**：`check --json` 的每个可解析条目带 `mentions: [{entity, alias, count}]`，把 `codex/entities.yaml` 注册的别名映射到稳定 id。匹配区分大小写、最长优先且不重叠，英文/数字别名要求词边界；缺文件或无匹配为 `[]`。只读正文，不改原文、findings（判定结果）、CL/PE、文本输出或 graph（关系图）；坏注册表是配置错误（退出码 2）。
 - **`--json` 的字段**（`classlint_version` / `entries` / `findings` / `reports` / `rules_disabled` / `judgement_complete`）以实际输出为准，逐字段说明见 `classlint/README.md` 的「`--json` 输出字段」一节。
 
 **无传递违规原则：** 只判直接边。A 抽取 B、B 的供养断裂并不使 A 连带违规；间接影响是**影响报告**（`--impact`，§3.4）的职责——它已实现，只报 `depends_on` 的反向传递闭包，不改变任何判定结论。
