@@ -4183,6 +4183,104 @@ def check_bad_event_kind_and_empty_index_are_isolated():
     return problems
 
 
+def check_entry_isolation_does_not_recurse() -> list[str]:
+    """单卡异常隔离不得递归调用 CA100/CL100：它们已在每条目开头调度过。"""
+    from judges.ca.pack import apply_core_ca, PACK as CA_PACK
+    from judges.cl.pack import apply_core_cl, PACK as CL_PACK
+    from judges.ca.vocab import KNOWN_FIELDS as CA_KNOWN_FIELDS
+    from judges.cl.structure import scan as cl_scan
+    from judges.model import Pack, Rule
+    from store.layout import collect
+    import judges.ca.structure as ca_structure
+    import judges.cl.structure as cl_structure
+    import classlint.classlint as cl_module
+
+    text = _card("ok")
+    tmp = tempfile.TemporaryDirectory(prefix="canonlint-isolate-norecurse-")
+    problems = []
+    with tmp:
+        root = Path(tmp.name)
+        (root / "entries").mkdir()
+        (root / "entries" / "ok.md").write_text(text, encoding="utf-8")
+        (root / "codex").mkdir()
+        (root / "codex" / "ok.md").write_text(text, encoding="utf-8")
+
+        ca_entries, ca_index, ca_issues = collect(root)
+        if not ca_entries:
+            return ["未能从临时世界收集到 CA 条目"]
+
+        # CA100：第一次调用抛 RuntimeError，之后委托给原实现。
+        ca_calls = [0]
+        original_ca100 = ca_structure.check_ca100
+
+        def wrapped_ca100(entry, rel, add, **kwargs):
+            ca_calls[0] += 1
+            if ca_calls[0] == 1:
+                raise RuntimeError("simulated CA100 failure")
+            return original_ca100(entry, rel, add, **kwargs)
+
+        ca_rules = tuple(
+            Rule(id=r.id, pack=r.pack, scope=r.scope, entry_domain=r.entry_domain,
+                 check=wrapped_ca100 if r.id == "CA100" else r.check,
+                 default_level=r.default_level, levels=r.levels, order=r.order)
+            for r in CA_PACK.rules
+        )
+        ca_pack = Pack(name=CA_PACK.name, version=CA_PACK.version,
+                       engine=CA_PACK.engine, ca106_fields=CA_PACK.ca106_fields,
+                       rules=ca_rules)
+
+        ca_findings: list[tuple[str, str, str, str]] = []
+
+        def ca_emit(rule_id, level, rel, message):
+            ca_findings.append((rule_id, level, rel, message))
+
+        apply_core_ca(ca_pack, ca_entries, ca_index, ca_issues, CA_KNOWN_FIELDS, ca_emit)
+        if ca_calls[0] != 1:
+            problems.append(f"CA100 包装器应只被调用 1 次，实际 {ca_calls[0]} 次")
+        ca100_count = sum(1 for f in ca_findings if f[0] == "CA100")
+        if ca100_count != 1:
+            problems.append(f"应恰好发出 1 条 CA100 finding，实际 {ca100_count}：{ca_findings}")
+
+        # CL100：classlint 用 codex/ 目录，同样只调用一次、只发出一条 CL100 finding。
+        cl_entries, cl_index = cl_scan(root, cl_module.parse_entry, "codex")
+        if not cl_entries:
+            return ["未能从临时世界收集到 CL 条目"]
+
+        cl_calls = [0]
+        original_cl100 = cl_structure.check_cl100
+
+        def wrapped_cl100(entry, rel, add, **kwargs):
+            cl_calls[0] += 1
+            if cl_calls[0] == 1:
+                raise RuntimeError("simulated CL100 failure")
+            return original_cl100(entry, rel, add, **kwargs)
+
+        cl_rules = tuple(
+            Rule(id=r.id, pack=r.pack, scope=r.scope, entry_domain=r.entry_domain,
+                 check=wrapped_cl100 if r.id == "CL100" else r.check,
+                 default_level=r.default_level, levels=r.levels, order=r.order)
+            for r in CL_PACK.rules
+        )
+        cl_pack = Pack(name=CL_PACK.name, version=CL_PACK.version,
+                       engine=CL_PACK.engine, ca106_fields=CL_PACK.ca106_fields,
+                       rules=cl_rules)
+
+        cl_findings: list[tuple[str, str, str, str]] = []
+
+        def cl_emit(rule_id, level, rel, message):
+            cl_findings.append((rule_id, level, rel, message))
+
+        cl_world = cl_module.World(cl_entries, cl_index)
+        apply_core_cl(cl_pack, cl_entries, cl_index, cl_world, cl_module.KNOWN_FIELDS, cl_emit)
+        if cl_calls[0] != 1:
+            problems.append(f"CL100 包装器应只被调用 1 次，实际 {cl_calls[0]} 次")
+        cl100_count = sum(1 for f in cl_findings if f[0] == "CL100")
+        if cl100_count != 1:
+            problems.append(f"应恰好发出 1 条 CL100 finding，实际 {cl100_count}：{cl_findings}")
+
+    return problems
+
+
 def main() -> int:
     update = "--update" in sys.argv[1:]
     failures: list[str] = []
@@ -4340,6 +4438,8 @@ def main() -> int:
          check_registry_econ_skips_shadowed_entries),
         ("坏 event_kind 与空索引被隔离：不 traceback、不误报 CA503",
          check_bad_event_kind_and_empty_index_are_isolated),
+        ("单卡异常隔离不递归调用 CA100/CL100",
+         check_entry_isolation_does_not_recurse),
     ]
     for label, check in extras:
         problems = check()

@@ -210,7 +210,6 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
         except RegistryError:
             raise
         except Exception as exc:
-            run_entry('CA100', entry)
             emit('CA100', 'error', entry.rel,
                  f'规则 {rule_id} 无法处理该条目：{type(exc).__name__}: {exc}')
             return None

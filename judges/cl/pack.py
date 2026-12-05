@@ -76,7 +76,6 @@ def apply_core_cl(pack: Pack, entries, index, model, known_fields, emit) -> None
         except RegistryError:
             raise
         except Exception as exc:
-            run_entry('CL100', entry)
             emit('CL100', 'error', entry.rel,
                  f'规则 {rule_id} 无法处理该条目：{type(exc).__name__}: {exc}')
             return None
