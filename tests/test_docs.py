@@ -24,10 +24,31 @@ import store  # noqa: E402
 DOCS = (
     "README.md",
     "CONTRIBUTING.md",
+    "store/README.md",
+    "docs/README.md",
     "docs/使用参考/协作流程.md",
     "docs/使用参考/第一次读.md",
     "docs/使用参考/术语表.md",
-    "docs/README.md",
+    "docs/使用参考/判定规则总表.md",
+    "docs/使用参考/接口说明.md",
+    "docs/使用参考/给前端的说明.md",
+    "docs/使用参考/前端开工清单.md",
+    "docs/使用参考/规模预算.md",
+    "docs/使用参考/功能底账/README.md",
+    "docs/使用参考/功能底账/世界仓库与条目.md",
+    "docs/使用参考/功能底账/结构审计与影响分析.md",
+    "docs/使用参考/功能底账/事件流水.md",
+    "docs/使用参考/功能底账/数据出口与网页.md",
+    "docs/使用参考/功能底账/classlint.md",
+    "docs/使用参考/功能底账/econ扩展.md",
+    "docs/使用参考/功能指南/README.md",
+    "docs/使用参考/功能指南/世界仓库与条目.md",
+    "docs/使用参考/功能指南/结构审计与影响分析.md",
+    "docs/使用参考/功能指南/事件流水.md",
+    "docs/使用参考/功能指南/数据出口与网页.md",
+    "docs/使用参考/功能指南/classlint.md",
+    "docs/使用参考/功能指南/econ扩展.md",
+    "docs/设计路线/协议修订史.md",
     "PROTOCOL.md",
     "PROTOCOL-ECON.md",
     "项目文书.md",
@@ -125,6 +146,17 @@ def check_document_index_covers_all():
     extra = sorted(indexed - discovered)
     assert not missing, f"项目文档未登记到 docs/README.md：{missing}"
     assert not extra, f"总索引登记了发现范围之外的文档：{extra}"
+
+    # 登记进索引只证明「有这份文档」，不代表它的命令、代码名和链接会被检查。
+    # 现行使用参考直接影响读者操作；修订史则至少要保证跳转和历史引用没有断。
+    content_checked = set(DOCS)
+    required_content_checks = {
+        path for path, category, status in rows
+        if category == "使用参考" and status == "现行"
+    }
+    required_content_checks.add("docs/设计路线/协议修订史.md")
+    unchecked = sorted(required_content_checks - content_checked)
+    assert not unchecked, "这些文档未纳入内容检查：" + "、".join(unchecked)
 
     header = "| 文档 | 分类 | 状态 | 摘要 | 权威与更新触发 |"
     separator = "|---|---|---|---|---|"
@@ -328,6 +360,8 @@ def check_doc_paths_exist():
         "01_Requirements.md": "classlint 早期规划里的文档名，从未进仓库",
         "02_Architecture.md": "classlint 早期规划里的文档名，从未进仓库",
         "03_Plan.md": "classlint 早期规划里的文档名，从未进仓库",
+        "world.json": "导出自定输出文件名，由读者生成，不是仓库自带文件",
+        "api/raw/../canonlint.py": "接口安全测试故意使用的穿越路径，必须不存在且返回 404",
     }
     # 世界仓库内部的相对路径（`codex/debtor.md` 这类）永远不以本仓库根为基准，
     # 夹具世界也不该被要求出现在仓库根——这类引用直接放过。除此之外一律要能找到。
@@ -394,6 +428,7 @@ def check_code_identifiers_exist():
         "bond": "classlint 规划中的个人关系类型，尚未实现",
         "history": "classlint 规划中的个人关系类型，尚未实现",
         "kin": "classlint 规划中的个人关系类型，尚未实现",
+        "canonical_url": "存储指南演示新增字段流程的假想字段，不是现行契约字段",
     }
     missing = []
     for name in DOCS:
