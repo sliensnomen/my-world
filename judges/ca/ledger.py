@@ -190,6 +190,12 @@ def check_ca703(world: dict, emit) -> None:
                 emit("warning", e.rel,
                      f"无源之财：{view.kind} 的客体 `{obj}` 在它之前没有任何持有者"
                      "（既无 canon 卡的 owns 断言，也无更早的 transfer/grant 指向它）")
+        elif created_at.get(obj) == when and obj not in holder_sets:
+            # 同刻创建： creation 不严格更早，不能豁免，也没有先前持有者证据
+            for e, view in acts:
+                emit("warning", e.rel,
+                     f"无源之财：{view.kind} 的客体 `{obj}` 与同刻的 create/birth 同时发生，"
+                     "在它之前没有任何持有者（creation 必须严格更早才能当豁免依据）")
 
         if current and not first_handover:
             for e, view in acts:

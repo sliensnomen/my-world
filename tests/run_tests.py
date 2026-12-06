@@ -4396,6 +4396,26 @@ def semantic_ca703_non_exempt(ids):
                             for f in findings if f.rule == 'CA703'))
 
 
+def semantic_ca703_same_tick_create_transfer(ids):
+    """同刻 create + transfer：creation 不严格更早，transfer 的 from 没有证据，应报 CA703。"""
+    import canonlint
+    first, second = ids
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        put_probe_card(root, {'id': 'gem', 'type': 'item'})
+        put_probe_card(root, {'id': 'x', 'type': 'character'})
+        put_probe_card(root, {'id': 'y', 'type': 'character'})
+        put_probe_card(root, {'id': first, 'type': 'event', 'event_kind': 'create',
+                              'object': ['gem'], 'when': '1', 'when_sort': 1})
+        put_probe_card(root, {'id': second, 'type': 'event', 'event_kind': 'transfer',
+                              'by': ['x'], 'from': ['x'], 'to': ['y'], 'object': ['gem'],
+                              'when': '1', 'when_sort': 1})
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, ids))
+                            for f in findings if f.rule == 'CA703'))
+
+
 def semantic_ca714_birth_death(ids):
     """同刻 birth + death：无论 id 顺序如何，都必须报 CA714。"""
     import canonlint
@@ -4452,6 +4472,14 @@ def check_endpoint_boundaries_and_ca703_are_order_independent():
         problems.append(('non-exempt-permutation', ctl_a, ctl_b))
     if not any(rule == 'CA703' for rule, _level, _msg in ctl_a):
         problems.append(('non-exempt-control-missing-ca703', ctl_a))
+
+    # 同刻 create + transfer：creation 不严格更早，transfer 没有先前持有证据，必须报 CA703。
+    st_a = semantic_ca703_same_tick_create_transfer(('ev-create', 'ev-transfer'))
+    st_b = semantic_ca703_same_tick_create_transfer(('ev-transfer', 'ev-create'))
+    if st_a != st_b:
+        problems.append(('same-tick-create-transfer-id-order', st_a, st_b))
+    if len([1 for rule, _level, _msg in st_a if rule == 'CA703']) != 1:
+        problems.append(('same-tick-create-transfer-not-single-ca703', st_a))
 
     # 同刻 birth + death：id 顺序不能影响是否报错。
     bd_a = semantic_ca714_birth_death(('ev-birth', 'ev-death'))
