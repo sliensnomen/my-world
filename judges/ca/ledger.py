@@ -156,7 +156,7 @@ def check_ca703(world: dict, emit) -> None:
     index = world["index"]
     events = event_ledger.ordered_events(index)
     holder_sets: dict[str, set[str]] = {}
-    created: set[str] = set()
+    created_at: dict[str, float] = {}
     handed_over: set[str] = set()
     for e in index.values():
         if e.parse_error or e.meta.get("status") != "canon":
@@ -165,8 +165,10 @@ def check_ca703(world: dict, emit) -> None:
             holder_sets.setdefault(ref.target, set()).add(e.id)
     for _e, view in events:
         if view.kind in ("birth", "create"):
-            for obj in view.legs.get("object", []):
-                created.add(obj)
+            for obj in dict.fromkeys(view.legs.get("object", [])):
+                prev = created_at.get(obj)
+                if prev is None or view.when_sort < prev:
+                    created_at[obj] = view.when_sort
 
     from collections import defaultdict
 
@@ -179,9 +181,11 @@ def check_ca703(world: dict, emit) -> None:
 
     for (obj, when), acts in sorted(batches.items()):
         current = holder_sets.get(obj, set()).copy()
-        first_handover = obj in created and obj not in handed_over
+        first_handover = (obj in created_at
+                          and created_at[obj] < when
+                          and obj not in handed_over)
 
-        if obj not in created and obj not in holder_sets:
+        if obj not in created_at and obj not in holder_sets:
             for e, view in acts:
                 emit("warning", e.rel,
                      f"无源之财：{view.kind} 的客体 `{obj}` 在它之前没有任何持有者"
@@ -199,7 +203,7 @@ def check_ca703(world: dict, emit) -> None:
         all_tos = set()
         for _e, view in acts:
             all_tos.update(view.legs.get("to", []))
-        if obj in holder_sets or obj in created:
+        if obj in holder_sets or obj in created_at:
             holder_sets[obj] = all_tos
         else:
             holder_sets.setdefault(obj, all_tos)
@@ -585,6 +589,8 @@ def check_ca714(world: dict, emit) -> None:
     """端点事件不唯一或顺序矛盾（#38 端点类）。
 
     统一从 `endpoint_boundaries()` 读取端点事实，与存在窗口同源。
+    处理按 when_sort 分桶：桶内做集合式冲突检测，桶外只使用严格更早的状态，
+    消除 id 序对同刻端点事件的影响。
     """
     index = world["index"]
     boundaries = event_ledger.endpoint_boundaries(index)
@@ -593,78 +599,136 @@ def check_ca714(world: dict, emit) -> None:
 
     from itertools import groupby
 
-    for event_id, group in groupby(boundaries, key=lambda ep: ep.event_id):
-        group = list(group)
-        if not group:
-            continue
-        event = index.get(event_id) if event_id else None
+    def _event_kind(eid: str) -> str | None:
+        event = index.get(eid) if eid else None
         view = event_ledger.event_view(event) if event and not event.parse_error else None
-        kind = view.kind if view else None
+        return view.kind if view else None
 
-        if kind == "transform":
-            object_ids = [ep.obj for ep in group if ep.kind == "end"]
-            result_ids = [ep.obj for ep in group if ep.kind == "start"]
-            intersect = set(object_ids) & set(result_ids)
-            for obj in sorted(intersect):
-                emit("error", event.rel,
-                     f"transform 的 object 与 result 交集：`{obj}` 不能在同一笔 transform 中既旧又新")
+    for when, bucket in groupby(boundaries, key=lambda ep: ep.when_sort):
+        eps = list(bucket)
 
-            for ep in group:
-                if ep.kind == "end":
-                    if ep.obj in intersect:
-                        ended.setdefault(ep.obj, (ep.when_sort, ep.event_id, ep.event_rel))
+        by_event: dict[str, list[event_ledger.Endpoint]] = {}
+        for ep in eps:
+            by_event.setdefault(ep.event_id, []).append(ep)
+        event_kinds = {eid: _event_kind(eid) for eid in by_event}
+
+        starts_by_obj: dict[str, list[event_ledger.Endpoint]] = {}
+        ends_by_obj: dict[str, list[event_ledger.Endpoint]] = {}
+        for ep in eps:
+            if ep.kind == "start":
+                starts_by_obj.setdefault(ep.obj, []).append(ep)
+            else:
+                ends_by_obj.setdefault(ep.obj, []).append(ep)
+
+        # 桶内绝对冲突：重复开始、重复结束、同刻既生又死。
+        for obj, start_eps in starts_by_obj.items():
+            if len(start_eps) > 1:
+                primary = min(start_eps, key=lambda ep: ep.event_id or "")
+                for ep in sorted(start_eps, key=lambda ep: ep.event_id or "")[1:]:
+                    emit("error", ep.event_rel,
+                         f"端点事件不唯一：`{ep.obj}` 已有开始事件 `{primary.event_id}`"
+                         f"（when_sort={primary.when_sort:g}），又出现 `{ep.event_id}`"
+                         f"（when_sort={ep.when_sort:g}）——出生/创造/转化结果只能发生一次")
+        for obj, end_eps in ends_by_obj.items():
+            if len(end_eps) > 1:
+                primary = min(end_eps, key=lambda ep: ep.event_id or "")
+                for ep in sorted(end_eps, key=lambda ep: ep.event_id or "")[1:]:
+                    emit("error", ep.event_rel,
+                         f"端点事件不唯一：`{ep.obj}` 已有结束事件 `{primary.event_id}`"
+                         f"（when_sort={primary.when_sort:g}），又出现 `{ep.event_id}`"
+                         f"（when_sort={ep.when_sort:g}）——死亡/销毁/转化旧身份只能发生一次")
+
+        for obj in set(starts_by_obj) & set(ends_by_obj):
+            start_events = {ep.event_id for ep in starts_by_obj[obj]}
+            end_events = {ep.event_id for ep in ends_by_obj[obj]}
+            # 自转化 a→a 由 transform 分支单独报；这里跳过，避免双报。
+            if (len(start_events | end_events) == 1
+                    and event_kinds.get(next(iter(start_events))) == "transform"):
+                continue
+            for ep in sorted(starts_by_obj[obj], key=lambda ep: ep.event_id or ""):
+                if event_kinds.get(ep.event_id) == "transform" and ep.event_id in end_events:
+                    continue
+                prior = min(ends_by_obj[obj], key=lambda e: e.event_id or "")
+                emit("error", ep.event_rel,
+                     f"先死后生：`{ep.obj}` 在 when_sort={prior.when_sort:g} 已死/被毁"
+                     f"（`{prior.event_id}`），when_sort={ep.when_sort:g} 又出生")
+
+        # 桶内各事件用严格早于本桶的状态做个体检查。
+        for eid, group in by_event.items():
+            kind = event_kinds.get(eid)
+            if kind == "transform":
+                object_ids = [ep.obj for ep in group if ep.kind == "end"]
+                result_ids = [ep.obj for ep in group if ep.kind == "start"]
+                intersect = set(object_ids) & set(result_ids)
+                for obj in sorted(intersect):
+                    event = index.get(eid)
+                    emit("error", event.rel,
+                         f"transform 的 object 与 result 交集：`{obj}` 不能在同一笔 transform 中既旧又新")
+
+                for ep in group:
+                    if ep.kind == "end":
+                        if ep.obj in intersect:
+                            continue
+                        if ep.obj in ended and ended[ep.obj][0] < when:
+                            prior = ended[ep.obj]
+                            emit("error", ep.event_rel,
+                                 f"已销毁的客体又被 transform：`{ep.obj}` 在 when_sort="
+                                 f"{prior[0]:g} 已死/被毁（`{prior[1]}`）")
+                    else:
+                        if ep.obj in intersect:
+                            continue
+                        if ep.obj in created and created[ep.obj][0] < when:
+                            prior = created[ep.obj]
+                            emit("error", ep.event_rel,
+                                 f"transform 的 result 早已存在：`{ep.obj}` 在 when_sort="
+                                 f"{prior[0]:g} 已有开始事件（`{prior[1]}`），"
+                                 f"transform（`{ep.event_id}` when_sort={ep.when_sort:g}）不能再创造它")
+                        if ep.obj in ended and ended[ep.obj][0] < when:
+                            prior = ended[ep.obj]
+                            emit("error", ep.event_rel,
+                                 f"transform 的 result 已经终结：`{ep.obj}` 在 when_sort="
+                                 f"{prior[0]:g} 已死/被毁（`{prior[1]}`）")
+
+            elif kind in ("birth", "create"):
+                for ep in group:
+                    if ep.kind != "start":
                         continue
-                    if ep.obj in ended and ended[ep.obj][0] < ep.when_sort:
-                        prior = ended[ep.obj]
-                        emit("error", ep.event_rel,
-                             f"已销毁的客体又被 transform：`{ep.obj}` 在 when_sort="
-                             f"{prior[0]:g} 已死/被毁（`{prior[1]}`）")
-                    ended.setdefault(ep.obj, (ep.when_sort, ep.event_id, ep.event_rel))
-                else:
-                    if ep.obj in intersect:
-                        created.setdefault(ep.obj, (ep.when_sort, ep.event_id, ep.event_rel))
-                        continue
-                    if ep.obj in created and created[ep.obj][0] <= ep.when_sort:
+                    if ep.obj in ends_by_obj:
+                        continue  # 同刻先死后生已报
+                    if ep.obj in created:
                         prior = created[ep.obj]
                         emit("error", ep.event_rel,
-                             f"transform 的 result 早已存在：`{ep.obj}` 在 when_sort="
-                             f"{prior[0]:g} 已有开始事件（`{prior[1]}`），"
-                             f"transform（`{ep.event_id}` when_sort={ep.when_sort:g}）不能再创造它")
-                    if ep.obj in ended and ended[ep.obj][0] <= ep.when_sort:
+                             f"端点事件不唯一：`{ep.obj}` 已有开始事件 `{prior[1]}`"
+                             f"（when_sort={prior[0]:g}），又出现 `{ep.event_id}`"
+                             f"（when_sort={ep.when_sort:g}）——出生/创造只能发生一次")
+                    elif ep.obj in ended:
                         prior = ended[ep.obj]
                         emit("error", ep.event_rel,
-                             f"transform 的 result 已经终结：`{ep.obj}` 在 when_sort="
-                             f"{prior[0]:g} 已死/被毁（`{prior[1]}`）")
-                    created.setdefault(ep.obj, (ep.when_sort, ep.event_id, ep.event_rel))
+                             f"先死后生：`{ep.obj}` 在 when_sort={prior[0]:g} 已死/被毁"
+                             f"（`{prior[1]}`），when_sort={ep.when_sort:g} 又出生")
 
-        elif kind in ("birth", "create"):
-            for ep in group:
-                if ep.kind != "start":
-                    continue
-                if ep.obj in created:
-                    prior = created[ep.obj]
-                    emit("error", ep.event_rel,
-                         f"端点事件不唯一：`{ep.obj}` 已有开始事件 `{prior[1]}`"
-                         f"（when_sort={prior[0]:g}），又出现 `{ep.event_id}`"
-                         f"（when_sort={ep.when_sort:g}）——出生/创造只能发生一次")
-                elif ep.obj in ended and ended[ep.obj][0] <= ep.when_sort:
-                    prior = ended[ep.obj]
-                    emit("error", ep.event_rel,
-                         f"先死后生：`{ep.obj}` 在 when_sort={prior[0]:g} 已死/被毁"
-                         f"（`{prior[1]}`），when_sort={ep.when_sort:g} 又出生")
-                created.setdefault(ep.obj, (ep.when_sort, ep.event_id, ep.event_rel))
+            elif kind in ("death", "destroy"):
+                for ep in group:
+                    if ep.kind != "end":
+                        continue
+                    if ep.obj in starts_by_obj:
+                        continue  # 同刻先死后生已报
+                    if ep.obj in ended:
+                        prior = ended[ep.obj]
+                        emit("error", ep.event_rel,
+                             f"端点事件不唯一：`{ep.obj}` 已有结束事件 `{prior[1]}`"
+                             f"（when_sort={prior[0]:g}），又出现 `{ep.event_id}`"
+                             f"（when_sort={ep.when_sort:g}）——死亡/销毁只能发生一次")
 
-        elif kind in ("death", "destroy"):
-            for ep in group:
-                if ep.kind != "end":
-                    continue
-                if ep.obj in ended:
-                    prior = ended[ep.obj]
-                    emit("error", ep.event_rel,
-                         f"端点事件不唯一：`{ep.obj}` 已有结束事件 `{prior[1]}`"
-                         f"（when_sort={prior[0]:g}），又出现 `{ep.event_id}`"
-                         f"（when_sort={ep.when_sort:g}）——死亡/销毁只能发生一次")
-                ended.setdefault(ep.obj, (ep.when_sort, ep.event_id, ep.event_rel))
+        # 把本桶端点合并进全局状态，供后续桶使用。
+        for obj, start_eps in starts_by_obj.items():
+            primary = min(start_eps, key=lambda ep: ep.event_id or "")
+            if obj not in created:
+                created[obj] = (when, primary.event_id, primary.event_rel)
+        for obj, end_eps in ends_by_obj.items():
+            primary = min(end_eps, key=lambda ep: ep.event_id or "")
+            if obj not in ended:
+                ended[obj] = (when, primary.event_id, primary.event_rel)
 
 
 SCHEDULE = ("CA701", "CA703", "CA704", "CA705", "CA707", "CA708",

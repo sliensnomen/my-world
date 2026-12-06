@@ -4331,6 +4331,13 @@ def make_endpoint_world_and_run(name):
         return run_case([str(root)])
 
 
+def _norm_message(message: str, ids: tuple[str, ...]) -> str:
+    """把测试 id 替换成占位符，使两种 id 顺序的产物可比较。"""
+    for i in sorted(ids, key=len, reverse=True):
+        message = message.replace(i, '<id>')
+    return message
+
+
 def semantic_ca703(ids):
     import canonlint
     with tempfile.TemporaryDirectory() as td:
@@ -4353,9 +4360,76 @@ def semantic_ca703(ids):
             'when': '2', 'when_sort': 2,
         })
         _, _, findings, _ = canonlint.run(root, 0.85, [])
-        return sorted((f.rule, f.level,
-                       f.message.replace('aa', '<id>').replace('zz', '<id>'))
-                      for f in findings if f.rule == 'CA703')
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, ids))
+                            for f in findings if f.rule == 'CA703'))
+
+
+def semantic_ca703_non_exempt(ids):
+    """创建时间更早、但已经不是第一笔转手：from 不命中时必须报 CA703。"""
+    import canonlint
+    second_id = ids[0]
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for eid in ('gem', 'x', 'y', 'z', 'h'):
+            put_probe_card(root, {'id': eid,
+                                  'type': 'item' if eid == 'gem' else 'character'})
+        put_probe_card(root, {'id': 'h', 'type': 'character', 'status': 'canon',
+                              'owns': ['gem']})
+        put_probe_card(root, {'id': 'ev-create', 'type': 'event',
+                              'event_kind': 'create', 'object': ['gem'],
+                              'when': '1', 'when_sort': 1})
+        # 第一笔转手：创建时间更早且此前无转手，豁免
+        put_probe_card(root, {'id': 'ev-first', 'type': 'event',
+                              'event_kind': 'transfer', 'by': ['h'],
+                              'from': ['h'], 'to': ['y'], 'object': ['gem'],
+                              'when': '2', 'when_sort': 2})
+        # 第二笔转手：from 不是当前持有人，应报 CA703
+        put_probe_card(root, {
+            'id': second_id, 'type': 'event', 'event_kind': 'transfer',
+            'by': ['h'], 'from': ['x'], 'to': ['z'], 'object': ['gem'],
+            'when': '3', 'when_sort': 3,
+        })
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, (second_id,)))
+                            for f in findings if f.rule == 'CA703'))
+
+
+def semantic_ca714_birth_death(ids):
+    """同刻 birth + death：无论 id 顺序如何，都必须报 CA714。"""
+    import canonlint
+    first, second = ids
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        put_probe_card(root, {'id': 'obj', 'type': 'item'})
+        put_probe_card(root, {'id': first, 'type': 'event', 'event_kind': 'birth',
+                              'object': ['obj'], 'when': '1', 'when_sort': 1})
+        put_probe_card(root, {'id': second, 'type': 'event', 'event_kind': 'death',
+                              'object': ['obj'], 'when': '1', 'when_sort': 1})
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, ids))
+                            for f in findings if f.rule == 'CA714'))
+
+
+def semantic_ca714_transform_destroy(ids):
+    """同刻 transform object end + destroy end：两个 end 端点冲突，必须报 CA714。"""
+    import canonlint
+    first, second = ids
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        put_probe_card(root, {'id': 'a', 'type': 'item'})
+        put_probe_card(root, {'id': 'b', 'type': 'item'})
+        put_probe_card(root, {'id': first, 'type': 'event', 'event_kind': 'transform',
+                              'object': ['a'], 'result': ['b'],
+                              'when': '1', 'when_sort': 1})
+        put_probe_card(root, {'id': second, 'type': 'event', 'event_kind': 'destroy',
+                              'object': ['a'], 'when': '1', 'when_sort': 1})
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, ids))
+                            for f in findings if f.rule == 'CA714'))
 
 
 def check_endpoint_boundaries_and_ca703_are_order_independent():
@@ -4364,10 +4438,37 @@ def check_endpoint_boundaries_and_ca703_are_order_independent():
         rc, out, err = make_endpoint_world_and_run(name)
         if rc != 1 or 'CA714' not in out or 'Traceback' in err:
             problems.append((name, rc, out, err))
+
+    # 同刻两笔 transfer 的 id 置换必须给出完全相同的标准化 CA703 结果。
     first = semantic_ca703(('aa', 'bb'))
     second = semantic_ca703(('zz', 'bb'))
     if first != second:
         problems.append(('id-permutation', first, second))
+
+    # 非豁免控制：创建时间更早、但已经不是第一笔转手，必须报 CA703。
+    ctl_a = semantic_ca703_non_exempt(('ev-second',))
+    ctl_b = semantic_ca703_non_exempt(('zz-second',))
+    if ctl_a != ctl_b:
+        problems.append(('non-exempt-permutation', ctl_a, ctl_b))
+    if not any(rule == 'CA703' for rule, _level, _msg in ctl_a):
+        problems.append(('non-exempt-control-missing-ca703', ctl_a))
+
+    # 同刻 birth + death：id 顺序不能影响是否报错。
+    bd_a = semantic_ca714_birth_death(('ev-birth', 'ev-death'))
+    bd_b = semantic_ca714_birth_death(('ev-death', 'ev-birth'))
+    if bd_a != bd_b:
+        problems.append(('birth-death-id-order', bd_a, bd_b))
+    if not any(rule == 'CA714' for rule, _level, _msg in bd_a):
+        problems.append(('birth-death-missing-ca714', bd_a))
+
+    # 同刻 transform + destroy：两个 end 端点冲突，id 顺序不能影响是否报错。
+    td_a = semantic_ca714_transform_destroy(('ev-transform', 'ev-destroy'))
+    td_b = semantic_ca714_transform_destroy(('ev-destroy', 'ev-transform'))
+    if td_a != td_b:
+        problems.append(('transform-destroy-id-order', td_a, td_b))
+    if not any(rule == 'CA714' for rule, _level, _msg in td_a):
+        problems.append(('transform-destroy-missing-ca714', td_a))
+
     return problems
 
 
