@@ -56,9 +56,11 @@ def check_ca702(e: Entry, rel: str, add, leg: str) -> None:
         add("error", f"{view.kind} 事件的 `{leg}` 是空列表——账不平")
 
 
-def apply(entries, run_entry) -> None:
+def apply(entries, run_entry, unified=False) -> None:
+    class_special_types = {"flow", "moment", "shift"}
     for e in entries:
-        run_entry("CA109", e, phase="events")
+        if not (unified and e.meta.get("type") in class_special_types):
+            run_entry("CA109", e, phase="events")
         if not ledger.is_event_card(e):
             continue
         run_entry("CA102", e, phase="events")

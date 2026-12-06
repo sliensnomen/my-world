@@ -270,10 +270,13 @@ def check_cl104(entry, rel, add) -> None:
         add("error", error.message)
 
 
-def check_cl105(context, emit) -> None:
+def check_cl105(context, emit, include_relations=True) -> None:
     model = context["model"]
     index = context["index"]
+    from .model import PERSONAL_RELATIONS
     for _src, edge, src_rel in model.edges:
+        if not include_relations and edge.rel not in PERSONAL_RELATIONS:
+            continue
         if edge.target not in index:
             emit("error", src_rel, f"{edge.rel} 目标 `{edge.target}` 不存在")
     # 时间线条目的 source/affects 同样是跨条目引用（协议 v0.6 §2.6）。

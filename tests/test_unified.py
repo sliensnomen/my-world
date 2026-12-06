@@ -233,6 +233,99 @@ def check_dual_views_preserve_policy_and_class_graph():
         assert views.class_world.find_edge("a", {"depends_on"}, "b") is not None
 
 
+_TEMP_ROOTS = []
+
+
+def make_unified_root(rules=None):
+    holder = tempfile.TemporaryDirectory(prefix="unified-world-")
+    _TEMP_ROOTS.append(holder)
+    root = Path(holder.name)
+    manifest = {
+        "model": "unified",
+        "layout": "entries",
+        "packs": ["core-ca", "core-cl", "pe"],
+        "rules": rules or {},
+    }
+    (root / "world.yaml").write_text(
+        yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    return root
+
+
+def put_card(root, name, meta, body="正文"):
+    path = root / "entries" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "---\n" + yaml.safe_dump(meta, allow_unicode=True) + "---\n" + body,
+        encoding="utf-8",
+    )
+    return path
+
+
+def required_ca_meta(**changes):
+    meta = {
+        "id": "x", "title": "X", "type": "faction", "author": "probe",
+        "date": "2026-01-01", "status": "draft", "load_bearing": False,
+        "canon_refs": [], "conflicts_with": [], "depends_on": [],
+        "superseded_by": None, "ai_assisted": False,
+    }
+    meta.update(changes)
+    return meta
+
+
+def check_unified_rule_ownership_matrix():
+    from unified.audit import run_unified
+
+    root = make_unified_root()
+    put_card(root, "a.md", required_ca_meta(id="a", type="faction") | {
+        "depends_on": ["b"], "extracts": ["b"], "unknown-field": True,
+    })
+    put_card(root, "b.md", {"id": "b", "title": "B", "type": "resource"})
+    result = run_unified(root)
+    rules = [finding.rule for finding in result.findings]
+    assert rules.count("CA106") == 1 and "CL103" not in rules
+    assert "CA107" in rules and "CL104" not in rules
+    assert "PE001" in rules
+
+    root = make_unified_root()
+    put_card(root, "a.md", {
+        "id": "a", "title": "A", "type": "faction", "depends_on": ["b"],
+    })
+    put_card(root, "b.md", {"id": "b", "title": "B", "type": "resource"})
+    result = run_unified(root)
+    assert not any(f.rule in {"CA107", "CL104"} for f in result.findings)
+    assert result.views.class_world.find_edge("a", {"depends_on"}, "b") is not None
+
+
+def check_unified_special_references_and_null():
+    from unified.audit import run_unified
+
+    cases = {
+        "flow.md": {
+            "id": "flow", "title": "流", "type": "flow", "line": "logistics",
+            "from": "ghost", "to": "b", "what": "grain", "amount": 1, "unit": "石",
+        },
+        "moment.md": {
+            "id": "moment", "title": "刻", "type": "moment", "at": 1,
+            "text": "事", "affects": ["b"], "source": "ghost",
+        },
+        "a.md": {
+            "id": "a", "title": "A", "type": "faction", "kin": ["ghost"],
+        },
+        "null.md": {
+            "id": "null", "title": "Null", "type": "faction", "depends_on": None,
+        },
+    }
+    root = make_unified_root()
+    put_card(root, "b.md", {"id": "b", "title": "B", "type": "faction"})
+    for name, meta in cases.items():
+        put_card(root, name, meta)
+    result = run_unified(root)
+    rules = [finding.rule for finding in result.findings]
+    assert rules.count("CL105") == 3
+    assert "CA401" not in rules
+    assert rules.count("CA109") == 1 and "CL110" not in rules
+
+
 def check_world_registry_and_input_fields():
     from judges.cl.model import PERSONAL_RELATIONS
     from judges.registry import select_packs
@@ -297,6 +390,8 @@ CHECKS = (
     ("disabled_rules 校验", check_disabled_rules),
     ("双视图共享事实并保留 CA/class 政策", check_dual_views_preserve_policy_and_class_graph),
     ("world Registry 组合加载与输入字段", check_world_registry_and_input_fields),
+    ("统一规则归属：CA/CL 结构不双报且 PE 见全图", check_unified_rule_ownership_matrix),
+    ("统一专属引用与显式 null 只报一次", check_unified_special_references_and_null),
 )
 
 
