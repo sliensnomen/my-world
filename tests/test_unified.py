@@ -63,6 +63,13 @@ def check_manifest_and_profiles():
         assert cfg.packs == ("core-ca", "core-cl", "pe")
         assert cfg.aliases == Path("entities.yaml")
         assert detect_profile(root) == "unified"
+        # packs 顺序在 YAML 中保留；顺序不同但集合正确仍合法
+        (root / "world.yaml").write_text(
+            "model: unified\nlayout: entries\n"
+            "packs: [pe, core-cl, core-ca]\nrules: {}\n", encoding="utf-8"
+        )
+        cfg = load_world_config(root)
+        assert cfg.packs == ("pe", "core-cl", "core-ca")
         (root / "world.yaml").write_text("model: unified\nlayout: codex\n", encoding="utf-8")
         try:
             load_world_config(root)
@@ -161,6 +168,24 @@ def check_manifest_validation():
         assert_raises_config_error(root, "rules")
 
 
+def check_packs_validation():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 允许加入可选 econ
+        write_manifest(root, packs=["core-ca", "core-cl", "pe", "econ"])
+        cfg = load_world_config(root)
+        assert cfg.packs == ("core-ca", "core-cl", "pe", "econ")
+        # 拒绝重复
+        write_manifest(root, packs=["core-ca", "core-ca", "core-cl", "pe"])
+        assert_raises_config_error(root, "重复")
+        # 拒绝未知包
+        write_manifest(root, packs=["core-ca", "core-cl", "pe", "unknown"])
+        assert_raises_config_error(root, "unknown")
+        # 缺少必需包
+        write_manifest(root, packs=["core-ca", "core-cl"])
+        assert_raises_config_error(root, "缺少")
+
+
 def assert_raises_config_error(root: Path, fragment: str) -> None:
     try:
         load_world_config(root)
@@ -190,8 +215,8 @@ def check_disabled_rules():
         assert "PE999" in str(exc)
     else:
         raise AssertionError("未知规则 id 应报 ConfigError")
-    # on / True 不是禁用值，必须报 ConfigError
-    for bad_value in ("on", True, "ON"):
+    # on / True / OFF 等不是精确 'off'，必须报 ConfigError
+    for bad_value in ("on", True, "ON", "OFF"):
         try:
             disabled_rules(make_cfg({"PE001": bad_value}), registered)
         except ConfigError as exc:
@@ -214,6 +239,7 @@ CHECKS = (
     ("entries/codex 双源报配置错误", check_dual_sources_raise_config_error),
     ("require_unified_config 边界", check_require_unified_config),
     ("manifest 字段校验", check_manifest_validation),
+    ("packs 校验（顺序保留、重复、未知、缺必需）", check_packs_validation),
     ("disabled_rules 校验", check_disabled_rules),
 )
 

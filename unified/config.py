@@ -11,11 +11,12 @@ from typing import Literal, Mapping
 
 import yaml
 
-from store.layout import ENTRY_DIRS, looks_like_world
+from store.layout import looks_like_world
 
 Profile = Literal["legacy-ca", "legacy-class", "unified"]
 
 REQUIRED_PACKS = ("core-ca", "core-cl", "pe")
+ALLOWED_PACKS = set(REQUIRED_PACKS) | {"econ"}
 ALLOWED_KEYS = frozenset({"model", "layout", "packs", "name", "rules", "aliases"})
 MANIFEST_NAME = "world.yaml"
 
@@ -61,10 +62,18 @@ def load_world_config(root: Path) -> WorldConfig:
         raise ConfigError(f"layout 必须是 'entries'，当前为 {layout!r}")
 
     packs_raw = raw.get("packs", [])
-    if not isinstance(packs_raw, list) or set(packs_raw) != set(REQUIRED_PACKS):
+    if not isinstance(packs_raw, list):
+        raise ConfigError(f"packs 必须是列表，当前为 {type(packs_raw).__name__}")
+    if len(packs_raw) != len(set(packs_raw)):
+        raise ConfigError(f"packs 包含重复项: {packs_raw!r}")
+    unknown = set(packs_raw) - ALLOWED_PACKS
+    if unknown:
         raise ConfigError(
-            f"packs 必须是精确集合 {list(REQUIRED_PACKS)}，当前为 {packs_raw!r}"
+            f"packs 包含未知包: {sorted(unknown)}（只允许 {sorted(ALLOWED_PACKS)}）"
         )
+    missing = set(REQUIRED_PACKS) - set(packs_raw)
+    if missing:
+        raise ConfigError(f"packs 缺少必需包: {sorted(missing)}")
     packs = tuple(str(p) for p in packs_raw)
 
     name = raw.get("name", "")
@@ -143,15 +152,14 @@ def detect_profile(root: Path) -> Profile:
 def disabled_rules(config: WorldConfig, registered_pe_ids: set[str]) -> set[str]:
     """返回被关闭的 PE 规则集合，并校验规则 id 与取值合法。
 
-    只接受已注册 PE id 与 off/False；其他 id 或其他值一律抛 ConfigError。
+    只接受已注册 PE id 与精确 'off' / False；其他 id 或其他值一律抛 ConfigError。
     """
     out: set[str] = set()
     for rule_id, value in config.rules.items():
         if rule_id not in registered_pe_ids:
             raise ConfigError(f"未注册的规则 id: {rule_id}")
-        lowered = value.lower() if isinstance(value, str) else None
-        if value is False or lowered == "off":
+        if value is False or value == "off":
             out.add(rule_id)
         else:
-            raise ConfigError(f"规则 {rule_id} 的非法值: {value!r}（只接受 off/False）")
+            raise ConfigError(f"规则 {rule_id} 的非法值: {value!r}（只接受精确 'off' 或 False）")
     return out
