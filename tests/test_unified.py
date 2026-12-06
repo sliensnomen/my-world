@@ -195,6 +195,44 @@ def assert_raises_config_error(root: Path, fragment: str) -> None:
         raise AssertionError(f"应当因 {fragment!r} 报 ConfigError")
 
 
+def check_dual_views_preserve_policy_and_class_graph():
+    from store.parse import read_frontmatter
+    from unified.model import build_views, is_governed, scan_sources
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        path = root / "entries" / "a.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "---\nid: a\ntitle: A\ntype: faction\n"
+            "depends_on: [b]\nkin: [b]\n---\n正文",
+            encoding="utf-8",
+        )
+        raw = read_frontmatter(path, root)
+        assert not is_governed(raw)
+        sources = scan_sources(root)
+        views = build_views(sources)
+        assert views.ca_entries[0].depends_on_requires_annotations is False
+        assert views.class_world.find_edge("a", {"depends_on"}, "b") is not None
+        assert views.class_world.edges_of("kin")
+        assert views.sources.raw_entries[0].meta is views.ca_entries[0].meta
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        path = root / "entries" / "a.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "---\nid: a\ntitle: A\ntype: faction\nstatus: draft\n"
+            "depends_on: [b]\nkin: [b]\n---\n正文",
+            encoding="utf-8",
+        )
+        raw = read_frontmatter(path, root)
+        assert is_governed(raw)
+        views = build_views(scan_sources(root))
+        assert views.ca_entries[0].depends_on_requires_annotations is True
+        assert views.class_world.find_edge("a", {"depends_on"}, "b") is not None
+
+
 def make_cfg(rules=None):
     return WorldConfig(
         model="unified",
@@ -241,6 +279,7 @@ CHECKS = (
     ("manifest 字段校验", check_manifest_validation),
     ("packs 校验（顺序保留、重复、未知、缺必需）", check_packs_validation),
     ("disabled_rules 校验", check_disabled_rules),
+    ("双视图共享事实并保留 CA/class 政策", check_dual_views_preserve_policy_and_class_graph),
 )
 
 
