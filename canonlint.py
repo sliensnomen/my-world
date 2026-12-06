@@ -469,6 +469,16 @@ def _event_kind(value: str) -> str:
         f"或 x- 开头的实验值")
 
 
+def _print_write_result(result, success: str) -> int:
+    if result.error:
+        print(f"error: {result.error}", file=sys.stderr)
+    for finding in result.findings:
+        print(finding)
+    if result.code == 0 and result.entry_id:
+        print(success.format(entry_id=result.entry_id))
+    return result.code
+
+
 def contract_notice() -> str | None:
     """兼容模式（契约缺失 + 显式 WGP_COMPAT_VOCAB）时给用户看的醒目提示；正常模式 None。"""
     status = store.contract_status()
@@ -553,7 +563,8 @@ def main() -> int:
             sp.add_argument("root_pos", type=Path, nargs="?", default=None,
                             help="世界仓库目录（位置参数，等价 --root）")
         if cmd == "new":
-            sp.add_argument("type", nargs="?", choices=sorted(VALID_TYPES))
+            # 统一世界允许 flow/moment/shift 等任意合法 type；legacy 由 store.cmd_new 拒绝。
+            sp.add_argument("type", nargs="?")
             sp.add_argument("title", nargs="?")
             sp.add_argument("--id")
             sp.add_argument("--author")
@@ -599,6 +610,13 @@ def main() -> int:
         if cmd == "new":
             # 层级词表是理论，归判定器；存储层只收下它
             fields = _event_fields_from_args(a)
+            if (a.root / "world.yaml").is_file():
+                from unified.write import create_entry
+
+                result = create_entry(
+                    a.root, a.type, a.title, a.id, fields=fields,
+                    author=a.author, load_bearing=a.load_bearing, layer=a.layer)
+                return _print_write_result(result, "已写入 `{entry_id}`")
             packs, _ = _load_packs([])
             return store.cmd_new(
                 a.root, a.type, a.title, a.id,
@@ -609,6 +627,12 @@ def main() -> int:
             fields = _event_fields_from_args(a) or {}
             fields["event_kind"] = a.kind
             title = a.title or f"{a.kind} 事件"
+            if (a.root / "world.yaml").is_file():
+                from unified.write import create_entry
+
+                result = create_entry(a.root, "event", title, a.id,
+                                      fields=fields, author=a.author)
+                return _print_write_result(result, "已写入 `{entry_id}`")
             packs, _ = _load_packs([])
             return store.cmd_new(
                 a.root, "event", title, a.id,
@@ -616,6 +640,11 @@ def main() -> int:
                 fields=fields,
                 verify=lambda path: _post_write_problems(a.root, path, packs))
         if cmd == "link":
+            if (a.root / "world.yaml").is_file():
+                from unified.write import link_entry
+
+                result = link_entry(a.root, a.src, a.dst, a.kind, a.critical)
+                return _print_write_result(result, "已连线 `{entry_id}`")
             return store.cmd_link(a.root, a.src, a.dst, a.kind, a.critical,
                                   kind_choices=KIND_INITIAL_SET)
         if cmd == "export":

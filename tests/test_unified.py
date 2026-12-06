@@ -651,6 +651,55 @@ def check_real_migration_resolutions():
                 assert not lost, (short, entry_id, side, sorted(lost))
 
 
+def check_unified_write_transactions():
+    from unified.audit import run_unified
+    from unified.write import create_entry, link_entry, update_entry
+
+    root = make_unified_root()
+    put_card(root, "a.md", required_ca_meta(id="a", type="faction")
+             | {"coerces": ["b"]})
+    put_card(root, "b.md", {"id": "b", "title": "B", "type": "faction"})
+
+    result = create_entry(root, "flow", "tax flow", "flow-tax", fields={
+        "line": "logistics", "from": "b", "to": "a",
+        "what": "grain", "amount": 10, "unit": "石",
+    })
+    assert result.code == 1, (result.code, result.error)
+    assert any(finding.rule == "PE008" for finding in result.findings), result.findings
+    assert not (root / "entries/flow/flow-tax.md").exists()
+    assert not any(finding.rule == "PE008" for finding in run_unified(root).findings)
+
+    put_card(root, "c.md", {"id": "c", "title": "C", "type": "faction"})
+    ok = create_entry(root, "flow", "grain flow", "flow-grain", fields={
+        "line": "logistics", "from": "b", "to": "c",
+        "what": "grain", "amount": 10, "unit": "石",
+    })
+    assert ok.code == 0, (ok.code, ok.error, ok.findings)
+    assert (root / "entries/flow/flow-grain.md").is_file()
+
+    before = (root / "entries/a.md").read_bytes()
+    loop = link_entry(root, "a", "a", "fiscal")
+    assert loop.code == 1 and loop.findings
+    assert (root / "entries/a.md").read_bytes() == before
+
+    collide = create_entry(root, "flow", "again", "flow-grain", fields={
+        "line": "logistics", "from": "b", "to": "c",
+        "what": "grain", "amount": 1, "unit": "石",
+    })
+    assert collide.code == 1
+    assert (root / "entries/flow/flow-grain.md").is_file()
+
+    gate = update_entry(root, "a", {"by": ["b"]})
+    assert gate.code == 2 and gate.error == "legs_confirmation_required"
+    assert (root / "entries/a.md").read_bytes() == before
+
+    rc, out, err = run_cli([
+        "new", "location", "港", "--id", "harbor", "--root", str(root),
+    ])
+    assert rc == 0, (rc, out, err)
+    assert (root / "entries/location/harbor.md").is_file()
+
+
 def check_world_registry_and_input_fields():
     from judges.cl.model import PERSONAL_RELATIONS
     from judges.registry import select_packs
@@ -722,6 +771,7 @@ CHECKS = (
     ("迁移 dry-run 冲突与 resolutions 校验", check_migration_plan_conflicts_without_writing),
     ("迁移写入原子性与源世界只读", check_migration_write_atomic_and_source_readonly),
     ("真实沙丘/冰火 resolutions 可迁移", check_real_migration_resolutions),
+    ("统一写事务：跨卡 PE 回滚与 link 自指", check_unified_write_transactions),
 )
 
 
