@@ -145,6 +145,30 @@ def _insert_dependency(entry, dst: str, kind: str,
     return (bom + candidate).encode("utf-8"), None
 
 
+def _replace_fields(entry, updates: dict) -> tuple[bytes | None, str | None]:
+    """整块重写 frontmatter：事件腿/列表等非标量字段走这里（会重排键序）。"""
+    text, bom, nl = store_write._read_file(entry.path)
+    match = FRONTMATTER_RE.match(text)
+    if match is None:
+        return None, "该条目没有可解析的 frontmatter，请手动编辑"
+    before = parse_text(text, entry.rel)
+    if before.duplicate_keys:
+        return None, ("这张卡的 frontmatter 有重复字段 "
+                      f"{sorted(set(before.duplicate_keys))}：先修掉重复再改")
+    transition_error = store_write._status_transition_error(before.meta, updates)
+    if transition_error:
+        return None, transition_error
+    want = dict(before.meta)
+    want.update(updates)
+    if want == before.meta:
+        return b"", None
+    new_fm = store_write._dump_meta(want, nl).rstrip("\r\n")
+    candidate = store_write._splice(text, match, new_fm)
+    if parse_text(candidate, entry.rel).meta != want:
+        return None, "写入自检失败（改后的内容与预期不一致），拒绝写入磁盘"
+    return (bom + candidate).encode("utf-8"), None
+
+
 def link_entry(root: Path, src: str, dst: str, kind: str,
                critical: bool = False) -> WriteResult:
     """给 src 追加 depends_on 边；写后审计新增 error 就恢复源卡原字节。"""
@@ -195,9 +219,22 @@ def update_entry(root: Path, entry_id: str, updates: dict,
             return WriteResult(1, entry_id, [], f"条目 `{entry_id}` 不存在")
         baseline = run_unified(root)
         old = entry.path.read_bytes()
-        code, message = store_write.set_fields(root, entry_id, updates)
-        if code:
-            return WriteResult(code, entry_id, [], message)
+        scalar = all(value is None or isinstance(value, (str, bool, int, float))
+                     for value in updates.values())
+        if scalar:
+            code, message = store_write.set_fields(root, entry_id, updates)
+            if code:
+                return WriteResult(code, entry_id, [], message)
+        else:
+            written, problem = _replace_fields(entry, updates)
+            if problem is not None:
+                return WriteResult(2, entry_id, [], problem)
+            if not written:
+                return WriteResult(0, entry_id, [])
+            try:
+                store_write._atomic_write(entry.path, written.decode("utf-8"))
+            except OSError as exc:
+                return WriteResult(2, entry_id, [], f"写入失败：{exc}")
 
         written = entry.path.read_bytes()
         after = run_unified(root)

@@ -370,6 +370,21 @@ def get_json(base, route):
         return json.loads(response.read())
 
 
+def post_json(base, route, payload):
+    request = urllib.request.Request(
+        base + route, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request) as response:
+            return response.status, response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8")
+
+
+def read_meta(root, entry_id):
+    return store.collect(root)[1][entry_id].meta
+
+
 def write_world_rules(root, rules):
     config = yaml.safe_load((root / "world.yaml").read_text(encoding="utf-8"))
     config["rules"] = rules
@@ -700,6 +715,64 @@ def check_unified_write_transactions():
     assert (root / "entries/location/harbor.md").is_file()
 
 
+def check_unified_http_writes_and_gates():
+    root = make_unified_root()
+    put_card(root, "a.md", required_ca_meta(id="a", type="faction"))
+    with running_server(root, writable=True) as base:
+        status, body = post_json(base, "/api/entry", {
+            "type": "location", "title": "新港", "id": "new-port"})
+        assert status == 201 and json.loads(body)["id"] == "new-port", (status, body)
+        assert (root / "entries/location/new-port.md").is_file()
+
+        status, body = post_json(base, "/api/event", {
+            "event_kind": "modify", "id": "ev-1",
+            "object": ["new-port"], "when": "1", "when_sort": 1})
+        assert status == 201, (status, body)
+
+        status, body = post_json(base, "/api/entry/ev-1", {
+            "updates": {"title": "改名"}})
+        assert status == 200, (status, body)
+        assert read_meta(root, "ev-1")["title"] == "改名"
+
+        before = (root / "entries/event/ev-1.md").read_bytes()
+        status, body = post_json(base, "/api/entry/ev-1", {
+            "updates": {"object": ["ghost"]}})
+        assert status == 409, (status, body)
+        assert json.loads(body)["code"] == "legs_confirmation_required"
+        assert read_meta(root, "ev-1")["object"] != ["ghost"]
+
+        status, body = post_json(base, "/api/entry/ev-1", {
+            "updates": {"object": ["ghost"]}, "confirm_legs": True})
+        assert status == 422, (status, body)
+        assert read_meta(root, "ev-1")["object"] != ["ghost"]
+        assert (root / "entries/event/ev-1.md").read_bytes() == before
+
+        status, body = post_json(base, "/api/entry", {
+            "type": "flow", "title": "粮线", "id": "flow-1",
+            "line": "logistics", "from": "new-port", "to": "a",
+            "what": "grain", "amount": 10, "unit": "石"})
+        assert status == 201, (status, body)
+
+        status, body = post_json(base, "/api/status", {
+            "id": "new-port", "status": "trial"})
+        assert status == 200, (status, body)
+        assert read_meta(root, "new-port")["status"] == "trial"
+
+    gated = make_unified_root(rules={"PE003": "off"})
+    with running_server(gated, writable=True) as base:
+        status, body = post_json(base, "/api/entry", {
+            "type": "location", "title": "港", "id": "port-gate"})
+        assert status == 409, (status, body)
+        assert json.loads(body)["code"] == "judgement_incomplete"
+        assert not (gated / "entries/location/port-gate.md").exists()
+
+    with running_server(gated, writable=True, accept_disabled_rules=True) as base:
+        status, body = post_json(base, "/api/entry", {
+            "type": "location", "title": "港", "id": "port-gate"})
+        assert status == 201, (status, body)
+        assert (gated / "entries/location/port-gate.md").is_file()
+
+
 def check_world_registry_and_input_fields():
     from judges.cl.model import PERSONAL_RELATIONS
     from judges.registry import select_packs
@@ -772,6 +845,7 @@ CHECKS = (
     ("迁移写入原子性与源世界只读", check_migration_write_atomic_and_source_readonly),
     ("真实沙丘/冰火 resolutions 可迁移", check_real_migration_resolutions),
     ("统一写事务：跨卡 PE 回滚与 link 自指", check_unified_write_transactions),
+    ("统一 HTTP 写入与不完整判定门禁", check_unified_http_writes_and_gates),
 )
 
 
