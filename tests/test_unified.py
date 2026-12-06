@@ -430,6 +430,124 @@ def check_check_cli_json_and_exit_matrix():
     assert rc6 == 2 and not out6 and "layout" in err6
 
 
+def make_ca_world(title, body, depends):
+    holder = tempfile.TemporaryDirectory(prefix="migration-ca-")
+    _TEMP_ROOTS.append(holder)
+    root = Path(holder.name)
+    put_card(root, "shared.md", required_ca_meta(
+        id="shared", title=title, type="faction",
+        depends_on=[depends] if isinstance(depends, str) else depends), body=body)
+    return root
+
+
+def put_class_card(root, name, meta, body="正文"):
+    path = root / "codex" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "---\n" + yaml.safe_dump(meta, allow_unicode=True) + "---\n" + body,
+        encoding="utf-8")
+    return path
+
+
+def make_class_world(title, body, depends):
+    holder = tempfile.TemporaryDirectory(prefix="migration-class-")
+    _TEMP_ROOTS.append(holder)
+    root = Path(holder.name)
+    put_class_card(root, "shared.md", {
+        "id": "shared", "title": title, "type": "faction",
+        "depends_on": [depends] if isinstance(depends, str) else depends})
+    (root / "classlint.yaml").write_text("name: probe\nrules: {}\n", encoding="utf-8")
+    return root
+
+
+def tree_hash(root):
+    payload = b"".join(p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file())
+    return hashlib.sha256(payload).hexdigest()
+
+
+def check_migration_plan_conflicts_without_writing():
+    from unified.migrate import (
+        build_migration_plan,
+        load_resolutions,
+        validate_resolutions,
+    )
+
+    canon = make_ca_world("canon-title", "canon-body", "bare-canon")
+    classes = make_class_world("class-title", "class-body", "bare-class")
+    put_card(canon, "canon-only.md",
+             required_ca_meta(id="canon-only", title="只 CA"))
+    put_class_card(classes, "class-only.md",
+                   {"id": "class-only", "title": "只 CL", "type": "faction"})
+    put_card(canon, "same.md",
+             required_ca_meta(id="same", title="同", type="faction"), body="同文")
+    put_class_card(classes, "same.md",
+                   {"id": "same", "title": "同", "type": "faction"}, body="同文")
+
+    before = tree_hash(canon) + tree_hash(classes)
+    plan = build_migration_plan(canon, classes)
+    assert tree_hash(canon) + tree_hash(classes) == before, "dry-run 改动了源世界"
+
+    assert [(c.entry_id, c.field) for c in plan.conflicts] == [
+        ("shared", "body"), ("shared", "depends_on"), ("shared", "title"),
+    ]
+    assert plan.required_actions == {"shared": "merge", "same": "merge"}
+    assert set(plan.cards) == {"shared", "canon-only", "class-only", "same"}
+    assert plan.cards["canon-only"]["class"] is None
+    assert plan.cards["class-only"]["canon"] is None
+    assert not (canon.parent / "out").exists()
+
+    try:
+        validate_resolutions(plan, {"entries": {}})
+    except ConfigError as exc:
+        assert "action" in str(exc)
+    else:
+        raise AssertionError("缺少 action: merge 却通过校验")
+
+    good = {"entries": {
+        "shared": {"action": "merge", "fields": {
+            "title": "canon", "body": "class", "depends_on": "union"}},
+        "same": {"action": "merge"},
+    }}
+    validate_resolutions(plan, good)
+
+    same_action = {"same": {"action": "merge"}}
+    bad_cases = [
+        ({"entries": {"ghost": {"action": "merge"}}}, "ghost"),
+        ({"entries": {"shared": {"action": "choose"}, **same_action}}, "action"),
+        ({"entries": {"shared": {"action": "merge", "fields": {
+            "title": "canon", "body": "class", "depends_on": "union",
+            "unknown": "canon"}}, **same_action}}, "unknown"),
+        ({"entries": {"shared": {"action": "merge", "fields": {
+            "title": "union", "body": "class", "depends_on": "union"}},
+            **same_action}}, "union"),
+        ({"entries": {"shared": {"action": "merge", "fields": {
+            "title": "canon", "depends_on": "union"}}, **same_action}}, "body"),
+    ]
+    for resolutions, needle in bad_cases:
+        try:
+            validate_resolutions(plan, resolutions)
+        except ConfigError as exc:
+            assert needle in str(exc), (needle, str(exc))
+        else:
+            raise AssertionError(f"非法 resolutions 通过了校验: {resolutions}")
+
+    res_path = canon / "resolutions.yaml"
+    res_path.write_text(yaml.safe_dump(good, allow_unicode=True), encoding="utf-8")
+    assert load_resolutions(res_path) == good
+
+    bad_path = canon / "bad-resolutions.yaml"
+    bad_path.write_text("entries: []\n", encoding="utf-8")
+    try:
+        load_resolutions(bad_path)
+    except ConfigError as exc:
+        assert "entries" in str(exc)
+    else:
+        raise AssertionError("entries 非映射却通过校验")
+
+    rc, out, _ = run_cli(["migrate", "unify", str(canon), str(classes)])
+    assert rc == 0 and "shared" in out and "title" in out
+
+
 def check_world_registry_and_input_fields():
     from judges.cl.model import PERSONAL_RELATIONS
     from judges.registry import select_packs
@@ -498,6 +616,7 @@ CHECKS = (
     ("统一专属引用与显式 null 只报一次", check_unified_special_references_and_null),
     ("统一 check CLI：JSON 与退出码矩阵", check_check_cli_json_and_exit_matrix),
     ("统一 export facets 与缓存失效", check_unified_export_facets_and_cache),
+    ("迁移 dry-run 冲突与 resolutions 校验", check_migration_plan_conflicts_without_writing),
 )
 
 

@@ -108,6 +108,36 @@ def _check(args) -> int:
         return _error(exc)
 
 
+def _migrate(args) -> int:
+    from unified.migrate import (
+        build_migration_plan,
+        load_resolutions,
+        validate_resolutions,
+    )
+
+    try:
+        plan = build_migration_plan(Path(args.canon_root), Path(args.class_root))
+        if args.resolutions:
+            validate_resolutions(plan, load_resolutions(args.resolutions))
+    except (ConfigError, ContractError) as exc:
+        return _error(exc)
+
+    shared = len(plan.required_actions)
+    canon_only = sum(1 for card in plan.cards.values() if card["class"] is None)
+    class_only = sum(1 for card in plan.cards.values() if card["canon"] is None)
+    print(f"迁移计划：共有 {shared} 张卡 | 单方 {canon_only} CA / {class_only} class"
+          f" | 冲突 {len(plan.conflicts)} 处")
+    for conflict in plan.conflicts:
+        print(f"  [{conflict.entry_id}] {conflict.field}: canon ≠ class")
+    if args.resolutions:
+        print(f"resolutions 校验通过：{args.resolutions}")
+    else:
+        print("dry-run：未写任何文件。为共有 id 提供 action: merge 的 resolutions 后再写。")
+    if args.write:
+        return _error("--write 将在迁移写入任务中开放")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="canonlint")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -120,6 +150,16 @@ def main(argv=None) -> int:
     check.add_argument("--pack", action="append", default=[], choices=["econ"])
     check.add_argument("--accept-disabled-rules", action="store_true")
     check.set_defaults(handler=_check)
+
+    migrate = subparsers.add_parser(
+        "migrate", help="把独立 CA / class 世界合并为统一世界（默认 dry-run）")
+    migrate.add_argument("target", choices=["unify"])
+    migrate.add_argument("canon_root", type=Path)
+    migrate.add_argument("class_root", type=Path)
+    migrate.add_argument("--output", type=Path, default=None)
+    migrate.add_argument("--write", action="store_true")
+    migrate.add_argument("--resolutions", type=Path, default=None)
+    migrate.set_defaults(handler=_migrate)
 
     args = parser.parse_args(argv)
     try:
