@@ -285,6 +285,37 @@ def derive_membership(index: dict[str, Entry]) -> dict[str, dict[str, str]]:
     return last
 
 
+@dataclass(frozen=True)
+class Endpoint:
+    kind: str
+    obj: str
+    when_sort: float
+    event_id: str
+    event_rel: str
+
+
+def endpoint_boundaries(index):
+    """统一端点事实源：每个事件对客体存在窗口的贡献。
+
+    birth/create 开窗，death/destroy 关窗；transform 对 object 关窗、对 result 开窗。
+    返回按 ordered_events 排序的 Endpoint 序列；同一事件内去重，同刻事件不额外排序。
+    """
+    out = []
+    for entry, view in ordered_events(index):
+        starts = view.kind in ("birth", "create")
+        ends = view.kind in ("death", "destroy")
+        if starts or ends:
+            for obj in dict.fromkeys(view.legs.get("object", [])):
+                out.append(Endpoint("start" if starts else "end", obj,
+                                    view.when_sort, entry.id, entry.rel))
+        elif view.kind == "transform":
+            for obj in dict.fromkeys(view.legs.get("object", [])):
+                out.append(Endpoint("end", obj, view.when_sort, entry.id, entry.rel))
+            for obj in dict.fromkeys(view.legs.get("result", [])):
+                out.append(Endpoint("start", obj, view.when_sort, entry.id, entry.rel))
+    return out
+
+
 def existence_windows(index: dict[str, Entry]) -> dict[str, tuple[float | None, float | None]]:
     """每个客体的存在窗口 (起点, 终点)：birth/create 开窗，death/destroy 关窗。
 
@@ -294,20 +325,10 @@ def existence_windows(index: dict[str, Entry]) -> dict[str, tuple[float | None, 
     同一端点出现多次取最早：先死先算。
     """
     windows: dict[str, list] = {}
-    for e, v in ordered_events(index):
-        if v.kind in ("birth", "create"):
-            for obj in v.legs.get("object", []):
-                w = windows.setdefault(obj, [None, None])
-                w[0] = v.when_sort if w[0] is None else min(w[0], v.when_sort)
-        elif v.kind in ("death", "destroy"):
-            for obj in v.legs.get("object", []):
-                w = windows.setdefault(obj, [None, None])
-                w[1] = v.when_sort if w[1] is None else min(w[1], v.when_sort)
-        elif v.kind == "transform":
-            for obj in v.legs.get("object", []):
-                w = windows.setdefault(obj, [None, None])
-                w[1] = v.when_sort if w[1] is None else min(w[1], v.when_sort)
-            for new_id in v.legs.get("result", []):
-                w = windows.setdefault(new_id, [None, None])
-                w[0] = v.when_sort if w[0] is None else min(w[0], v.when_sort)
+    for ep in endpoint_boundaries(index):
+        w = windows.setdefault(ep.obj, [None, None])
+        if ep.kind == "start":
+            w[0] = ep.when_sort if w[0] is None else min(w[0], ep.when_sort)
+        else:
+            w[1] = ep.when_sort if w[1] is None else min(w[1], ep.when_sort)
     return {k: (w[0], w[1]) for k, w in windows.items()}

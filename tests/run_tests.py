@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import yaml
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,7 +47,7 @@ CASES: list[tuple[str, list[str]]] = [
     ("world-middle-earth", ["tests/world-middle-earth"]),
     ("world-econ", ["tests/world-econ"]),
     ("world-econ+pack-econ", ["tests/world-econ", "--pack", "econ"]),
-    # 1.4 econ 食物链（协议 1.34）：缺口 warning 与 import/justification 放行一起钉住。
+    # 1.4 econ 食物链（协议 1.35）：缺口 warning 与 import/justification 放行一起钉住。
     # 默认 exit=0、--strict exit=1，证明 CA603 缺口确实是 warning。
     ("world-econ-food+pack-econ", ["tests/world-econ-food", "--pack", "econ"]),
     ("world-econ-food+pack-econ+strict", ["tests/world-econ-food", "--pack", "econ", "--strict"]),
@@ -4281,6 +4282,95 @@ def check_entry_isolation_does_not_recurse() -> list[str]:
     return problems
 
 
+def put_probe_card(root, meta):
+    base = {
+        'title': meta['id'], 'author': 'probe', 'date': '2026-01-01',
+        'status': 'draft', 'load_bearing': False, 'canon_refs': [],
+        'conflicts_with': [], 'depends_on': [], 'superseded_by': None,
+        'ai_assisted': False,
+    }
+    base.update(meta)
+    directory = 'events' if base['type'] == 'event' else 'items'
+    path = root / 'entries' / directory / f"{base['id']}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('---\n' + yaml.safe_dump(base, sort_keys=False) + '---\n正文。',
+                    encoding='utf-8')
+
+
+def make_endpoint_world_and_run(name):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for eid in ('a', 'b', 'c'):
+            put_probe_card(root, {'id': eid, 'type': 'item'})
+        events = {
+            'second-transform': [
+                {'id': 't1', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['b'], 'when': '1', 'when_sort': 1},
+                {'id': 't2', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['c'], 'when': '2', 'when_sort': 2},
+            ],
+            'result-reborn': [
+                {'id': 't1', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['b'], 'when': '1', 'when_sort': 1},
+                {'id': 'b1', 'type': 'event', 'event_kind': 'birth',
+                 'object': ['b'], 'when': '2', 'when_sort': 2},
+            ],
+            'shared-result': [
+                {'id': 't1', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['b'], 'when': '1', 'when_sort': 1},
+                {'id': 't2', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['c'], 'result': ['b'], 'when': '2', 'when_sort': 2},
+            ],
+            'self-transform': [
+                {'id': 't1', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['a'], 'when': '1', 'when_sort': 1},
+            ],
+        }[name]
+        for meta in events:
+            put_probe_card(root, meta)
+        return run_case([str(root)])
+
+
+def semantic_ca703(ids):
+    import canonlint
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for eid in ('gem', 'x', 'y', 'z'):
+            put_probe_card(root, {'id': eid, 'type': 'item' if eid == 'gem' else 'character'})
+        put_probe_card(root, {'id': 'h', 'type': 'character', 'status': 'canon',
+                              'owns': ['gem']})
+        put_probe_card(root, {'id': 'ev-create', 'type': 'event', 'event_kind': 'create',
+                              'object': ['gem'], 'when': '1', 'when_sort': 1})
+        first, second = ids
+        put_probe_card(root, {
+            'id': first, 'type': 'event', 'event_kind': 'transfer',
+            'by': ['h'], 'from': ['x'], 'to': ['y'], 'object': ['gem'],
+            'when': '2', 'when_sort': 2,
+        })
+        put_probe_card(root, {
+            'id': second, 'type': 'event', 'event_kind': 'transfer',
+            'by': ['h'], 'from': ['y'], 'to': ['z'], 'object': ['gem'],
+            'when': '2', 'when_sort': 2,
+        })
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return sorted((f.rule, f.level,
+                       f.message.replace('aa', '<id>').replace('zz', '<id>'))
+                      for f in findings if f.rule == 'CA703')
+
+
+def check_endpoint_boundaries_and_ca703_are_order_independent():
+    problems = []
+    for name in ('second-transform', 'result-reborn', 'shared-result', 'self-transform'):
+        rc, out, err = make_endpoint_world_and_run(name)
+        if rc != 1 or 'CA714' not in out or 'Traceback' in err:
+            problems.append((name, rc, out, err))
+    first = semantic_ca703(('aa', 'bb'))
+    second = semantic_ca703(('zz', 'bb'))
+    if first != second:
+        problems.append(('id-permutation', first, second))
+    return problems
+
+
 def main() -> int:
     update = "--update" in sys.argv[1:]
     failures: list[str] = []
@@ -4440,6 +4530,8 @@ def main() -> int:
          check_bad_event_kind_and_empty_index_are_isolated),
         ("单卡异常隔离不递归调用 CA100/CL100",
          check_entry_isolation_does_not_recurse),
+        ("统一端点账本：transform 边界与 CA703 同刻 id 序无关",
+         check_endpoint_boundaries_and_ca703_are_order_independent),
     ]
     for label, check in extras:
         problems = check()

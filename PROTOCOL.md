@@ -15,7 +15,7 @@
 > 2. 代码 + 测试 —— 行为由 `tests/snapshots/` 与 `classlint/tests/` 钉死；
 > 3. 本文档 —— 规则表（§6.3，**48 条**）与代码逐条互证，其余叙述是当时的意图；与代码不一致时以代码为准。
 >
-> 版本号只有一个来源：`canonlint.py` 的 `PROTOCOL_VERSION = "1.34"`（即 JSON 输出里的 `protocol_version`）。
+> 版本号只有一个来源：`canonlint.py` 的 `PROTOCOL_VERSION = "1.35"`（即 JSON 输出里的 `protocol_version`）。
 > 契约版本只有一个来源：`world.schema.json` 的 `x-contract-version = "0.9"`（即 JSON 输出里的 `contract_version`）；修订史里提到的 `0.2` 等是当时值。
 > 标题里的 v1.0.1 是这份文档当年的修订号，不再表示“已冻结”的承诺——**先有工具，才有协议**。
 >
@@ -394,7 +394,7 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 | CA504 | report | 变更/降级影响报告：输出变更条目的下游传递闭包（**不含主体自身**——`--impact x` 问的是「谁依赖 x」，环由 CA502 单独报） |
 | CA701 | warning | 时序倒流：事件 A 的 `depends_on` 里有事件 B，两边都有 `when_sort` 且 B > A（要求 B ≤ A，相等合法）。任一边缺 `when_sort` 即豁免；非 `type: event` 的卡不参与。**`when_sort` 相等即同刻，同刻没有先后**——流水里的 id 序只是输出稳定键，不是时序（协议 1.8） |
 | CA702 | error | 账不平：完整事件的必填腿缺失或为空（`transfer`/`custody`/`grant` 要 `by`+`to`+`object`，`move` 要 `object`+`to`，`create`/`destroy`/`birth`/`death`/`modify` 要 `object`，`join` 要 `by`+`to`，`leave` 要 `by`+`from`，`transform` 要 `object`+`result`）。腿形状写坏归 CA109，不双报 |
-| CA703 | warning | 无源之财 + 交出者不是持有人：`transfer`/`grant` 的客体在它之前没有任何持有证据——只认 **canon** 卡上的 `owns` 断言（draft/archived 是草稿/旧稿）与更早流水；本世界内 `create`/`birth` 过的客体，**只有第一笔**转手允许来源不在断言里（造物者不可知），之后的每一笔 `from` 都必须命中该客体的当前持有证据（协议 1.16，issue #42）。事件自身缺 `when_sort` 即豁免 |
+| CA703 | warning | 无源之财 + 交出者不是持有人：`transfer`/`grant` 的客体在它之前没有任何持有证据——只认 **canon** 卡上的 `owns` 断言（draft/archived 是草稿/旧稿）与更早流水；本世界内 `create`/`birth` 过的客体，**只有第一笔**转手允许来源不在断言里（造物者不可知），之后的每一笔 `from` 都必须命中该客体的当前持有证据（协议 1.16，issue #42）。**同刻多笔** `transfer`/`grant` 按 `(object, when_sort)` 分批次：同批共享第一笔豁免和上一严格时刻持有证据，不拿同批另一笔的 `to` 当历史；批次落点不一致时保留全部候选，不按 id 选一笔（协议 1.35）。事件自身缺 `when_sort` 即豁免 |
 | CA704 | error/warning | 结论与流水打架：手写 `owns` 断言与流水推出的最终持有者不一致（只对有 `transfer`/`grant` 流水的客体比对；无流水的客体断言即全部历史）。**多值受方 = 归属未定序**：最终那笔的 `to` 多于一个 id 时，派生状态的报告取第一个，CA704 对列表里任一受方的断言都放行；更早一笔的受方已被转手，不放行。**同刻多笔转让**（协议 1.8/1.10）：同一客体在最大 `when_sort` 上有多笔转让且受方集合不同 → **warning**「归属未定序」，不许按 id 序挑一笔当最终持有者；该 warning **与有没有 `owns` 断言无关，每客体只报一条**（协议 1.10）；受方集合一致则按一致集合对账，仍是 error |
 | CA705 | warning | 死人做活事：事件的 `by` 里有人在**严格更早**（`when_sort` 较小）的事件里已 `death`；同刻不算。**`death` 事件自身也查**（协议 1.8）：死者不能再当任何事件的施动者，包括另一笔 `death` |
 | CA706 | warning | 半截事件：`when` 与 `event_kind` 只给了一个。两个都给才是完整事件，都不给就是普通史料卡（协议 1.1 的世界在 1.2 下不红） |
@@ -412,7 +412,7 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 | CA718 | error | 承接链不成立：承接者未定档（draft/archived）、类型与原条目不同、或 `superseded_by` 互相承接成环——降级处置没有终点 |
 | CA717 | error | 事件腿指向的实体类型与事件语义不符（`by` 只收 character/faction；`join` 的 to 只收 faction；`move` 的 to/from 只收 location；`birth` 的 object 只收 character；`destroy` 的 object 只收 item/location 等）——不是所有 id 都能当所有腿 |
 | CA716 | warning | `when` 是数字且与 `when_sort` 方向相反：同一客体的两个事件，编号小的 when 更大——故事时间与排序号对不上 |
-| CA714 | error | 端点事件不唯一或顺序矛盾：同一客体出现两次 `birth`/`create`、两次 `death`/`destroy`，或先死后生；`transform` 的 result 早已出生/终结，或客体在销毁后又被 transform |
+| CA714 | error | 端点事件不唯一或顺序矛盾：同一客体出现两次 `birth`/`create`、两次 `death`/`destroy`，或先死后生；`transform` 的 result 早已出生/终结，或客体在销毁后又被 transform，或同一笔 `transform` 的 `object` 与 `result` 有交集（自转化）。存在窗口统一从 `endpoint_boundaries()` 折叠；同刻端点事件不额外按 id 排序（协议 1.35） |
 | CA109（元数据） | error | `title` / `author` 必须是非空字符串；关系边指向自己（自指）也报 CA109 |
 
 **无传递违规原则：** CA402/CA404/CA405 只判**直接边**的违规。A 引用 B、B 违规并不使 A 连带违规；"连带影响"是 CA504 报告的职责，不是 error 的传染。
@@ -443,7 +443,7 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 
 ```json
 {
-  "protocol_version": "1.34",
+  "protocol_version": "1.35",
   "entries": 12,
   "findings": [
     {"rule": "CA402", "level": "error", "entry": "gray-harbor-fleet",
