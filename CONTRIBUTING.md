@@ -59,6 +59,7 @@ python3 tests/test_schema.py
 python3 tests/test_store.py
 python3 tests/test_serve.py
 python3 tests/test_docs.py
+python3 tests/test_unified.py
 python3 classlint/tests/run_tests.py
 python3 spine/tests/run_tests.py
 ```
@@ -125,6 +126,7 @@ python3 tests/test_schema.py          # 契约 ↔ 代码常量
 python3 tests/test_store.py           # 存储层边界与写入路径
 python3 tests/test_serve.py           # 接口（serve.py）与解析器（wgp-client.js），含后端 fail-fast
 python3 tests/test_docs.py            # 文档里的数字 ↔ 代码
+python3 tests/test_unified.py         # 统一世界配置与 profile 识别
 python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
 python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契约自检 + 依赖方向锁 + 迁移对账
 ```
@@ -145,7 +147,7 @@ python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契�
 
 | 检查名（分支保护依赖） | 跑什么 |
 |---|---|
-| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `spine/tests/run_tests.py`（spine 冻结区） |
+| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `tests/test_unified.py` → `spine/tests/run_tests.py`（spine 冻结区） |
 | `classlint (3.12)` / `classlint (3.14)` | `classlint/tests/run_tests.py` |
 
 **CI 不审计这个仓库本身**（为什么：本仓库没有 `entries/` 之类的入口目录，`canonlint . --strict`

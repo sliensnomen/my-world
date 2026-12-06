@@ -287,7 +287,7 @@ def check_test_counts_match_docs():
     cases = list_len(run_file, "CASES")
     # 套数不写死：磁盘上有什么就以什么为准——新加一套，README / CONTRIBUTING / CI / 这里
     # 四处都必须跟着变，否则这一项红。
-    order = ["run_tests.py", "test_schema.py", "test_store.py", "test_serve.py", "test_docs.py"]
+    order = ["run_tests.py", "test_schema.py", "test_store.py", "test_serve.py", "test_docs.py", "test_unified.py"]
     on_disk = test_suite_files()
     assert sorted(order) == sorted(on_disk), (
         f"tests/ 里的套件与这份清单不一致：磁盘 {on_disk}，清单 {order}"
@@ -299,6 +299,7 @@ def check_test_counts_match_docs():
         "test_store.py": list_len(ROOT / "tests/test_store.py", "CHECKS"),
         "test_serve.py": list_len(ROOT / "tests/test_serve.py", "CHECKS"),
         "test_docs.py": list_len(ROOT / "tests/test_docs.py", "CHECKS"),
+        "test_unified.py": list_len(ROOT / "tests/test_unified.py", "CHECKS"),
     }
     ran = ci_scripts("canonlint")
     for name in order:  # 每一套都得在 CI 里真的跑，不能只在文档里写着

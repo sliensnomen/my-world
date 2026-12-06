@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""统一世界配置（unified/）与三种 profile 识别。
+
+跑：python3 tests/test_unified.py
+
+这些检查钉死 manifest 的解析、三种 profile 的保守识别，以及规则开关的验证。
+旧 CLI / registry / 协议版本行为不应因本文件而改变。
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import yaml
+import canonlint
+import store
+from classlint import classlint
+
+from unified.config import (
+    Profile,
+    WorldConfig,
+    ConfigError,
+    load_world_config,
+    require_unified_config,
+    detect_profile,
+    disabled_rules,
+)
+
+CARD = "---\nid: x\ntitle: x\ntype: character\nauthor: t\ndate: 2026-01-01\nstatus: canon\nload_bearing: false\nai_assisted: false\n---\n\n正文\n"
+
+
+def write_manifest(root: Path, **fields: object) -> None:
+    data: dict[str, object] = {
+        "model": "unified",
+        "layout": "entries",
+        "packs": ["core-ca", "core-cl", "pe"],
+        "rules": {},
+    }
+    data.update(fields)
+    (root / "world.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+
+
+def check_manifest_and_profiles():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "world.yaml").write_text(
+            "model: unified\nlayout: entries\n"
+            "packs: [core-ca, core-cl, pe]\nrules: {}\n", encoding="utf-8"
+        )
+        cfg = load_world_config(root)
+        assert cfg.model == "unified" and cfg.layout == "entries"
+        assert cfg.packs == ("core-ca", "core-cl", "pe")
+        assert cfg.aliases == Path("entities.yaml")
+        assert detect_profile(root) == "unified"
+        (root / "world.yaml").write_text("model: unified\nlayout: codex\n", encoding="utf-8")
+        try:
+            load_world_config(root)
+        except ConfigError as exc:
+            assert "layout" in str(exc)
+        else:
+            raise AssertionError("非法 layout 被接受")
+
+
+def check_legacy_detection_without_manifest():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 无 manifest，有 entries/ → legacy-ca
+        (root / "entries").mkdir()
+        (root / "entries" / "x.md").write_text(CARD, encoding="utf-8")
+        assert detect_profile(root) == "legacy-ca"
+        # 无 manifest，有 codex/ → legacy-class
+        root = Path(td) / "class"
+        (root / "codex").mkdir(parents=True)
+        (root / "codex" / "x.md").write_text(CARD, encoding="utf-8")
+        assert detect_profile(root) == "legacy-class"
+
+
+def check_dual_sources_raise_config_error():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "entries").mkdir()
+        (root / "entries" / "x.md").write_text(CARD, encoding="utf-8")
+        (root / "codex").mkdir()
+        (root / "codex" / "x.md").write_text(CARD, encoding="utf-8")
+        try:
+            detect_profile(root)
+        except ConfigError as exc:
+            assert "entries" in str(exc) and "codex" in str(exc)
+        else:
+            raise AssertionError("entries/codex 双源未报配置错误")
+
+
+def check_require_unified_config():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        try:
+            require_unified_config(root)
+        except ConfigError as exc:
+            assert "manifest" in str(exc).lower() or "world.yaml" in str(exc)
+        else:
+            raise AssertionError("缺 manifest 时未报配置错误")
+        write_manifest(root)
+        cfg = require_unified_config(root)
+        assert isinstance(cfg, WorldConfig)
+        assert cfg.model == "unified"
+
+
+def check_manifest_validation():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 非映射
+        (root / "world.yaml").write_text("- not a mapping\n", encoding="utf-8")
+        assert_raises_config_error(root, "mapping")
+        # 未知键
+        write_manifest(root, extra_field=True)
+        assert_raises_config_error(root, "extra_field")
+        # 错误 model
+        write_manifest(root, model="legacy")
+        assert_raises_config_error(root, "model")
+        # 错误 layout
+        write_manifest(root, layout="codex")
+        assert_raises_config_error(root, "layout")
+        # 错误 packs
+        write_manifest(root, packs=["core-ca"])
+        assert_raises_config_error(root, "packs")
+        # aliases 不是相对路径 / 越界
+        write_manifest(root, aliases="/etc/passwd")
+        assert_raises_config_error(root, "aliases")
+        # rules 不是映射
+        write_manifest(root, rules=["PE001"])
+        assert_raises_config_error(root, "rules")
+
+
+def assert_raises_config_error(root: Path, fragment: str) -> None:
+    try:
+        load_world_config(root)
+    except ConfigError as exc:
+        assert fragment in str(exc), f"期望出现 {fragment!r}，实际: {exc}"
+    else:
+        raise AssertionError(f"应当因 {fragment!r} 报 ConfigError")
+
+
+def make_cfg(rules=None):
+    return WorldConfig(
+        model="unified",
+        layout="entries",
+        packs=("core-ca", "core-cl", "pe"),
+        rules=rules or {},
+    )
+
+
+def check_disabled_rules():
+    registered = {"PE001", "PE002", "PE003"}
+    # 正常关闭
+    assert disabled_rules(make_cfg({"PE001": "off", "PE002": False}), registered) == {"PE001", "PE002"}
+    # on / True 不禁用
+    assert disabled_rules(make_cfg({"PE001": "on", "PE002": True}), registered) == set()
+    # 未知 id
+    try:
+        disabled_rules(make_cfg({"PE999": "off"}), registered)
+    except ConfigError as exc:
+        assert "PE999" in str(exc)
+    else:
+        raise AssertionError("未知规则 id 应报 ConfigError")
+    # 非法值
+    try:
+        disabled_rules(make_cfg({"PE001": "warn"}), registered)
+    except ConfigError as exc:
+        assert "PE001" in str(exc)
+    else:
+        raise AssertionError("非法规则值应报 ConfigError")
+
+
+CHECKS = (
+    ("manifest 解析与 profile 识别", check_manifest_and_profiles),
+    ("无 manifest 时的 legacy 识别", check_legacy_detection_without_manifest),
+    ("entries/codex 双源报配置错误", check_dual_sources_raise_config_error),
+    ("require_unified_config 边界", check_require_unified_config),
+    ("manifest 字段校验", check_manifest_validation),
+    ("disabled_rules 校验", check_disabled_rules),
+)
+
+
+def main() -> int:
+    failed = 0
+    for name, fn in CHECKS:
+        try:
+            fn()
+        except AssertionError as e:
+            print(f"FAIL {name}: {e}")
+            failed += 1
+        except Exception as e:  # noqa: BLE001
+            print(f"FAIL {name}: {type(e).__name__}: {e}")
+            failed += 1
+        else:
+            print(f"PASS {name}")
+    total = len(CHECKS)
+    if failed:
+        print(f"\n{total} 项检查 | {failed} 项失败")
+        return 1
+    print(f"\n{total} 项检查 | 全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
