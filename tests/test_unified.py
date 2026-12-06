@@ -483,6 +483,10 @@ def check_migration_plan_conflicts_without_writing():
     put_class_card(classes, "same.md",
                    {"id": "same", "title": "同", "type": "faction"}, body="同文")
 
+    out_holder = tempfile.TemporaryDirectory(prefix="migration-dry-")
+    _TEMP_ROOTS.append(out_holder)
+    out = Path(out_holder.name) / "out"
+
     before = tree_hash(canon) + tree_hash(classes)
     plan = build_migration_plan(canon, classes)
     assert tree_hash(canon) + tree_hash(classes) == before, "dry-run 改动了源世界"
@@ -494,7 +498,7 @@ def check_migration_plan_conflicts_without_writing():
     assert set(plan.cards) == {"shared", "canon-only", "class-only", "same"}
     assert plan.cards["canon-only"]["class"] is None
     assert plan.cards["class-only"]["canon"] is None
-    assert not (canon.parent / "out").exists()
+    assert not out.exists()
 
     try:
         validate_resolutions(plan, {"entries": {}})
@@ -546,6 +550,105 @@ def check_migration_plan_conflicts_without_writing():
 
     rc, out, _ = run_cli(["migrate", "unify", str(canon), str(classes)])
     assert rc == 0 and "shared" in out and "title" in out
+
+
+def check_migration_write_atomic_and_source_readonly():
+    from unified.audit import run_unified
+    from unified.migrate import build_migration_plan, write_unified
+
+    canon = make_ca_world("canon-title", "canon-body", [])
+    classes = make_class_world("class-title", "class-body", [])
+    out_holder = tempfile.TemporaryDirectory(prefix="migration-out-")
+    _TEMP_ROOTS.append(out_holder)
+    base = Path(out_holder.name)
+    output = base / "out"
+    output2 = base / "out-occupied"
+    plan = build_migration_plan(canon, classes)
+    resolutions = {"entries": {"shared": {
+        "action": "merge",
+        "fields": {"title": "canon", "body": "canon", "depends_on": "union"},
+    }}}
+
+    before = tree_hash(canon) + tree_hash(classes)
+    result = write_unified(plan, resolutions, output)
+    assert tree_hash(canon) + tree_hash(classes) == before, "迁移写入了源世界"
+    assert (output / "world.yaml").is_file()
+    assert result.output == output
+    assert not result.remaining_findings, result.remaining_findings
+    assert result.report["entries"] == 1
+
+    unified = run_unified(output)
+    merged = {entry.id: entry for entry in unified.views.ca_entries}
+    assert merged["shared"].meta["title"] == "canon-title"
+    assert merged["shared"].meta["type"] == "faction"
+    assert merged["shared"].body.strip() == "canon-body"
+
+    output2.mkdir()
+    (output2 / "occupied.txt").write_text("do not overwrite", encoding="utf-8")
+    try:
+        write_unified(plan, resolutions, output2)
+    except ConfigError as exc:
+        assert "非空" in str(exc)
+    else:
+        raise AssertionError("非空输出目录被接受")
+    assert (output2 / "occupied.txt").is_file()
+
+    failures = (
+        ("missing-action", {"entries": {}}),
+        ("missing-field", {"entries": {"shared": {
+            "action": "merge",
+            "fields": {"title": "canon", "depends_on": "union"}}}}),
+        ("union-on-body", {"entries": {"shared": {
+            "action": "merge",
+            "fields": {"title": "canon", "body": "union",
+                       "depends_on": "union"}}}}),
+    )
+    for name, bad in failures:
+        target = base / name
+        try:
+            write_unified(plan, bad, target)
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError(f"{name} 应报 ConfigError")
+        assert not target.exists(), f"{name} 失败后仍创建了输出目录"
+
+
+def check_real_migration_resolutions():
+    from unified.audit import run_unified
+    from unified.migrate import (
+        build_migration_plan,
+        load_resolutions,
+        validate_resolutions,
+        write_unified,
+    )
+
+    for short in ("arrakis", "westeros"):
+        canon = ROOT / "tests" / f"world-{short}"
+        classes = ROOT / "classlint" / "tests" / f"world-{short}"
+        plan = build_migration_plan(canon, classes)
+        resolutions = load_resolutions(
+            ROOT / "tests" / "migrations" / f"{short}.resolutions.yaml")
+        validate_resolutions(plan, resolutions)
+
+        holder = tempfile.TemporaryDirectory(prefix=f"migrated-{short}-")
+        _TEMP_ROOTS.append(holder)
+        before = tree_hash(canon) + tree_hash(classes)
+        result = write_unified(plan, resolutions, Path(holder.name) / "world")
+        assert tree_hash(canon) + tree_hash(classes) == before, short
+        assert result.report["entries"] == len(plan.cards)
+
+        unified = run_unified(result.output)
+        written = {entry.id: entry for entry in unified.views.ca_entries
+                   if entry.id}
+        assert set(written) == set(plan.cards), short
+        for entry_id, card in plan.cards.items():
+            for side in ("canon", "class"):
+                raw = card[side]
+                if raw is None:
+                    continue
+                lost = set(raw.meta) - {"id"} - set(written[entry_id].meta)
+                assert not lost, (short, entry_id, side, sorted(lost))
 
 
 def check_world_registry_and_input_fields():
@@ -617,6 +720,8 @@ CHECKS = (
     ("统一 check CLI：JSON 与退出码矩阵", check_check_cli_json_and_exit_matrix),
     ("统一 export facets 与缓存失效", check_unified_export_facets_and_cache),
     ("迁移 dry-run 冲突与 resolutions 校验", check_migration_plan_conflicts_without_writing),
+    ("迁移写入原子性与源世界只读", check_migration_write_atomic_and_source_readonly),
+    ("真实沙丘/冰火 resolutions 可迁移", check_real_migration_resolutions),
 )
 
 

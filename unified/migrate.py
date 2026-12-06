@@ -1,6 +1,8 @@
 """双源迁移：确定性冲突计划与 resolutions 校验（默认只读）。"""
 from __future__ import annotations
 
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from store import model as store_model
 from store.model import LEGACY_RELATION_FIELDS, RELATIONS_FIELD
 from store.parse import RawEntry, canonical_relation_name, read_frontmatter
 
+from unified.audit import run_unified
 from unified.config import ConfigError, detect_profile
 from unified.model import scan_sources
 
@@ -42,6 +45,15 @@ class MigrationPlan:
     cards: dict[str, dict[str, RawEntry | None]]
     conflicts: tuple[FieldConflict, ...]
     required_actions: dict[str, str]
+    canon_root: Path = Path(".")
+    class_root: Path = Path(".")
+
+
+@dataclass
+class MigrationResult:
+    output: Path
+    remaining_findings: list
+    report: dict
 
 
 def _require_profile(root: Path, expected: str) -> None:
@@ -135,7 +147,8 @@ def build_migration_plan(canon_root: Path, class_root: Path) -> MigrationPlan:
         required_actions[entry_id] = "merge"
         conflicts.extend(_field_conflicts(entry_id, canon, classes))
     return MigrationPlan(cards=cards, conflicts=tuple(conflicts),
-                         required_actions=required_actions)
+                         required_actions=required_actions,
+                         canon_root=canon_root, class_root=class_root)
 
 
 def _known_fields(card: dict[str, RawEntry | None]) -> set[str]:
@@ -218,3 +231,198 @@ def validate_resolutions(plan: MigrationPlan, resolutions: dict) -> None:
             raise ConfigError(
                 f"共有 id `{conflict.entry_id}` 的冲突字段 "
                 f"`{conflict.field}` 缺少 resolution")
+
+
+def _freeze(value):
+    if isinstance(value, dict):
+        return tuple(sorted((str(key), _freeze(item)) for key, item in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def _item_key(field: str, item):
+    """union 去重键：同一关系、同一目标、同一注解只保留一次。"""
+    if isinstance(item, str):
+        return ("id", item, ())
+    if isinstance(item, dict):
+        if field == RELATIONS_FIELD:
+            type_ = item.get("type")
+            if isinstance(type_, str):
+                type_ = canonical_relation_name(type_)
+            return (type_, item.get("target"),
+                    _freeze({key: value for key, value in item.items()
+                             if key not in ("type", "target")}))
+        return (canonical_relation_name(field), item.get("id"),
+                _freeze({key: value for key, value in item.items() if key != "id"}))
+    return ("value", _freeze(item))
+
+
+def _union_field(field: str, canon: RawEntry, classes: RawEntry) -> list:
+    left = canon.meta.get(field)
+    right = classes.meta.get(field)
+    if not isinstance(left, list) or not isinstance(right, list):
+        raise ConfigError(f"字段 `{field}` 的 union 需要两边都是列表")
+    out, seen = [], set()
+    for item in [*left, *right]:
+        key = _item_key(field, item)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def _order_meta(entry_id: str, meta: dict) -> dict:
+    ordered = {"id": entry_id}
+    for key in sorted(set(meta) - {"id"}):
+        ordered[key] = meta[key]
+    return ordered
+
+
+def _merged_card(entry_id: str, card: dict[str, RawEntry | None],
+                 choices: dict[str, str]) -> tuple[dict, str]:
+    canon, classes = card["canon"], card["class"]
+    if canon is None:
+        return _order_meta(entry_id, dict(classes.meta)), classes.body
+    if classes is None:
+        return _order_meta(entry_id, dict(canon.meta)), canon.body
+
+    meta: dict = {}
+    for field in sorted((set(canon.meta) | set(classes.meta)) - {"id"}):
+        in_canon = field in canon.meta
+        in_class = field in classes.meta
+        if in_canon and not in_class:
+            meta[field] = canon.meta[field]
+        elif in_class and not in_canon:
+            meta[field] = classes.meta[field]
+        elif canon.meta[field] == classes.meta[field]:
+            meta[field] = canon.meta[field]
+        else:
+            choice = choices[field]  # validate_resolutions 已保证存在
+            if choice == "union":
+                meta[field] = _union_field(field, canon, classes)
+            elif choice == "canon":
+                meta[field] = canon.meta[field]
+            else:
+                meta[field] = classes.meta[field]
+
+    if canon.body == classes.body:
+        body = canon.body
+    else:
+        body = canon.body if choices["body"] == "canon" else classes.body
+    return _order_meta(entry_id, meta), body
+
+
+def _class_config(plan: MigrationPlan) -> dict:
+    path = plan.class_root / "classlint.yaml"
+    if not path.is_file():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ConfigError(f"{path} 解析失败: {exc}") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path} 顶层必须是映射")
+    return data
+
+
+def _copy_single(staging: Path, candidates: list[tuple[str, Path]]) -> None:
+    """同名治理文件只允许一个来源；两处内容不同就报错，不静默选边。"""
+    present = [(name, path) for name, path in candidates if path.is_file()]
+    if not present:
+        return
+    if len(present) > 1:
+        first = present[0][1].read_bytes()
+        for name, path in present[1:]:
+            if path.read_bytes() != first:
+                raise ConfigError(
+                    f"两个源世界的 {name} 内容不同，需人工合并后再迁移")
+    shutil.copyfile(present[0][1], staging / present[0][0])
+
+
+def _write_unified_tree(plan: MigrationPlan, resolutions: dict, staging: Path) -> None:
+    config = _class_config(plan)
+    rules = config.get("rules", {})
+    if not isinstance(rules, dict):
+        raise ConfigError("classlint.yaml 的 rules 必须是映射")
+    name = config.get("name", "")
+    if not isinstance(name, str):
+        raise ConfigError("classlint.yaml 的 name 必须是字符串")
+
+    econ_sources = [("econ.yaml", root / "econ.yaml")
+                    for root in (plan.canon_root, plan.class_root)]
+    packs = ["core-ca", "core-cl", "pe"]
+    if any(path.is_file() for _name, path in econ_sources):
+        packs.append("econ")
+    manifest = {
+        "model": "unified",
+        "layout": "entries",
+        "packs": packs,
+        "name": name,
+        "rules": rules,
+        "aliases": "entities.yaml",
+    }
+    (staging / "world.yaml").write_text(
+        yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False),
+        encoding="utf-8")
+
+    _copy_single(staging, [("CONSTITUTION.md", plan.canon_root / "CONSTITUTION.md"),
+                           ("CONSTITUTION.md", plan.class_root / "CONSTITUTION.md")])
+    _copy_single(staging, [("econ.yaml", plan.canon_root / "econ.yaml"),
+                           ("econ.yaml", plan.class_root / "econ.yaml")])
+    _copy_single(staging, [
+        ("entities.yaml", plan.class_root / "codex" / "entities.yaml"),
+        ("entities.yaml", plan.canon_root / "entities.yaml"),
+    ])
+
+    entries_dir = staging / "entries"
+    entries_dir.mkdir()
+    for entry_id, card in plan.cards.items():
+        spec = resolutions["entries"].get(entry_id, {})
+        meta, body = _merged_card(entry_id, card, spec.get("fields", {}))
+        (entries_dir / f"{entry_id}.md").write_text(
+            "---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
+            + "---\n" + body,
+            encoding="utf-8")
+
+
+def write_unified(plan: MigrationPlan, resolutions: dict,
+                  output_root: Path) -> MigrationResult:
+    """只在全部冲突已解决时原子写出统一世界；源世界只读，输出目录不得非空。"""
+    validate_resolutions(plan, resolutions)
+    output = Path(output_root).resolve()
+    if output.exists():
+        if not output.is_dir():
+            raise ConfigError(f"输出路径不是目录: {output}")
+        if any(output.iterdir()):
+            raise ConfigError(f"输出目录非空，拒绝覆盖: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    staging = Path(tempfile.mkdtemp(
+        prefix=f".{output.name}.migrate-", dir=output.parent))
+    try:
+        _write_unified_tree(plan, resolutions, staging)
+        result = run_unified(staging)
+        remaining = [finding for finding in result.findings
+                     if finding.level == "error"]
+        levels = {level: sum(1 for finding in result.findings
+                             if finding.level == level)
+                  for level in ("error", "warning", "info")}
+        report = {
+            "entries": len(plan.cards),
+            "shared": len(plan.required_actions),
+            "conflicts": len(plan.conflicts),
+            "findings": levels,
+            "rules_disabled": sorted(result.disabled),
+        }
+        if output.exists():
+            output.rmdir()
+        staging.rename(output)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return MigrationResult(output=output, remaining_findings=remaining,
+                           report=report)

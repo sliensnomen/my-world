@@ -1,0 +1,97 @@
+entries:
+  braavos-free-port:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  cersei-default:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  crown-debt-affc:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  crown-debt-agot:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  iron-bank:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  iron-throne:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  kings-landing:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  night-watch-order:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  robb-host-ledger:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  robb-host-theon:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  roseroad-grain:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  stannis-north-campaign:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  the-north:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  the-others-magic:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  the-wall-scale:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  wight-army:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union

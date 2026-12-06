@@ -113,12 +113,20 @@ def _migrate(args) -> int:
         build_migration_plan,
         load_resolutions,
         validate_resolutions,
+        write_unified,
     )
+
+    if args.write and args.output is None:
+        return _error("--write 需要 --output")
+    if args.write and args.resolutions is None:
+        return _error("--write 需要 --resolutions")
 
     try:
         plan = build_migration_plan(Path(args.canon_root), Path(args.class_root))
+        resolutions = None
         if args.resolutions:
-            validate_resolutions(plan, load_resolutions(args.resolutions))
+            resolutions = load_resolutions(args.resolutions)
+            validate_resolutions(plan, resolutions)
     except (ConfigError, ContractError) as exc:
         return _error(exc)
 
@@ -133,9 +141,19 @@ def _migrate(args) -> int:
         print(f"resolutions 校验通过：{args.resolutions}")
     else:
         print("dry-run：未写任何文件。为共有 id 提供 action: merge 的 resolutions 后再写。")
-    if args.write:
-        return _error("--write 将在迁移写入任务中开放")
-    return 0
+
+    if not args.write:
+        return 0
+    try:
+        result = write_unified(plan, resolutions, args.output)
+    except (ConfigError, ContractError) as exc:
+        return _error(exc)
+    print(f"迁移写入：{result.output}")
+    print(f"条目 {result.report['entries']} | 错误 {result.report['findings']['error']}"
+          f" / 警告 {result.report['findings']['warning']}")
+    for finding in result.remaining_findings:
+        print(finding)
+    return 1 if result.remaining_findings else 0
 
 
 def main(argv=None) -> int:
