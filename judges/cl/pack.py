@@ -5,6 +5,15 @@ from judges.model import Pack, Rule
 from judges.registry import RegistryError, verify_schedule
 
 from . import structure
+from .model import PERSONAL_RELATIONS
+
+
+INPUT_FIELDS = frozenset(
+    set(structure.FLOW_FIELDS)
+    | set(structure.FLOW_ENTITY_FIELDS)
+    | set(structure.TIMELINE_FIELDS)
+    | set(PERSONAL_RELATIONS)
+)
 
 
 PACK = Pack(
@@ -12,6 +21,7 @@ PACK = Pack(
     version="0.3",
     engine="classlint",
     ca106_fields=frozenset(),
+    input_fields=INPUT_FIELDS,
     rules=(
         Rule(id="CL100", pack="core-cl", scope="entry", entry_domain="all_entries",
              check=structure.check_cl100, default_level="error",

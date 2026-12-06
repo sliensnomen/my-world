@@ -47,7 +47,7 @@ def bench(count: int, body_len: int) -> dict:
     all_entries, index, findings, _reports = canonlint.run(world, 0.85, [], packs=[])
     audit_ms = (time.perf_counter() - t0) * 1000
     t0 = time.perf_counter()
-    packs, _ = canonlint._load_packs([])
+    packs, _ = canonlint.load_packs([])
     data = canonlint.export_world(world, packs, (), frozenset())
     export_ms = (time.perf_counter() - t0) * 1000
     import serve

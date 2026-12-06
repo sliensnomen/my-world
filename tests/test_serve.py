@@ -702,7 +702,7 @@ def check_治理端点的升格降级与回滚():
 
 def check_写路径与读路径同口径():
     """--pack econ：读路径认 figures，写路径也必须认（以前写卡/治理全 422 CA106）。"""
-    packs, extra = canonlint._load_packs(["econ"])
+    packs, extra = canonlint.load_packs(["econ"])
     if not packs:
         return "没装 econ 扩展包"
     with tempfile.TemporaryDirectory() as td:

@@ -233,6 +233,22 @@ def check_dual_views_preserve_policy_and_class_graph():
         assert views.class_world.find_edge("a", {"depends_on"}, "b") is not None
 
 
+def check_world_registry_and_input_fields():
+    from judges.cl.model import PERSONAL_RELATIONS
+    from judges.registry import select_packs
+
+    registry = select_packs("world", ["core-ca", "core-cl", "pe"])
+    assert [pack.name for pack in registry.selected] == ["core-ca", "core-cl", "pe"]
+    assert "demand" in registry.input_fields
+    assert "population" in registry.input_fields
+    assert "line" in registry.input_fields
+    assert "at" in registry.input_fields
+    assert set(PERSONAL_RELATIONS) <= registry.input_fields
+    assert all(not pack.ca106_fields for pack in registry.selected
+               if pack.name != "econ")
+    assert canonlint.load_packs is canonlint._load_packs
+
+
 def make_cfg(rules=None):
     return WorldConfig(
         model="unified",
@@ -280,6 +296,7 @@ CHECKS = (
     ("packs 校验（顺序保留、重复、未知、缺必需）", check_packs_validation),
     ("disabled_rules 校验", check_disabled_rules),
     ("双视图共享事实并保留 CA/class 政策", check_dual_views_preserve_policy_and_class_graph),
+    ("world Registry 组合加载与输入字段", check_world_registry_and_input_fields),
 )
 
 

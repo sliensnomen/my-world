@@ -610,7 +610,7 @@ def make_server(root: Path, host: str, port: int, packs=(), extra_known=frozense
     不该被迫先学会 Pack 加载。
     """
     if not packs:
-        packs, extra_known = canonlint._load_packs([])
+        packs, extra_known = canonlint.load_packs([])
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.wgp_root = root.resolve()            # type: ignore[attr-defined]
     httpd.wgp_packs = tuple(packs)             # type: ignore[attr-defined]
@@ -679,7 +679,7 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        packs, extra_known = canonlint._load_packs(a.pack)
+        packs, extra_known = canonlint.load_packs(a.pack)
     except canonlint.RegistryError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

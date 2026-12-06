@@ -334,6 +334,9 @@ def _load_packs(names: list[str]):
     return list(registry.selected), registry.ca106_fields
 
 
+load_packs = _load_packs
+
+
 def _apply_registry_pack(pack: Pack, index: dict, findings: list[Finding],
                         root: Path) -> None:
     """调度扩展包：条目规则逐卡跑，世界规则整库跑一次（econ 的 CA603）。"""

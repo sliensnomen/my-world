@@ -4077,7 +4077,7 @@ def check_registry_core_ca_pack() -> list[str]:
             problems.append(f"{rule_id} 必须登记 error/warning 两种实际级别")
 
     # CA504 是 report 级：进入 reports，绝不混进 Finding（快照另钉 CLI 形状）
-    packs, extra_known = canonlint._load_packs([])
+    packs, extra_known = canonlint.load_packs([])
     assert packs is not None
     _e, _i, findings, reports = canonlint.run(
         HERE / "world-arrakis", 0.85, ["sandworm-cycle"],
@@ -4089,7 +4089,7 @@ def check_registry_core_ca_pack() -> list[str]:
 
     # 重复显式 --pack econ：同一 Pack 执行两次，CA601/602 原样翻倍
     def econ_findings(names):
-        packs, extra_known = canonlint._load_packs(names)
+        packs, extra_known = canonlint.load_packs(names)
         assert packs is not None, "econ Pack 应可用"
         return [(f.rule, f.level, f.entry, f.message)
                 for f in canonlint.run(HERE / "world-econ", 0.85, [],
