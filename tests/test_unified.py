@@ -334,6 +334,70 @@ def run_cli(args):
     return process.returncode, process.stdout, process.stderr
 
 
+def make_unified_root_with_flow_and_aliases():
+    root = make_unified_root()
+    put_card(root, "friend.md", {"id": "friend", "title": "友", "type": "character"})
+    put_card(root, "capital.md", {
+        "id": "capital", "title": "王都", "type": "location", "kin": ["friend"],
+    })
+    put_card(root, "flow-grain.md", {
+        "id": "flow-grain", "title": "粮线", "type": "flow",
+        "line": "logistics", "from": "capital", "to": "capital",
+        "what": "grain", "amount": 10, "unit": "石",
+    }, body="王都的粮线")
+    (root / "entities.yaml").write_text(
+        "entities:\n  capital:\n    aliases: [王都]\n", encoding="utf-8")
+    return root
+
+
+@contextlib.contextmanager
+def running_server(root, writable=False, **server_kwargs):
+    import serve
+    httpd = serve.make_server(root, "127.0.0.1", 0, writable=writable,
+                              **server_kwargs)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+
+
+def get_json(base, route):
+    with urllib.request.urlopen(base + route) as response:
+        return json.loads(response.read())
+
+
+def write_world_rules(root, rules):
+    config = yaml.safe_load((root / "world.yaml").read_text(encoding="utf-8"))
+    config["rules"] = rules
+    (root / "world.yaml").write_text(
+        yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+
+def check_unified_export_facets_and_cache():
+    from unified.export import export_unified
+
+    root = make_unified_root_with_flow_and_aliases()
+    first = export_unified(root)
+    assert first["classlint_version"] == classlint.VERSION
+    facet = first["facets"]["entries/flow-grain.md"]
+    assert facet["meta"]["line"] == "logistics"
+    assert facet["mentions"] == [{"entity": "capital", "alias": "王都", "count": 1}]
+    assert first["counts"]["relations"] == len(first["relations"])
+    assert sum(edge["type"] == "kin" for edge in first["relations"]) == 1
+
+    with running_server(root) as base:
+        served = get_json(base, "/api/world")
+        assert served == first
+        write_world_rules(root, {"PE003": "off"})
+        second = get_json(base, "/api/world")
+    assert second["rules_disabled"] == ["PE003"]
+    assert second["judgement_complete"] is False
+
+
 def check_check_cli_json_and_exit_matrix():
     root = make_unified_root(rules={"PE003": "off"})
     rc, out, err = run_cli(["check", str(root), "--json"])
@@ -433,6 +497,7 @@ CHECKS = (
     ("统一规则归属：CA/CL 结构不双报且 PE 见全图", check_unified_rule_ownership_matrix),
     ("统一专属引用与显式 null 只报一次", check_unified_special_references_and_null),
     ("统一 check CLI：JSON 与退出码矩阵", check_check_cli_json_and_exit_matrix),
+    ("统一 export facets 与缓存失效", check_unified_export_facets_and_cache),
 )
 
 

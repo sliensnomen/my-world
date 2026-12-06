@@ -623,16 +623,32 @@ def main() -> int:
             if not root.is_dir():
                 print(f"error: {root} 不是目录", file=sys.stderr)
                 return 2
-            try:
-                packs, extra_known = _load_packs(a.pack)
-            except RegistryError as e:
-                print(f"error: {e}", file=sys.stderr)
-                return 2
-            if packs is None:
-                print("error: 扩展包 econ 不可用（econ.py 应与 canonlint.py 同目录）",
-                      file=sys.stderr)
-                return 2
-            data = export_world(root, packs, a.impact, extra_known)
+            if (root / "world.yaml").is_file():
+                from unified.config import ConfigError, load_world_config
+                from unified.export import export_unified
+
+                try:
+                    config = load_world_config(root)
+                    missing = sorted(set(a.pack) - set(config.packs))
+                    if missing:
+                        print(f"error: --pack {missing} 未在 world.yaml 的 packs 中启用",
+                              file=sys.stderr)
+                        return 2
+                    data = export_unified(root, a.impact)
+                except (ConfigError, ContractError, RegistryError) as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 2
+            else:
+                try:
+                    packs, extra_known = _load_packs(a.pack)
+                except RegistryError as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 2
+                if packs is None:
+                    print("error: 扩展包 econ 不可用（econ.py 应与 canonlint.py 同目录）",
+                          file=sys.stderr)
+                    return 2
+                data = export_world(root, packs, a.impact, extra_known)
             text = json.dumps(data, ensure_ascii=False, indent=2)
             if a.out:
                 a.out.parent.mkdir(parents=True, exist_ok=True)

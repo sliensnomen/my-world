@@ -96,6 +96,7 @@
       vocabularies: data.vocabularies || {},
       findings: data.findings || [],
       reports: data.reports || [],
+      facets: data.facets || {},
       assets: data.assets || [],
       entries: entries,
       relations: relations,

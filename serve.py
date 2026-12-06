@@ -159,12 +159,22 @@ class Handler(BaseHTTPRequestHandler):
         热路径只花一次目录 stat 的钱。
         """
         root = self.server.wgp_root
-        sig = _world_signature(root)
+        unified = (root / "world.yaml").is_file()
+        if unified:
+            from unified.export import config_fingerprint, export_unified
+
+            # world.yaml 的内容也进缓存键：Pack 与 rules 改了，旧导出必须失效。
+            sig = (_world_signature(root), config_fingerprint(root))
+        else:
+            sig = _world_signature(root)
         cached = getattr(self.server, "wgp_export_cache", None)
         if cached and cached[0] == sig:
             return cached[1]
-        data = canonlint.export_world(root, self.server.wgp_packs,
-                                      (), self.server.wgp_extra_known)
+        if unified:
+            data = export_unified(root)
+        else:
+            data = canonlint.export_world(root, self.server.wgp_packs,
+                                          (), self.server.wgp_extra_known)
         with self.server.wgp_cache_lock:
             self.server.wgp_export_cache = (sig, data)
         return data
