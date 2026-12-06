@@ -79,11 +79,27 @@ def check_legacy_detection_without_manifest():
         (root / "entries").mkdir()
         (root / "entries" / "x.md").write_text(CARD, encoding="utf-8")
         assert detect_profile(root) == "legacy-ca"
-        # 无 manifest，有 codex/ → legacy-class
+        # 无 manifest，有 classlint.yaml + codex/ → legacy-class
         root = Path(td) / "class"
         (root / "codex").mkdir(parents=True)
         (root / "codex" / "x.md").write_text(CARD, encoding="utf-8")
+        (root / "classlint.yaml").write_text(
+            "name: sample\nclasslint: \"0.1\"\n", encoding="utf-8"
+        )
         assert detect_profile(root) == "legacy-class"
+
+
+def check_codex_without_classlint_yaml_raises():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "codex").mkdir()
+        (root / "codex" / "x.md").write_text(CARD, encoding="utf-8")
+        try:
+            detect_profile(root)
+        except ConfigError as exc:
+            assert "classlint.yaml" in str(exc)
+        else:
+            raise AssertionError("仅有 codex/ 无 classlint.yaml 应报 ConfigError")
 
 
 def check_dual_sources_raise_config_error():
@@ -93,6 +109,9 @@ def check_dual_sources_raise_config_error():
         (root / "entries" / "x.md").write_text(CARD, encoding="utf-8")
         (root / "codex").mkdir()
         (root / "codex" / "x.md").write_text(CARD, encoding="utf-8")
+        (root / "classlint.yaml").write_text(
+            "name: sample\nclasslint: \"0.1\"\n", encoding="utf-8"
+        )
         try:
             detect_profile(root)
         except ConfigError as exc:
@@ -164,8 +183,6 @@ def check_disabled_rules():
     registered = {"PE001", "PE002", "PE003"}
     # 正常关闭
     assert disabled_rules(make_cfg({"PE001": "off", "PE002": False}), registered) == {"PE001", "PE002"}
-    # on / True 不禁用
-    assert disabled_rules(make_cfg({"PE001": "on", "PE002": True}), registered) == set()
     # 未知 id
     try:
         disabled_rules(make_cfg({"PE999": "off"}), registered)
@@ -173,6 +190,14 @@ def check_disabled_rules():
         assert "PE999" in str(exc)
     else:
         raise AssertionError("未知规则 id 应报 ConfigError")
+    # on / True 不是禁用值，必须报 ConfigError
+    for bad_value in ("on", True, "ON"):
+        try:
+            disabled_rules(make_cfg({"PE001": bad_value}), registered)
+        except ConfigError as exc:
+            assert "PE001" in str(exc)
+        else:
+            raise AssertionError(f"值 {bad_value!r} 应报 ConfigError")
     # 非法值
     try:
         disabled_rules(make_cfg({"PE001": "warn"}), registered)
@@ -185,6 +210,7 @@ def check_disabled_rules():
 CHECKS = (
     ("manifest 解析与 profile 识别", check_manifest_and_profiles),
     ("无 manifest 时的 legacy 识别", check_legacy_detection_without_manifest),
+    ("codex/ 单独存在时报配置错误", check_codex_without_classlint_yaml_raises),
     ("entries/codex 双源报配置错误", check_dual_sources_raise_config_error),
     ("require_unified_config 边界", check_require_unified_config),
     ("manifest 字段校验", check_manifest_validation),

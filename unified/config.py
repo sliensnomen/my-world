@@ -122,7 +122,7 @@ def detect_profile(root: Path) -> Profile:
         return "unified"
 
     has_ca = looks_like_world(root)
-    has_class = (root / "codex").is_dir()
+    has_class = (root / "codex").is_dir() and (root / "classlint.yaml").is_file()
 
     if has_ca and has_class:
         raise ConfigError(
@@ -133,11 +133,18 @@ def detect_profile(root: Path) -> Profile:
     if has_class:
         return "legacy-class"
 
+    # 单独出现 codex/ 但缺少 classlint.yaml，不足以判定为 legacy-class
+    if (root / "codex").is_dir() and not (root / "classlint.yaml").is_file():
+        raise ConfigError("codex/ 存在但缺少 classlint.yaml，无法判定为 legacy-class")
+
     raise ConfigError(f"无法识别 {root} 的 profile：缺少 manifest 且布局不明")
 
 
 def disabled_rules(config: WorldConfig, registered_pe_ids: set[str]) -> set[str]:
-    """返回被关闭的 PE 规则集合，并校验规则 id 与取值合法。"""
+    """返回被关闭的 PE 规则集合，并校验规则 id 与取值合法。
+
+    只接受已注册 PE id 与 off/False；其他 id 或其他值一律抛 ConfigError。
+    """
     out: set[str] = set()
     for rule_id, value in config.rules.items():
         if rule_id not in registered_pe_ids:
@@ -145,8 +152,6 @@ def disabled_rules(config: WorldConfig, registered_pe_ids: set[str]) -> set[str]
         lowered = value.lower() if isinstance(value, str) else None
         if value is False or lowered == "off":
             out.add(rule_id)
-        elif value is True or lowered == "on":
-            continue
         else:
-            raise ConfigError(f"规则 {rule_id} 的非法值: {value!r}（只接受 off/False 或 on/True）")
+            raise ConfigError(f"规则 {rule_id} 的非法值: {value!r}（只接受 off/False）")
     return out
