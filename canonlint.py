@@ -479,10 +479,70 @@ def contract_notice() -> str | None:
             f"fingerprint={status['fingerprint']}）。本次审计不是完整契约审计。")
 
 
+def run_legacy_ca_check(root: Path, strict: bool, dup_threshold: float,
+                        as_json: bool, impact_ids: list[str],
+                        pack_names: list[str]) -> int:
+    """旧 CA 审计入口；输出与退出码保持既有契约。"""
+    if not 0.0 < dup_threshold <= 1.0:
+        print(f"error: --dup-threshold 必须在 (0, 1] 内，收到 {dup_threshold}",
+              file=sys.stderr)
+        return 2
+
+    try:
+        packs, extra_known = _load_packs(pack_names)
+    except RegistryError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if packs is None:
+        print("error: 扩展包 econ 不可用（econ.py 应与 canonlint.py 同目录）",
+              file=sys.stderr)
+        return 2
+
+    root = root.resolve()
+    if not root.is_dir():
+        print(f"error: {root} 不是目录", file=sys.stderr)
+        return 2
+    if not store.looks_like_world(root):
+        print(f"error: {root} 不像一个世界仓库：没有 entries/，目录里也没有一篇"
+              "带 frontmatter 的条目卡（指错目录了？）", file=sys.stderr)
+        return 2
+
+    all_entries, index, findings, reports = run(
+        root, dup_threshold, impact_ids, extra_known=extra_known, packs=packs)
+    findings.sort(key=lambda f: (LEVEL_ORDER.get(f.level, 3), f.rule, f.entry))
+    errors = [f for f in findings if f.level == "error"]
+    warnings = [f for f in findings if f.level == "warning"]
+    n_entries = sum(1 for e in all_entries if not e.parse_error)
+
+    if as_json:
+        print(json.dumps({
+            "protocol_version": PROTOCOL_VERSION,
+            "entries": n_entries,
+            "findings": [{"rule": f.rule, "level": f.level, "entry": f.entry,
+                          "message": f.message} for f in findings],
+            "reports": reports,
+        }, ensure_ascii=False, indent=2))
+    else:
+        for f in findings:
+            print(f)
+        for r in reports:
+            print(f"[CA504] report  {r['subject']}: 下游待复核 → "
+                  f"{r['downstream'] or '(无下游)'}")
+        print(f"\n{n_entries} 个条目 | {len(errors)} 错误 | {len(warnings)} 警告")
+
+    if errors or (strict and warnings):
+        return 1
+    return 0
+
+
 def main() -> int:
     notice = contract_notice()
     if notice:
         print(notice, file=sys.stderr)
+    if len(sys.argv) > 1 and sys.argv[1] in {
+            "check", "migrate", "graph", "view", "fork"}:
+        from unified.cli import main as unified_main
+        return unified_main(sys.argv[1:])
     # 人类工作流子命令：init / new / link / export / ledger / event；其余按审计（check）处理
     if len(sys.argv) > 1 and sys.argv[1] in ("init", "new", "link", "export", "ledger", "event"):
         cmd = sys.argv[1]
@@ -618,58 +678,14 @@ def main() -> int:
                     help="启用协议扩展包（econ = WGP-econ 数值系统，CA6xx）")
     args = ap.parse_args()
 
-    # 相似度阈值必须落在 (0, 1]：>1 会让 CA201 永远不触发（静默关掉一条规则），
-    # ≤0 会让任意两条都算重复。越界是用法错误（退出码 2），不是「安静地换个行为」。
-    if not 0.0 < args.dup_threshold <= 1.0:
-        print(f"error: --dup-threshold 必须在 (0, 1] 内，收到 {args.dup_threshold}",
-              file=sys.stderr)
-        return 2
-
-    try:
-        packs, extra_known = _load_packs(args.pack)
-    except RegistryError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    if packs is None:
-        print("error: 扩展包 econ 不可用（econ.py 应与 canonlint.py 同目录）",
-              file=sys.stderr)
-        return 2
-
-    root = args.root.resolve()
-    if not root.is_dir():
-        print(f"error: {root} 不是目录", file=sys.stderr)
-        return 2
-    if not store.looks_like_world(root):
-        print(f"error: {root} 不像一个世界仓库：没有 entries/，目录里也没有一篇"
-              "带 frontmatter 的条目卡（指错目录了？）", file=sys.stderr)
-        return 2
-
-    all_entries, index, findings, reports = run(root, args.dup_threshold, args.impact,
-                                                extra_known=extra_known, packs=packs)
-
-    findings.sort(key=lambda f: (LEVEL_ORDER.get(f.level, 3), f.rule, f.entry))
-    errors = [f for f in findings if f.level == "error"]
-    warnings = [f for f in findings if f.level == "warning"]
-    n_entries = sum(1 for e in all_entries if not e.parse_error)
-
-    if args.json:
-        print(json.dumps({
-            "protocol_version": PROTOCOL_VERSION,
-            "entries": n_entries,
-            "findings": [{"rule": f.rule, "level": f.level, "entry": f.entry,
-                          "message": f.message} for f in findings],
-            "reports": reports,
-        }, ensure_ascii=False, indent=2))
-    else:
-        for f in findings:
-            print(f)
-        for r in reports:
-            print(f"[CA504] report  {r['subject']}: 下游待复核 → {r['downstream'] or '(无下游)'}")
-        print(f"\n{n_entries} 个条目 | {len(errors)} 错误 | {len(warnings)} 警告")
-
-    if errors or (args.strict and warnings):
-        return 1
-    return 0
+    return run_legacy_ca_check(
+        root=args.root,
+        strict=args.strict,
+        dup_threshold=args.dup_threshold,
+        as_json=args.json,
+        impact_ids=args.impact,
+        pack_names=args.pack,
+    )
 
 
 if __name__ == "__main__":

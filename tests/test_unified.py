@@ -326,6 +326,46 @@ def check_unified_special_references_and_null():
     assert rules.count("CA109") == 1 and "CL110" not in rules
 
 
+def run_cli(args):
+    process = subprocess.run(
+        [sys.executable, "canonlint.py", *args],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    return process.returncode, process.stdout, process.stderr
+
+
+def check_check_cli_json_and_exit_matrix():
+    root = make_unified_root(rules={"PE003": "off"})
+    rc, out, err = run_cli(["check", str(root), "--json"])
+    data = json.loads(out)
+    assert rc == 3 and data["rules_disabled"] == ["PE003"]
+    assert data["judgement_complete"] is False
+    assert data["protocol_version"] == canonlint.PROTOCOL_VERSION
+    assert data["classlint_version"] == classlint.VERSION
+    assert data["packs"] == ["core-ca", "core-cl", "pe"]
+
+    rc2, _, err2 = run_cli([
+        "check", str(root), "--json", "--accept-disabled-rules",
+    ])
+    assert rc2 == 0 and not err2
+    rc3, _, _ = run_cli([
+        "check", str(root), "--strict", "--accept-disabled-rules",
+    ])
+    assert rc3 == (1 if any(f["level"] == "warning" for f in data["findings"]) else 0)
+
+    clean = make_unified_root()
+    rc4, _, _ = run_cli(["check", str(clean)])
+    assert rc4 == 0
+    put_card(clean, "bad.md", required_ca_meta(id="bad") | {"unknown-field": True})
+    rc5, _, _ = run_cli(["check", str(clean)])
+    assert rc5 == 1
+
+    broken = make_unified_root()
+    (broken / "world.yaml").write_text("model: unified\nlayout: codex\n", encoding="utf-8")
+    rc6, out6, err6 = run_cli(["check", str(broken)])
+    assert rc6 == 2 and not out6 and "layout" in err6
+
+
 def check_world_registry_and_input_fields():
     from judges.cl.model import PERSONAL_RELATIONS
     from judges.registry import select_packs
@@ -392,6 +432,7 @@ CHECKS = (
     ("world Registry 组合加载与输入字段", check_world_registry_and_input_fields),
     ("统一规则归属：CA/CL 结构不双报且 PE 见全图", check_unified_rule_ownership_matrix),
     ("统一专属引用与显式 null 只报一次", check_unified_special_references_and_null),
+    ("统一 check CLI：JSON 与退出码矩阵", check_check_cli_json_and_exit_matrix),
 )
 
 
