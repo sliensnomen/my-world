@@ -908,8 +908,20 @@ def check_status_transitions_are_guarded():
         assert rc == 2 and "trial" in msg and "archived" in msg, msg
         assert attempt("archived")[0] == 0
         rc, msg = attempt("canon")
-        assert rc == 2 and "x-fast-lane" in msg, msg
+        assert rc == 2 and "CONSTITUTION.md" in msg, msg
+        # 卡片自我授权不再算数；字段本身仍可写，但迁移门不认它。
         assert store.set_fields(world, "grey-harbor", {"x-fast-lane": True})[0] == 0
+        before_denied = path.read_bytes()
+        assert attempt("canon")[0] == 2, "卡片自证 x-fast-lane 不该放行"
+        assert path.read_bytes() == before_denied
+
+        constitution = world / "CONSTITUTION.md"
+        for text in ("## 治理程序\n- fast-lane: false\n",
+                     "## 治理程序\n# - fast-lane: true\n",
+                     "## 其他\n- fast-lane: true\n"):
+            constitution.write_text(text, encoding="utf-8")
+            assert attempt("canon")[0] == 2, f"非精确宪章声明不该放行：{text!r}"
+        constitution.write_text("## 治理程序\n- fast-lane: true\n", encoding="utf-8")
         assert attempt("canon")[0] == 0
 
 

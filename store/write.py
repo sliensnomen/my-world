@@ -35,6 +35,7 @@ from pathlib import Path
 
 import yaml
 
+from .governance import load_governance_policy
 from .layout import TYPE_DIRS, collect
 from .model import Entry, EVENT_FIELDS
 from .parse import FRONTMATTER_RE, ID_RE, parse_text
@@ -630,8 +631,12 @@ STATUS_TRANSITIONS: dict[str, frozenset[str]] = {
 }
 
 
-def _status_transition_error(meta: dict, updates: dict) -> str | None:
-    """§3.2 迁移合法性（#51）：只拦「状态对不上」，不碰时间/次数类程序概念。"""
+def _status_transition_error(root: Path, meta: dict, updates: dict) -> str | None:
+    """§3.2 迁移合法性（#51）：只拦「状态对不上」，不碰时间/次数类程序概念。
+
+    快速通道只认仓库根 `CONSTITUTION.md` 的治理程序声明；卡片 frontmatter 里的
+    `x-fast-lane` 不再有授权力（自我授权不构成治理）。
+    """
     old = meta.get("status")
     new = updates.get("status")
     if not isinstance(new, str) or old == new or not isinstance(old, str):
@@ -639,13 +644,14 @@ def _status_transition_error(meta: dict, updates: dict) -> str | None:
     allowed = STATUS_TRANSITIONS.get(old, frozenset())
     if new in allowed and not (old == "archived" and new == "canon"):
         return None
-    if old == "archived" and new == "canon" and (
-            meta.get("x-fast-lane") is True or updates.get("x-fast-lane") is True):
-        return None  # 宪章声明过的快速通道：卡上有显式声明才放行
+    if (old == "archived" and new == "canon"
+            and load_governance_policy(root).allow_fast_lane):
+        return None
     targets = "、".join(sorted(allowed)) or "（无）"
     hint = ("；升格不许跳级：draft → trial → canon"
             if old in ("draft", "trial") else
-            "；降级只走 canon → archived（archived → canon 须在卡上声明 x-fast-lane: true）")
+            "；降级只走 canon → archived（archived → canon 须在 "
+            "CONSTITUTION.md 的「## 治理程序」下声明 `- fast-lane: true`）")
     return (f"非法状态迁移：`{old}` → `{new}` 不允许{hint}。"
             f"从 `{old}` 出发允许的目标：{targets}")
 
@@ -678,7 +684,7 @@ def set_fields(root: Path, entry_id: str, updates: dict) -> tuple[int, str]:
         if before.duplicate_keys:
             return 2, (f"这张卡的 frontmatter 有重复字段 "
                        f"{sorted(set(before.duplicate_keys))}：先修掉重复再改")
-        transition_error = _status_transition_error(before.meta, updates)
+        transition_error = _status_transition_error(root, before.meta, updates)
         if transition_error:
             return 2, transition_error
         fm = m.group(1)

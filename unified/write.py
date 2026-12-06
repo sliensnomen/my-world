@@ -145,7 +145,7 @@ def _insert_dependency(entry, dst: str, kind: str,
     return (bom + candidate).encode("utf-8"), None
 
 
-def _replace_fields(entry, updates: dict) -> tuple[bytes | None, str | None]:
+def _replace_fields(root: Path, entry, updates: dict) -> tuple[bytes | None, str | None]:
     """整块重写 frontmatter：事件腿/列表等非标量字段走这里（会重排键序）。"""
     text, bom, nl = store_write._read_file(entry.path)
     match = FRONTMATTER_RE.match(text)
@@ -155,7 +155,8 @@ def _replace_fields(entry, updates: dict) -> tuple[bytes | None, str | None]:
     if before.duplicate_keys:
         return None, ("这张卡的 frontmatter 有重复字段 "
                       f"{sorted(set(before.duplicate_keys))}：先修掉重复再改")
-    transition_error = store_write._status_transition_error(before.meta, updates)
+    transition_error = store_write._status_transition_error(
+        root, before.meta, updates)
     if transition_error:
         return None, transition_error
     want = dict(before.meta)
@@ -226,7 +227,7 @@ def update_entry(root: Path, entry_id: str, updates: dict,
             if code:
                 return WriteResult(code, entry_id, [], message)
         else:
-            written, problem = _replace_fields(entry, updates)
+            written, problem = _replace_fields(root, entry, updates)
             if problem is not None:
                 return WriteResult(2, entry_id, [], problem)
             if not written:

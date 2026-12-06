@@ -15,7 +15,7 @@
 > 2. 代码 + 测试 —— 行为由 `tests/snapshots/` 与 `classlint/tests/` 钉死；
 > 3. 本文档 —— 规则表（§6.3，**48 条**）与代码逐条互证，其余叙述是当时的意图；与代码不一致时以代码为准。
 >
-> 版本号只有一个来源：`canonlint.py` 的 `PROTOCOL_VERSION = "1.35"`（即 JSON 输出里的 `protocol_version`）。
+> 版本号只有一个来源：`canonlint.py` 的 `PROTOCOL_VERSION = "1.36"`（即 JSON 输出里的 `protocol_version`）。
 > 契约版本只有一个来源：`world.schema.json` 的 `x-contract-version = "0.9"`（即 JSON 输出里的 `contract_version`）；修订史里提到的 `0.2` 等是当时值。
 > 标题里的 v1.0.1 是这份文档当年的修订号，不再表示“已冻结”的承诺——**先有工具，才有协议**。
 >
@@ -142,13 +142,13 @@ draft → trial → canon → archived
 - **降级** `canon → archived`：唯一降级路径。不存在 `canon → trial`——"降回试水档"的意图通过 `archived` + 恢复程序实现。**降级不删稿。**
 - **恢复**：一切恢复**必须**走评审。默认路径为 `archived → trial → canon`（与升格同标准，理由引用宪章条款）。
 
-工具侧：`set_fields`（CLI 与 `POST /api/status` 共用）按本节状态机校验迁移——跳级、降级、未在卡上声明 `x-fast-lane: true` 的 `archived → canon` 一律拒绝且**不写盘**；时间与次数类程序约束不参与判定。
+工具侧：`set_fields`（CLI 与 `POST /api/status` 共用）按本节状态机校验迁移——跳级、降级、仓库宪章未声明快速通道的 `archived → canon` 一律拒绝且**不写盘**；卡片 frontmatter 里的 `x-fast-lane` 不构成授权（协议 1.36）。时间与次数类程序约束不参与判定。
 
 ### 3.3 恢复快速通道与上诉期
 
 仓库宪章**可以**声明：
 
-- 允许 `archived → canon` 直接恢复（快速通道）；
+- 允许 `archived → canon` 直接恢复（快速通道）：在仓库根 `CONSTITUTION.md` 的 `## 治理程序` 下逐字写一行 `- fast-lane: true`；
 - 恢复/上诉的冷却期与次数上限。
 
 宪章未声明时，一律走默认路径 `archived → trial → canon`，且不设冷却期与次数上限。**协议不硬规定程序参数，把它们留给各世界的宪章——治理密度是地方事务。**
@@ -443,7 +443,7 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 
 ```json
 {
-  "protocol_version": "1.35",
+  "protocol_version": "1.36",
   "entries": 12,
   "findings": [
     {"rule": "CA402", "level": "error", "entry": "gray-harbor-fleet",

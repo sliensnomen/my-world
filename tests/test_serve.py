@@ -693,6 +693,16 @@ def check_治理端点的升格降级与回滚():
                              {"id": "reader-card", "status": "archived",
                               "superseded_by": "new-lore"})
         assert code == 200, f"无人引用 + 有承接者的降级应放行：{code} {body[:300]}"
+        # 协议 1.36：快速通道只认仓库宪章，卡片自证不构成授权
+        code, body, _ = post(f"{base}/api/status",
+                             {"id": "reader-card", "status": "canon"})
+        assert code == 400, f"无宪章快速通道应 400，实际 {code}：{body[:300]}"
+        assert "CONSTITUTION.md" in body.decode("utf-8", "replace"), body[:300]
+        (world / "CONSTITUTION.md").write_text(
+            "## 治理程序\n- fast-lane: true\n", encoding="utf-8")
+        code, body, _ = post(f"{base}/api/status",
+                             {"id": "reader-card", "status": "canon"})
+        assert code == 200, f"宪章声明快速通道后应放行：{code} {body[:300]}"
         # 不存在的条目 → 404
         code, body, _ = post(f"{base}/api/status",
                              {"id": "ghost", "status": "trial"})
