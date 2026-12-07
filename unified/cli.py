@@ -156,6 +156,91 @@ def _migrate(args) -> int:
     return 1 if result.remaining_findings else 0
 
 
+def _unified_views(root: Path):
+    from unified.model import build_views, scan_sources
+
+    return build_views(scan_sources(root))
+
+
+def _dot(data: dict) -> str:
+    lines = ["digraph world {"]
+    for node in data["nodes"]:
+        lines.append(f'  "{node["id"]}" [label="{node["title"]}"];')
+    for edge in data["edges"]:
+        lines.append(f'  "{edge["src"]}" -> "{edge["dst"]}" [label="{edge["rel"]}"];')
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def _graph(args) -> int:
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        return _error(f"{root} 不是目录")
+    try:
+        profile = detect_profile(root)
+    except (ConfigError, ContractError) as exc:
+        return _error(exc)
+    if profile == "legacy-class":
+        from classlint import classlint as class_engine
+        return class_engine.cmd_graph(root, args.format)
+    if profile != "unified":
+        return _error("graph 只支持 class 或统一世界（legacy CA 没有关系图）")
+    from unified.projections import graph_data
+
+    data = graph_data(_unified_views(root))
+    if args.format == "json":
+        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(_dot(data))
+    return 0
+
+
+def _view(args) -> int:
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        return _error(f"{root} 不是目录")
+    try:
+        profile = detect_profile(root)
+    except (ConfigError, ContractError) as exc:
+        return _error(exc)
+    if profile == "legacy-class":
+        from classlint import classlint as class_engine
+        return class_engine.cmd_view(root, args.out)
+    if profile != "unified":
+        return _error("view 只支持 class 或统一世界")
+    from classlint import classlint as class_engine
+    from unified.projections import graph_data, timeline_data
+
+    views = _unified_views(root)
+    data = {**graph_data(views), **timeline_data(views)}
+    target = args.out if args.out is not None else root / "view.html"
+    blob = json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/")
+    title = (root.name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+    html = (class_engine.VIEW_TEMPLATE.replace("__TITLE__", title)
+            .replace("__VERSION__", class_engine.VERSION).replace("__DATA__", blob))
+    target.write_text(html, encoding="utf-8")
+    print(f"视图已生成: {target}")
+    return 0
+
+
+def _fork(args) -> int:
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        return _error(f"{root} 不是目录")
+    try:
+        profile = detect_profile(root)
+    except (ConfigError, ContractError) as exc:
+        return _error(exc)
+    if profile == "legacy-class":
+        from classlint import classlint as class_engine
+        return class_engine.cmd_fork(root, args.name)
+    if profile != "unified":
+        return _error("fork 只支持 class 或统一世界")
+    from unified.projections import fork_world
+
+    return fork_world(root, args.name)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="canonlint")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -178,6 +263,22 @@ def main(argv=None) -> int:
     migrate.add_argument("--write", action="store_true")
     migrate.add_argument("--resolutions", type=Path, default=None)
     migrate.set_defaults(handler=_migrate)
+
+    graph = subparsers.add_parser("graph", help="关系图（DOT 或 JSON）")
+    graph.add_argument("root", type=Path, nargs="?", default=Path("."))
+    graph.add_argument("--format", choices=["dot", "json"], default="dot")
+    graph.set_defaults(handler=_graph)
+
+    view = subparsers.add_parser("view", help="生成关系图与时间线的自包含 HTML")
+    view.add_argument("root", type=Path, nargs="?", default=Path("."))
+    view.add_argument("--out", type=Path, default=None,
+                      help="输出路径（默认 <root>/view.html）")
+    view.set_defaults(handler=_view)
+
+    fork = subparsers.add_parser("fork", help="开一条反事实分支（Git branch）")
+    fork.add_argument("root", type=Path, nargs="?", default=Path("."))
+    fork.add_argument("name", help="新分支名")
+    fork.set_defaults(handler=_fork)
 
     args = parser.parse_args(argv)
     try:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -773,6 +774,88 @@ def check_unified_http_writes_and_gates():
         assert (gated / "entries/location/port-gate.md").is_file()
 
 
+def make_unified_root_with_all_card_kinds():
+    root = make_unified_root()
+    put_card(root, "a.md", {
+        "id": "a", "title": "A", "type": "faction",
+        "kin": ["b"], "derives_legitimacy_from": ["b"],
+    })
+    put_card(root, "b.md", {"id": "b", "title": "B", "type": "faction"},
+             body="乙的正文")
+    put_card(root, "moment-open.md", {
+        "id": "moment-open", "title": "开埠", "type": "moment",
+        "at": 1, "text": "开埠", "affects": ["a"],
+    })
+    put_card(root, "shift-rent.md", {
+        "id": "shift-rent", "title": "变迁", "type": "shift",
+        "begin": 2, "end": 3, "change": "变化", "before": "前", "after": "后",
+    })
+    put_card(root, "flow-grain.md", {
+        "id": "flow-grain", "title": "粮线", "type": "flow",
+        "line": "logistics", "from": "a", "to": "b",
+        "what": "grain", "amount": 10, "unit": "石",
+    }, body="乙的粮线")
+    (root / "entities.yaml").write_text(
+        "entities:\n  b:\n    aliases: [乙]\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    subprocess.run([
+        "git", "-c", "user.name=probe", "-c", "user.email=probe@example.com",
+        "commit", "-m", "fixture",
+    ], cwd=root, check=True, capture_output=True)
+    return root
+
+
+def git_branch_exists(root, name):
+    return subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"],
+        cwd=root, capture_output=True).returncode == 0
+
+
+def check_unified_graph_timeline_fork_and_facets():
+    from unified.export import export_unified
+    from unified.model import build_views, scan_sources
+    from unified.projections import fork_world, graph_data, timeline_data
+
+    root = make_unified_root_with_all_card_kinds()
+    views = build_views(scan_sources(root))
+    graph = graph_data(views)
+    assert any(edge["rel"] == "kin" for edge in graph["edges"])
+    assert any(edge["rel"] == "legitimizes" for edge in graph["edges"])
+
+    timeline = timeline_data(views)
+    assert [moment["id"] for moment in timeline["moments"]] == ["moment-open"]
+    assert [shift["id"] for shift in timeline["shifts"]] == ["shift-rent"]
+
+    assert fork_world(root, "alt-history") == 0
+    assert git_branch_exists(root, "alt-history")
+    assert fork_world(root, "alt-history") == 1
+
+    rc, out, err = run_cli(["graph", str(root), "--format", "json"])
+    assert rc == 0 and json.loads(out)["edges"], (rc, err)
+    view_path = root / "view.html"
+    rc, out, err = run_cli(["view", str(root), "--out", str(view_path)])
+    assert rc == 0 and view_path.is_file(), (rc, err)
+
+    node = shutil.which("node")
+    if node:
+        holder = tempfile.TemporaryDirectory(prefix="unified-js-")
+        _TEMP_ROOTS.append(holder)
+        unified_json = Path(holder.name) / "unified.json"
+        unified_json.write_text(
+            json.dumps(export_unified(root), ensure_ascii=False), encoding="utf-8")
+        arrakis_json = Path(holder.name) / "arrakis.json"
+        arrakis_json.write_text(
+            json.dumps(canonlint.export_world(ROOT / "tests" / "world-arrakis"),
+                       ensure_ascii=False), encoding="utf-8")
+        result = subprocess.run([
+            node, str(ROOT / "tests" / "test_client_js.js"),
+            str(arrakis_json), "", "", str(unified_json),
+        ], capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, (
+            result.stdout[-1200:] + result.stderr[-400:])
+
+
 def check_world_registry_and_input_fields():
     from judges.cl.model import PERSONAL_RELATIONS
     from judges.registry import select_packs
@@ -846,6 +929,7 @@ CHECKS = (
     ("真实沙丘/冰火 resolutions 可迁移", check_real_migration_resolutions),
     ("统一写事务：跨卡 PE 回滚与 link 自指", check_unified_write_transactions),
     ("统一 HTTP 写入与不完整判定门禁", check_unified_http_writes_and_gates),
+    ("统一关系图、时间线、fork 与 facets", check_unified_graph_timeline_fork_and_facets),
 )
 
 

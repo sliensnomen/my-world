@@ -115,6 +115,12 @@
       return byId[key] || byPath[key] || null;
     };
 
+    /* 一个条目的 class 侧分面（flow 字段、正文 mentions）。id 或 path 都行。 */
+    world.facet = function (key) {
+      var e = world.entry(key);
+      return (e && e.path && world.facets[e.path]) || null;
+    };
+
     /* 一个条目的全部关系：出去的 + 进来的。
      * 每一项：{ edge, type, direction: "out"|"in", other, otherEntry, dangling } */
     world.neighbors = function (id) {

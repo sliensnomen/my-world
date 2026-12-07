@@ -10,7 +10,7 @@ const fs = require("fs");
 const path = require("path");
 const WGP = require(path.join(__dirname, "..", "wgp-client.js"));
 
-const [arrakisFile, badFile, crashFile] = process.argv.slice(2);
+const [arrakisFile, badFile, crashFile, unifiedFile] = process.argv.slice(2);
 let failed = 0;
 
 function check(label, fn) {
@@ -158,6 +158,43 @@ if (crashFile) {
     assert(b.id === null, "坏文件不该有 id");
     assert(b.parse_error, "没有 parse_error 说明");
     assert(crash.entry(b.path) === b, "坏文件应该能按 path 取到");
+  });
+}
+
+if (unifiedFile) {
+  const unified = load(unifiedFile);
+  check("facets 按路径暴露，facet() 按 id/path 可取", function () {
+    const keys = Object.keys(unified.facets);
+    assert(keys.length > 0, "facets 是空的");
+    keys.forEach(function (key) {
+      assert(unified.facets[key] && unified.facets[key].meta,
+        key + " 缺 meta");
+      assert(unified.facet(key) === unified.facets[key], "facet() 按 path 取不到 " + key);
+    });
+    const first = unified.entries.find(function (e) { return e.id; });
+    assert(unified.facet(first.id) === unified.facets[first.path],
+      "facet() 按 id 取不到 " + first.id);
+  });
+  check("flow 字段与 mentions 在 facet 里", function () {
+    const facets = Object.values(unified.facets);
+    const flow = facets.find(function (f) { return f.meta && f.meta.line; });
+    assert(flow, "没有带 line 的 facet");
+    ["from", "to", "what", "amount", "unit"].forEach(function (k) {
+      assert(k in flow.meta, "flow facet 缺 " + k);
+    });
+    const mentions = facets.flatMap(function (f) { return f.mentions || []; });
+    assert(mentions.length > 0, "没有 mentions");
+    mentions.forEach(function (m) {
+      assert(m.entity && m.alias && m.count > 0, "mention 字段不完整");
+    });
+  });
+  check("Pack 过滤可用：规则前缀只有 CA/CL/PE", function () {
+    const packs = new Set(unified.findings.map(function (f) {
+      return String(f.rule || "").slice(0, 2);
+    }));
+    packs.forEach(function (p) {
+      assert(["CA", "CL", "PE"].indexOf(p) >= 0, "未知包前缀 " + p);
+    });
   });
 }
 
