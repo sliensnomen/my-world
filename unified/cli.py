@@ -37,7 +37,10 @@ def _run_unified_check(root: Path, args) -> int:
     result = run_unified(root, args.dup_threshold, args.impact)
     import canonlint
     from classlint import classlint as class_engine
+    from judges.coverage import analyze_coverage, render_coverage
 
+    coverage = (analyze_coverage(result.views, result.packs, result.disabled)
+                if args.coverage else None)
     errors = [finding for finding in result.findings if finding.level == "error"]
     warnings = [finding for finding in result.findings if finding.level == "warning"]
     disabled = sorted(result.disabled)
@@ -54,6 +57,7 @@ def _run_unified_check(root: Path, args) -> int:
             "reports": result.reports,
             "rules_disabled": disabled,
             "judgement_complete": not disabled,
+            **({"coverage": coverage} if coverage is not None else {}),
         }, ensure_ascii=False, indent=2))
     else:
         for finding in result.findings:
@@ -68,6 +72,9 @@ def _run_unified_check(root: Path, args) -> int:
         if disabled and not args.accept_disabled_rules:
             print(f"判定不完整：{disabled} 被 rules: off 关闭，本次「通过」只覆盖"
                   f"仍开着的规则。确认这是有意的，请加 --accept-disabled-rules")
+        if coverage is not None:
+            print()
+            print(render_coverage(coverage))
 
     if errors or (args.strict and warnings):
         return 1
@@ -94,11 +101,13 @@ def _check(args) -> int:
             as_json=args.json,
             impact_ids=args.impact,
             pack_names=args.pack,
+            coverage=getattr(args, "coverage", False),
         )
     if profile == "legacy-class":
         from classlint import classlint as class_engine
         return class_engine.cmd_check(
-            root, args.json, args.impact, args.accept_disabled_rules)
+            root, args.json, args.impact, args.accept_disabled_rules,
+            getattr(args, "coverage", False))
 
     try:
         return _run_unified_check(root, args)
@@ -154,6 +163,36 @@ def _migrate(args) -> int:
     for finding in result.remaining_findings:
         print(finding)
     return 1 if result.remaining_findings else 0
+
+
+def _coverage(args) -> int:
+    from judges.coverage import analyze_coverage, render_coverage
+    from judges.registry import select_packs
+
+    from unified.config import disabled_rules
+
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        return _error(f"{root} 不是目录")
+    try:
+        profile = detect_profile(root)
+    except (ConfigError, ContractError) as exc:
+        return _error(exc)
+    if profile != "unified":
+        return _error("coverage 只支持统一世界；旧世界请用 check --coverage")
+    try:
+        config = load_world_config(root)
+        registry = select_packs("world", config.packs)
+        pe = next(pack for pack in registry.selected if pack.name == "pe")
+        disabled = disabled_rules(config, {rule.id for rule in pe.rules})
+        report = analyze_coverage(_unified_views(root), registry.selected, disabled)
+    except (ConfigError, ContractError, RegistryError) as exc:
+        return _error(exc)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(render_coverage(report))
+    return 0
 
 
 def _unified_views(root: Path):
@@ -252,7 +291,15 @@ def main(argv=None) -> int:
     check.add_argument("--impact", nargs="*", default=[], metavar="ID")
     check.add_argument("--pack", action="append", default=[], choices=["econ"])
     check.add_argument("--accept-disabled-rules", action="store_true")
+    check.add_argument("--coverage", action="store_true",
+                       help="附加跳过可见性报告（不改变判定与退出码）")
     check.set_defaults(handler=_check)
+
+    coverage = subparsers.add_parser(
+        "coverage", help="只输出判定跳过报告（不跑 Finding 日程）")
+    coverage.add_argument("root", type=Path)
+    coverage.add_argument("--json", action="store_true")
+    coverage.set_defaults(handler=_coverage)
 
     migrate = subparsers.add_parser(
         "migrate", help="把独立 CA / class 世界合并为统一世界（默认 dry-run）")

@@ -4500,6 +4500,27 @@ def check_endpoint_boundaries_and_ca703_are_order_independent():
     return problems
 
 
+def check_coverage_does_not_change_legacy_judgement() -> list[str]:
+    """--coverage 只是附加报告：判定、退出码与 stderr 必须逐字节不变。"""
+    problems = []
+    for world in ("tests/world-clean", "tests/world-ledger"):
+        base = [PY, str(TOOL), world, "--json"]
+        plain = subprocess.run(base, cwd=ROOT, capture_output=True, text=True)
+        with_cov = subprocess.run(base + ["--coverage"], cwd=ROOT,
+                                  capture_output=True, text=True)
+        if (plain.returncode, plain.stderr) != (with_cov.returncode, with_cov.stderr):
+            problems.append(f"{world}: --coverage 改变了退出码或 stderr")
+            continue
+        plain_data = json.loads(plain.stdout)
+        cov_data = json.loads(with_cov.stdout)
+        report = cov_data.pop("coverage", None)
+        if plain_data != cov_data:
+            problems.append(f"{world}: --coverage 改变了审计输出")
+        if report is None or report.get("skips") != []:
+            problems.append(f"{world}: 干净基准的 coverage 不是空跳过：{report}")
+    return problems
+
+
 def main() -> int:
     update = "--update" in sys.argv[1:]
     failures: list[str] = []
@@ -4542,6 +4563,8 @@ def main() -> int:
     extras = [
         ("不可提交的形态（悬空软链 / 名为 *.md 的目录）", check_undeclarable_shapes),
         ("--json 契约（键名与类型）", check_json_schema),
+        ("--coverage 不改判定（干净基准零跳过）",
+         check_coverage_does_not_change_legacy_judgement),
         ("CA504 影响报告是只读的（不改变退出码）", check_impact_is_advisory),
         ("--help 能看到 init/new/link", check_help_discoverable),
         ("缺 pyyaml 时干净退出（提示 + 退出码 2）", check_missing_dependency_is_clean),

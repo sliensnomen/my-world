@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
 import shutil
 import subprocess
@@ -774,6 +775,81 @@ def check_unified_http_writes_and_gates():
         assert (gated / "entries/location/port-gate.md").is_file()
 
 
+def make_coverage_world():
+    root = make_unified_root()
+    put_card(root, "item.md", required_ca_meta(id="item", type="item"))
+    put_card(root, "owner.md", required_ca_meta(
+        id="owner", title="Owner", type="character", status="canon",
+        owns=["item"]))
+    put_card(root, "other.md", required_ca_meta(id="other", type="character"))
+    put_card(root, "ev-unsorted.md", {
+        "id": "ev-unsorted", "title": "unsorted", "type": "event",
+        "event_kind": "modify", "object": ["item"], "when": "元年",
+    })
+    put_card(root, "ev-owned.md", {
+        "id": "ev-owned", "title": "owned", "type": "event",
+        "event_kind": "transfer", "by": ["owner"], "from": ["owner"],
+        "to": ["other"], "object": ["item"], "when": "1", "when_sort": 1,
+    })
+    put_card(root, "ev-a.md", {
+        "id": "ev-a", "title": "a", "type": "event",
+        "event_kind": "transfer", "by": ["owner"], "from": ["other"],
+        "to": ["owner"], "object": ["item"], "when": "2", "when_sort": 2,
+    })
+    put_card(root, "ev-b.md", {
+        "id": "ev-b", "title": "b", "type": "event",
+        "event_kind": "transfer", "by": ["owner"], "from": ["other"],
+        "to": ["other"], "object": ["item"], "when": "2", "when_sort": 2,
+    })
+    return root
+
+
+def check_coverage_three_reasons_and_no_judgement_change():
+    from argparse import Namespace
+
+    root = make_coverage_world()
+    plain_rc, plain_out, plain_err = run_cli(["check", str(root), "--json"])
+    cov_rc, cov_out, cov_err = run_cli(
+        ["check", str(root), "--json", "--coverage"])
+    assert plain_rc == cov_rc and plain_err == cov_err
+    plain = json.loads(plain_out)
+    coverage_data = json.loads(cov_out)
+    report = coverage_data.pop("coverage")
+    assert coverage_data == plain
+    assert report["skip_counts"] == {
+        "missing_when_sort": 7,
+        "assertion_exemption": 1,
+        "same_moment_unordered": 1,
+    }
+    assert all(item["reason"] in {
+        "missing_when_sort", "assertion_exemption", "same_moment_unordered",
+    } for item in report["skips"])
+
+    for world in ("world-clean", "world-ledger"):
+        rc, out, err = run_cli([
+            "check", str(ROOT / "tests" / world), "--json", "--coverage"])
+        assert rc in (0, 1) and not err, (world, rc, err)
+        assert json.loads(out)["coverage"]["skips"] == [], world
+
+    rc, out, err = run_cli(["coverage", str(root), "--json"])
+    assert rc == 0 and not err, (rc, err)
+    assert json.loads(out)["skip_counts"]["missing_when_sort"] == 7
+
+    import canonlint as ca
+    from unified import cli as unified_cli
+
+    original = ca.Finding
+    ca.Finding = lambda *args, **kwargs: (
+        _ for _ in ()).throw(AssertionError("coverage 跑到了 Finding"))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = unified_cli._coverage(
+                Namespace(root=str(root), json=True))
+        assert code == 0
+    finally:
+        ca.Finding = original
+
+
 def make_unified_root_with_all_card_kinds():
     root = make_unified_root()
     put_card(root, "a.md", {
@@ -930,6 +1006,7 @@ CHECKS = (
     ("统一写事务：跨卡 PE 回滚与 link 自指", check_unified_write_transactions),
     ("统一 HTTP 写入与不完整判定门禁", check_unified_http_writes_and_gates),
     ("统一关系图、时间线、fork 与 facets", check_unified_graph_timeline_fork_and_facets),
+    ("三类跳过可见且不改变判定", check_coverage_three_reasons_and_no_judgement_change),
 )
 
 

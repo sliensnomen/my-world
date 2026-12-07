@@ -505,7 +505,7 @@ def cmd_init(root: Path) -> int:
 
 
 def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
-              accept_disabled_rules: bool = False) -> int:
+              accept_disabled_rules: bool = False, coverage: bool = False) -> int:
     """审计：输出全部发现（--impact 报告不参与退出码）。
 
     关掉规则（`classlint.yaml` 的 `rules: {PE00x: off}`）会让「通过」这句话变弱：世界
@@ -532,6 +532,14 @@ def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
         print(f"error: {e}", file=sys.stderr)
         return 2
 
+    coverage_report = None
+    if coverage:
+        from judges.coverage import analyze_coverage
+        from judges.registry import select_packs
+
+        registry = select_packs("classlint", ["core-cl", "pe"])
+        coverage_report = analyze_coverage(entries, registry.selected, disabled)
+
     reports = impact_report(index, impact_ids) if impact_ids else []
     order = {"error": 0, "warning": 1}
     findings.sort(key=lambda f: (order.get(f.level, 2), f.rule, f.entry))
@@ -551,6 +559,8 @@ def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
             "reports": reports,
             "rules_disabled": sorted(disabled),
             "judgement_complete": not disabled,
+            **({"coverage": coverage_report}
+               if coverage_report is not None else {}),
         }, ensure_ascii=False, indent=2, default=str))
     else:
         for f in findings:
@@ -563,6 +573,11 @@ def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
         if disabled and not accept_disabled_rules:
             print(f"判定不完整：{sorted(disabled)} 被 rules: off 关闭，本次「通过」只覆盖"
                   f"仍开着的规则。确认这是有意的，请加 --accept-disabled-rules")
+        if coverage_report is not None:
+            from judges.coverage import render_coverage
+
+            print()
+            print(render_coverage(coverage_report))
     if errors:
         return 1
     if disabled and not accept_disabled_rules:
@@ -596,6 +611,8 @@ def main() -> int:
                          help="影响报告：指定条目的 depends_on 下游闭包（不进退出码）")
     p_check.add_argument("--accept-disabled-rules", action="store_true",
                          help="接受 rules: off 关掉的规则：关着规则也返回 0（默认返回 3）")
+    p_check.add_argument("--coverage", action="store_true",
+                         help="附加跳过可见性报告（不改变判定与退出码）")
     p_graph = sp.add_parser("graph", help="关系图生成（DOT 或 JSON）")
     p_graph.add_argument("root", type=Path, nargs="?", default=Path("."))
     p_graph.add_argument("--format", choices=["dot", "json"], default="dot")
@@ -620,7 +637,8 @@ def main() -> int:
         return cmd_view(root, args.out)
     if args.cmd == "fork":
         return cmd_fork(root, args.name)
-    return cmd_check(root, args.json, args.impact, args.accept_disabled_rules)
+    return cmd_check(root, args.json, args.impact, args.accept_disabled_rules,
+                     args.coverage)
 
 
 if __name__ == "__main__":

@@ -491,7 +491,7 @@ def contract_notice() -> str | None:
 
 def run_legacy_ca_check(root: Path, strict: bool, dup_threshold: float,
                         as_json: bool, impact_ids: list[str],
-                        pack_names: list[str]) -> int:
+                        pack_names: list[str], coverage: bool = False) -> int:
     """旧 CA 审计入口；输出与退出码保持既有契约。"""
     if not 0.0 < dup_threshold <= 1.0:
         print(f"error: --dup-threshold 必须在 (0, 1] 内，收到 {dup_threshold}",
@@ -519,6 +519,11 @@ def run_legacy_ca_check(root: Path, strict: bool, dup_threshold: float,
 
     all_entries, index, findings, reports = run(
         root, dup_threshold, impact_ids, extra_known=extra_known, packs=packs)
+    coverage_report = None
+    if coverage:
+        from judges.coverage import analyze_coverage
+
+        coverage_report = analyze_coverage(all_entries, packs, set())
     findings.sort(key=lambda f: (LEVEL_ORDER.get(f.level, 3), f.rule, f.entry))
     errors = [f for f in findings if f.level == "error"]
     warnings = [f for f in findings if f.level == "warning"]
@@ -531,6 +536,8 @@ def run_legacy_ca_check(root: Path, strict: bool, dup_threshold: float,
             "findings": [{"rule": f.rule, "level": f.level, "entry": f.entry,
                           "message": f.message} for f in findings],
             "reports": reports,
+            **({"coverage": coverage_report}
+               if coverage_report is not None else {}),
         }, ensure_ascii=False, indent=2))
     else:
         for f in findings:
@@ -539,6 +546,11 @@ def run_legacy_ca_check(root: Path, strict: bool, dup_threshold: float,
             print(f"[CA504] report  {r['subject']}: 下游待复核 → "
                   f"{r['downstream'] or '(无下游)'}")
         print(f"\n{n_entries} 个条目 | {len(errors)} 错误 | {len(warnings)} 警告")
+        if coverage_report is not None:
+            from judges.coverage import render_coverage
+
+            print()
+            print(render_coverage(coverage_report))
 
     if errors or (strict and warnings):
         return 1
@@ -550,7 +562,7 @@ def main() -> int:
     if notice:
         print(notice, file=sys.stderr)
     if len(sys.argv) > 1 and sys.argv[1] in {
-            "check", "migrate", "graph", "view", "fork"}:
+            "check", "coverage", "migrate", "graph", "view", "fork"}:
         from unified.cli import main as unified_main
         return unified_main(sys.argv[1:])
     # 人类工作流子命令：init / new / link / export / ledger / event；其余按审计（check）处理
@@ -721,6 +733,8 @@ def main() -> int:
                     help="CA504：输出指定条目的下游影响闭包")
     ap.add_argument("--pack", action="append", default=[], choices=["econ"],
                     help="启用协议扩展包（econ = WGP-econ 数值系统，CA6xx）")
+    ap.add_argument("--coverage", action="store_true",
+                    help="附加跳过可见性报告（不改变判定与退出码）")
     args = ap.parse_args()
 
     return run_legacy_ca_check(
@@ -730,6 +744,7 @@ def main() -> int:
         as_json=args.json,
         impact_ids=args.impact,
         pack_names=args.pack,
+        coverage=args.coverage,
     )
 
 
