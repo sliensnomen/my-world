@@ -182,6 +182,17 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 路由 -----------------------------------------------------------
 
     def do_GET(self):  # noqa: N802 （http.server 的命名）
+        from unified.config import ConfigError as UnifiedConfigError
+
+        try:
+            return self._do_GET()
+        except UnifiedConfigError as exc:
+            return self._json(500, {
+                "code": "world_config_error",
+                "error": str(exc),
+            })
+
+    def _do_GET(self):
         path = unquote(urlparse(self.path).path)
         if path in ("/", "/index.html"):
             return self._index()

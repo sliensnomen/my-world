@@ -133,7 +133,7 @@ def apply_unified_cl(pack: Pack, views, emit, governed) -> None:
             raise RegistryError(f"规则 {rule.id} 发出未登记级别: {actual_level!r}")
         emit(rule.id, actual_level, rel, message)
 
-    def run_entry(rule_id, entry):
+    def run_entry(rule_id, entry, **kwargs):
         rule = rules[rule_id]
         if rule.scope != "entry" or rule.entry_domain != "all_entries":
             raise RegistryError(f"core-cl 不能在统一条目日程调度规则 {rule.id}")
@@ -143,7 +143,7 @@ def apply_unified_cl(pack: Pack, views, emit, governed) -> None:
             adapted_emit(rule, level, entry.rel, message)
 
         try:
-            return rule.check(entry, entry.rel, add)
+            return rule.check(entry, entry.rel, add, **kwargs)
         except RegistryError:
             raise
         except Exception as exc:
@@ -166,13 +166,14 @@ def apply_unified_cl(pack: Pack, views, emit, governed) -> None:
         if not governed(entry):
             run_entry("CL101", entry)
             run_entry("CL104", entry)
+        run_entry("CL103", entry, placement_only=True)
         run_entry("CL108", entry)
         run_entry("CL109", entry)
+        run_entry("CL110", entry, fields={"custody_of", "member_of"})
     run_world("CL105", include_relations=False)
 
     delegated = frozenset({
-        "CL100", "CL101", "CL102", "CL103", "CL104",
-        "CL106", "CL107", "CL110",
+        "CL100", "CL101", "CL102", "CL104", "CL106", "CL107",
     })
     verify_schedule(pack, dispatched, conditional=delegated, site="core-cl-unified",
                     check_missing=any(not entry.parse_error for entry in entries))

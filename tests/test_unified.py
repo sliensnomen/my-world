@@ -328,6 +328,83 @@ def check_unified_special_references_and_null():
     assert rules.count("CA109") == 1 and "CL110" not in rules
 
 
+def check_unified_cl_field_placement_and_null_assertions():
+    from unified.audit import run_unified
+
+    root = make_unified_root()
+    put_card(root, "target.md", {"id": "target", "title": "目标", "type": "faction"})
+    for governed in (False, True):
+        for field, value in (
+                ("line", "logistics"), ("at", 3),
+                ("custody_of", None), ("member_of", None)):
+            entry_id = f"{'governed' if governed else 'ungoverned'}-{field}"
+            if governed:
+                meta = required_ca_meta(id=entry_id, type="character")
+            else:
+                meta = {"id": entry_id, "title": entry_id, "type": "character"}
+            put_card(root, f"{entry_id}.md", meta | {field: value})
+
+    put_card(root, "flow-demand.md", {
+        "id": "flow-demand", "title": "错放需求", "type": "flow",
+        "line": "logistics", "from": "target", "to": "target",
+        "what": "grain", "amount": 1, "unit": "石",
+        "demand": {"grain": {"amount": 1, "unit": "石"}},
+    })
+    put_card(root, "flow-ok.md", {
+        "id": "flow-ok", "title": "正常流量", "type": "flow",
+        "line": "logistics", "from": "target", "to": "target",
+        "what": "grain", "amount": 1, "unit": "石",
+    })
+    put_card(root, "moment-line.md", {
+        "id": "moment-line", "title": "错放线", "type": "moment",
+        "at": 1, "text": "事", "affects": ["target"], "line": "logistics",
+    })
+    put_card(root, "moment-ok.md", {
+        "id": "moment-ok", "title": "正常时刻", "type": "moment",
+        "at": 1, "text": "事", "affects": ["target"],
+    })
+    put_card(root, "null-depends.md", {
+        "id": "null-depends", "title": "空依赖", "type": "faction",
+        "depends_on": None,
+    })
+    put_card(root, "unknown.md", {
+        "id": "unknown", "title": "未知字段", "type": "faction",
+        "unknown-field": True,
+    })
+    put_card(root, "event-ok.md", {
+        "id": "event-ok", "title": "正常事件", "type": "event",
+        "event_kind": "transfer", "by": ["target"], "from": ["target"],
+        "to": ["target"], "object": ["target"], "when": "1", "when_sort": 1,
+    })
+    put_card(root, "character-when.md", {
+        "id": "character-when", "title": "错放时间", "type": "character",
+        "when": "1",
+    })
+
+    result = run_unified(root)
+
+    def rules(entry_id):
+        return [finding.rule for finding in result.findings
+                if finding.entry == f"entries/{entry_id}.md"]
+
+    structural = {"CA106", "CA109", "CL103", "CL110"}
+    for governed in ("governed", "ungoverned"):
+        for field in ("line", "at"):
+            assert set(rules(f"{governed}-{field}")) & structural == {"CL103"}, \
+                (governed, field, rules(f"{governed}-{field}"))
+        for field in ("custody_of", "member_of"):
+            assert set(rules(f"{governed}-{field}")) & structural == {"CL110"}, \
+                (governed, field, rules(f"{governed}-{field}"))
+    assert set(rules("flow-demand")) & structural == {"CL103"}
+    assert "CL103" not in rules("flow-ok")
+    assert set(rules("moment-line")) & structural == {"CL103"}
+    assert "CL103" not in rules("moment-ok")
+    assert set(rules("null-depends")) & structural == {"CA109"}
+    assert set(rules("unknown")) & structural == {"CA106"}
+    assert "CL103" not in rules("event-ok")
+    assert set(rules("character-when")) & structural == {"CA109"}
+
+
 def run_cli(args):
     process = subprocess.run(
         [sys.executable, "canonlint.py", *args],
@@ -415,6 +492,39 @@ def check_unified_export_facets_and_cache():
     assert second["judgement_complete"] is False
 
 
+def check_unified_bad_entities_yaml_error_boundaries():
+    from unified.export import export_unified
+
+    root = make_unified_root_with_flow_and_aliases()
+    aliases = root / "entities.yaml"
+    valid_yaml = aliases.read_text(encoding="utf-8")
+    aliases.write_text("entities: [\n", encoding="utf-8")
+
+    rc, out, err = run_cli(["export", str(root)])
+    assert rc == 2 and not out and "entities.yaml" in err, (rc, out, err)
+    assert "Traceback" not in err
+
+    with running_server(root) as base:
+        for route in ("/api/world", "/api/health", "/api/entry/capital"):
+            try:
+                get_json(base, route)
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 500, (route, exc.code)
+                payload = json.loads(exc.read().decode("utf-8"))
+                assert payload["code"] == "world_config_error"
+                assert "entities.yaml" in payload["error"]
+            else:
+                raise AssertionError(f"坏 entities.yaml 的 {route} 没有返回 500")
+        with urllib.request.urlopen(base + "/web/index.html") as response:
+            assert response.status == 200
+
+        aliases.write_text(valid_yaml, encoding="utf-8")
+        served = get_json(base, "/api/world")
+        health = get_json(base, "/api/health")
+    assert served == export_unified(root)
+    assert health["ok"] is True and health["counts"] == served["counts"]
+
+
 def check_check_cli_json_and_exit_matrix():
     root = make_unified_root(rules={"PE003": "off"})
     rc, out, err = run_cli(["check", str(root), "--json"])
@@ -445,6 +555,26 @@ def check_check_cli_json_and_exit_matrix():
     (broken / "world.yaml").write_text("model: unified\nlayout: codex\n", encoding="utf-8")
     rc6, out6, err6 = run_cli(["check", str(broken)])
     assert rc6 == 2 and not out6 and "layout" in err6
+
+
+def check_unified_dup_threshold_validation():
+    root = make_unified_root()
+    put_card(root, "a.md", {"id": "a", "title": "A", "type": "faction"})
+    default = run_cli(["check", str(root)])
+    explicit = run_cli(["check", str(root), "--dup-threshold", "0.85"])
+    assert explicit == default
+
+    legacy = make_ca_world("title", "body", [])
+    for bad in ("2", "0"):
+        rc, out, err = run_cli([
+            "check", str(root), "--dup-threshold", bad,
+        ])
+        assert rc == 2 and not out and "--dup-threshold" in err, (rc, out, err)
+        legacy_rc, legacy_out, legacy_err = run_cli([
+            "check", str(legacy), "--dup-threshold", bad,
+        ])
+        assert legacy_rc == 2 and not legacy_out
+        assert "--dup-threshold" in legacy_err
 
 
 def make_ca_world(title, body, depends):
@@ -631,6 +761,46 @@ def check_migration_write_atomic_and_source_readonly():
         assert not target.exists(), f"{name} 失败后仍创建了输出目录"
 
 
+def check_migration_rejects_invalid_entry_ids():
+    from unified.migrate import build_migration_plan
+
+    for side, invalid_id in (("canon", "../../escaped"), ("class", "Bad")):
+        canon = make_ca_world("canon-title", "canon-body", [])
+        classes = make_class_world("class-title", "class-body", [])
+        roots = {"canon": canon, "class": classes}
+        if side == "canon":
+            put_card(canon, "evil.md", required_ca_meta(id=invalid_id))
+        else:
+            put_class_card(classes, "evil.md", {
+                "id": invalid_id, "title": "坏 id", "type": "faction"})
+
+        try:
+            build_migration_plan(canon, classes)
+        except ConfigError as exc:
+            message = str(exc)
+            assert invalid_id in message
+            assert ("CA" if side == "canon" else "class") in message
+            assert str(roots[side]) in message and "evil.md" in message
+        else:
+            raise AssertionError(f"非法迁移 id 被接受: {invalid_id}")
+
+        holder = tempfile.TemporaryDirectory(prefix="migration-invalid-id-")
+        _TEMP_ROOTS.append(holder)
+        base = Path(holder.name)
+        output = base / "out"
+        resolutions = base / "resolutions.yaml"
+        resolutions.write_text("entries: {}\n", encoding="utf-8")
+        before = tree_hash(canon) + tree_hash(classes)
+        rc, _out, err = run_cli([
+            "migrate", "unify", str(canon), str(classes), "--write",
+            "--output", str(output), "--resolutions", str(resolutions),
+        ])
+        assert rc == 2 and invalid_id in err, (rc, err)
+        assert not output.exists() and not (base / "escaped.md").exists()
+        assert {path.name for path in base.iterdir()} == {"resolutions.yaml"}
+        assert tree_hash(canon) + tree_hash(classes) == before
+
+
 def check_real_migration_resolutions():
     from unified.audit import run_unified
     from unified.migrate import (
@@ -717,6 +887,98 @@ def check_unified_write_transactions():
     ])
     assert rc == 0, (rc, out, err)
     assert (root / "entries/location/harbor.md").is_file()
+
+
+def check_unified_write_audit_exception_rollback():
+    import builtins
+    import unified.write as unified_write
+    from unified.write import create_entry, link_entry, update_entry
+
+    root = make_unified_root()
+    put_card(root, "a.md", required_ca_meta(id="a", type="faction"))
+    put_card(root, "b.md", required_ca_meta(id="b", type="faction"))
+    original_audit = unified_write.run_unified
+
+    def fail_after_write():
+        calls = [0]
+
+        def wrapped(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise RuntimeError("写后审计故障")
+            return original_audit(*args, **kwargs)
+
+        unified_write.run_unified = wrapped
+
+    try:
+        fail_after_write()
+        try:
+            create_entry(root, "location", "新港", "new-port")
+        except RuntimeError as exc:
+            assert "写后审计故障" in str(exc)
+        else:
+            raise AssertionError("create 写后审计异常没有向外传播")
+        assert not (root / "entries/location/new-port.md").exists()
+
+        before = (root / "entries/a.md").read_bytes()
+        fail_after_write()
+        try:
+            link_entry(root, "a", "b", "resource")
+        except RuntimeError as exc:
+            assert "写后审计故障" in str(exc)
+        else:
+            raise AssertionError("link 写后审计异常没有向外传播")
+        assert (root / "entries/a.md").read_bytes() == before
+
+        fail_after_write()
+        try:
+            update_entry(root, "a", {"title": "改名"})
+        except RuntimeError as exc:
+            assert "写后审计故障" in str(exc)
+        else:
+            raise AssertionError("update 写后审计异常没有向外传播")
+        assert (root / "entries/a.md").read_bytes() == before
+
+        real_open = builtins.open
+
+        class PartialWriter:
+            def __init__(self, path, mode, *args, **kwargs):
+                self.handle = real_open(path, mode, *args, **kwargs)
+
+            def __enter__(self):
+                self.handle.__enter__()
+                return self
+
+            def write(self, text):
+                self.handle.write(text[:16])
+                self.handle.flush()
+                raise OSError("磁盘写入中断")
+
+            def __exit__(self, *args):
+                return self.handle.__exit__(*args)
+
+        def partial_open(path, mode="r", *args, **kwargs):
+            if mode == "x" and str(path).endswith("partial-port.md"):
+                return PartialWriter(path, mode, *args, **kwargs)
+            return real_open(path, mode, *args, **kwargs)
+
+        unified_write.open = partial_open
+        try:
+            partial = create_entry(root, "location", "半写港", "partial-port")
+        finally:
+            del unified_write.open
+        assert partial.code == 2
+        assert not (root / "entries/location/partial-port.md").exists()
+    finally:
+        unified_write.run_unified = original_audit
+
+    created = create_entry(root, "location", "恢复港", "recovered-port")
+    assert created.code == 0, (created.code, created.error, created.findings)
+    linked = link_entry(root, "a", "b", "resource")
+    assert linked.code == 0, (linked.code, linked.error, linked.findings)
+    updated = update_entry(root, "a", {"title": "改名"})
+    assert updated.code == 0, (updated.code, updated.error, updated.findings)
+    assert read_meta(root, "a")["title"] == "改名"
 
 
 def check_unified_http_writes_and_gates():
@@ -1060,12 +1322,17 @@ CHECKS = (
     ("world Registry 组合加载与输入字段", check_world_registry_and_input_fields),
     ("统一规则归属：CA/CL 结构不双报且 PE 见全图", check_unified_rule_ownership_matrix),
     ("统一专属引用与显式 null 只报一次", check_unified_special_references_and_null),
+    ("统一 CL103 字段放置与 CL110 断言 null", check_unified_cl_field_placement_and_null_assertions),
     ("统一 check CLI：JSON 与退出码矩阵", check_check_cli_json_and_exit_matrix),
+    ("统一 --dup-threshold 范围校验", check_unified_dup_threshold_validation),
     ("统一 export facets 与缓存失效", check_unified_export_facets_and_cache),
+    ("坏 entities.yaml 的 CLI 与 HTTP 边界", check_unified_bad_entities_yaml_error_boundaries),
     ("迁移 dry-run 冲突与 resolutions 校验", check_migration_plan_conflicts_without_writing),
+    ("迁移拒绝非法条目 id", check_migration_rejects_invalid_entry_ids),
     ("迁移写入原子性与源世界只读", check_migration_write_atomic_and_source_readonly),
     ("真实沙丘/冰火 resolutions 可迁移", check_real_migration_resolutions),
     ("统一写事务：跨卡 PE 回滚与 link 自指", check_unified_write_transactions),
+    ("统一写后审计异常时回滚", check_unified_write_audit_exception_rollback),
     ("统一 HTTP 写入与不完整判定门禁", check_unified_http_writes_and_gates),
     ("统一关系图、时间线、fork 与 facets", check_unified_graph_timeline_fork_and_facets),
     ("三类跳过可见且不改变判定", check_coverage_three_reasons_and_no_judgement_change),

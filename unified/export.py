@@ -8,10 +8,11 @@ from pathlib import Path
 import canonlint
 from classlint import classlint as class_engine
 from judges.cl.mentions import body_mentions, load_entity_aliases
+from judges.cl.model import ConfigError as ClassConfigError
 from judges.cl.model import PERSONAL_RELATIONS
 
 from unified.audit import run_unified
-from unified.config import MANIFEST_NAME
+from unified.config import ConfigError, MANIFEST_NAME
 
 # classlint 侧特有、CA 导出条目里没有原样透出的字段。`when`/`from`/`to` 等虽然
 # 已在条目顶层出现，但 facet 是 class 引擎的完整视图，保留它们让前端不必区分来源。
@@ -85,8 +86,11 @@ def export_unified(root: Path, impact_ids: list[str] | tuple[str, ...] = (),
                                   index=result.views.ca_index)
 
     config = result.views.sources.config
-    aliases = load_entity_aliases(
-        root, result.views.class_index, root / config.aliases)
+    try:
+        aliases = load_entity_aliases(
+            root, result.views.class_index, root / config.aliases)
+    except ClassConfigError as exc:
+        raise ConfigError(str(exc)) from exc
     by_path = {entry.rel: entry for entry in result.views.class_entries}
     data["facets"] = {
         raw.rel: facets_for_entry(raw, by_path.get(raw.rel), aliases)

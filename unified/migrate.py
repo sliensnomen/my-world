@@ -13,7 +13,7 @@ from judges.cl.model import PERSONAL_RELATIONS
 from judges.cl.structure import scan
 from store import model as store_model
 from store.model import LEGACY_RELATION_FIELDS, RELATIONS_FIELD
-from store.parse import RawEntry, canonical_relation_name, read_frontmatter
+from store.parse import ID_RE, RawEntry, canonical_relation_name, read_frontmatter
 
 from unified.audit import run_unified
 from unified.config import ConfigError, detect_profile
@@ -69,6 +69,10 @@ def _unique_index(entries: list[RawEntry], side: str, root: Path) -> dict[str, R
     for entry in entries:
         if entry.parse_error or not entry.id:
             continue
+        if not isinstance(entry.id, str) or not ID_RE.match(entry.id):
+            raise ConfigError(
+                f"{side} 世界 {root} 的条目 {entry.rel} 含非法 id `{entry.id}`"
+                "（仅允许小写字母/数字/连字符）")
         if entry.id in index:
             raise ConfigError(
                 f"{side} 世界 {root} 内 id `{entry.id}` 重复："
@@ -381,6 +385,8 @@ def _write_unified_tree(plan: MigrationPlan, resolutions: dict, staging: Path) -
     entries_dir = staging / "entries"
     entries_dir.mkdir()
     for entry_id, card in plan.cards.items():
+        if not isinstance(entry_id, str) or not ID_RE.match(entry_id):
+            raise ConfigError(f"迁移输出含非法条目 id `{entry_id}`，拒绝写入")
         spec = resolutions["entries"].get(entry_id, {})
         meta, body = _merged_card(entry_id, card, spec.get("fields", {}))
         (entries_dir / f"{entry_id}.md").write_text(
