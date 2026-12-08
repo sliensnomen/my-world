@@ -49,6 +49,10 @@ _PACK_MODULES = {
     ("canonlint", "econ"): "judges.econ_pack",
     ("classlint", "core-cl"): "judges.cl.pack",
     ("classlint", "pe"): "judges.pe.pack",
+    ("world", "core-ca"): "judges.ca.pack",
+    ("world", "core-cl"): "judges.cl.pack",
+    ("world", "pe"): "judges.pe.pack",
+    ("world", "econ"): "judges.econ_pack",
 }
 _MODULE_CACHE = {}
 
@@ -68,6 +72,13 @@ class Registry:
         fields = set()
         for pack in self.selected:
             fields.update(pack.ca106_fields)
+        return frozenset(fields)
+
+    @property
+    def input_fields(self) -> frozenset[str]:
+        fields = set()
+        for pack in self.selected:
+            fields.update(pack.input_fields)
         return frozenset(fields)
 
     def _validate(self) -> None:
@@ -145,7 +156,7 @@ def select_packs(engine: str, names) -> Registry:
         pack = getattr(_MODULE_CACHE[key], "PACK", None)
         if not isinstance(pack, Pack):
             raise RegistryError(f"Pack {engine}/{name} 未提供有效的 PACK 元数据")
-        if pack.name != name or pack.engine != engine:
+        if pack.name != name or (engine != "world" and pack.engine != engine):
             raise RegistryError(f"Pack {engine}/{name} 的元数据名称或引擎不一致")
         packs.setdefault(name, pack)
         selected.append(pack)

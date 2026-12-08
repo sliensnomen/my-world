@@ -47,7 +47,7 @@ from judges.ca.vocab import (  # 协议词表唯一定义点；本文件全量�
     REQUIRED_FIELDS, VALID_STANCE, VALID_STATUS, VALID_TYPES, WORLD_REF_RE,
     X_TYPE_RE, _RELATIONS_WITH_OWN_REFERENCE_RULES)
 
-PROTOCOL_VERSION = "1.34"  # 1.34：1.4 econ 食物链——CA603 缺口/配置错误（warning/error）；1.33：CA721 实体卡未被事件引用  # 1.30：#40 F4 规范形 relations 与旧字段二选一  # 1.10：同刻未定序与断言解耦；1.11：from 腿语义 + certainty 导出；1.12：CA713 转让起点断裂；1.13：CA705 覆盖 destroy、CA708 查四腿、CA201 豁免限 archived；1.14：未定序不再吞掉断言对账；1.15：CA703 交出者来源、CA501 锚点 layer、CA708 端点施动者、CA712 类型门禁（#38）；1.16：CA703 的 create/birth 豁免只限第一笔转手（#42），端点事件死后 by 不再双报（#44）；1.17：显式 null 关系字段报 CA109（#43）、CA111 认契约历史拼法（#45）、CA103 拒收 datetime（#46）；1.18：#40 F1/F2/F3——规范形注解键按关系名校验、非事件卡 when/when_sort 报 CA109、坏 YAML 不制造假悬空引用；1.19：#49 CA504 闭包从全部条目建图、#50 扫描判据统一（扁平散文不误报、条目子目录不跳过）；1.20：#38 端点类 CA714（重复/顺序端点事件）；1.21：#38 元数据/自指/CA505 泄压阀；1.22：#38 状态门禁 CA715（canon 引用非 canon）；1.23：#38 x- 实验类别成环也报 CA502；1.24：#38 CA301 补军事/财政同义词、CA704/709 文案改用客体 id；1.25：#38 新增 CA716（when 数字与 when_sort 反向）；1.26：#38 CA201 精确短重复不设长度豁免；1.27：#38 事件腿类型表 CA717（by/join/move/birth/destroy 等）
+PROTOCOL_VERSION = "1.36"  # 1.36：快速通道授权只认仓库宪章（CONSTITUTION.md），卡片 x-fast-lane 不再放行  # 1.35：统一端点账本（endpoint_boundaries）并消除同刻 id 序对 CA703/CA714 的判定影响；1.34：1.4 econ 食物链——CA603 缺口/配置错误（warning/error）；1.33：CA721 实体卡未被事件引用  # 1.30：#40 F4 规范形 relations 与旧字段二选一  # 1.10：同刻未定序与断言解耦；1.11：from 腿语义 + certainty 导出；1.12：CA713 转让起点断裂；1.13：CA705 覆盖 destroy、CA708 查四腿、CA201 豁免限 archived；1.14：未定序不再吞掉断言对账；1.15：CA703 交出者来源、CA501 锚点 layer、CA708 端点施动者、CA712 类型门禁（#38）；1.16：CA703 的 create/birth 豁免只限第一笔转手（#42），端点事件死后 by 不再双报（#44）；1.17：显式 null 关系字段报 CA109（#43）、CA111 认契约历史拼法（#45）、CA103 拒收 datetime（#46）；1.18：#40 F1/F2/F3——规范形注解键按关系名校验、非事件卡 when/when_sort 报 CA109、坏 YAML 不制造假悬空引用；1.19：#49 CA504 闭包从全部条目建图、#50 扫描判据统一（扁平散文不误报、条目子目录不跳过）；1.20：#38 端点类 CA714（重复/顺序端点事件）；1.21：#38 元数据/自指/CA505 泄压阀；1.22：#38 状态门禁 CA715（canon 引用非 canon）；1.23：#38 x- 实验类别成环也报 CA502；1.24：#38 CA301 补军事/财政同义词、CA704/709 文案改用客体 id；1.25：#38 新增 CA716（when 数字与 when_sort 反向）；1.26：#38 CA201 精确短重复不设长度豁免；1.27：#38 事件腿类型表 CA717（by/join/move/birth/destroy 等）
 CONTRACT_VERSION = "0.9"   # 与 world.schema.json 的 x-contract-version 一致（tests/test_docs.py 钉住）
 
 # ---- 协议词表与阈值：唯一定义点在 judges/ca/vocab.py，文件头 import 转发 --------------
@@ -334,6 +334,9 @@ def _load_packs(names: list[str]):
     return list(registry.selected), registry.ca106_fields
 
 
+load_packs = _load_packs
+
+
 def _apply_registry_pack(pack: Pack, index: dict, findings: list[Finding],
                         root: Path) -> None:
     """调度扩展包：条目规则逐卡跑，世界规则整库跑一次（econ 的 CA603）。"""
@@ -466,6 +469,16 @@ def _event_kind(value: str) -> str:
         f"或 x- 开头的实验值")
 
 
+def _print_write_result(result, success: str) -> int:
+    if result.error:
+        print(f"error: {result.error}", file=sys.stderr)
+    for finding in result.findings:
+        print(finding)
+    if result.code == 0 and result.entry_id:
+        print(success.format(entry_id=result.entry_id))
+    return result.code
+
+
 def contract_notice() -> str | None:
     """兼容模式（契约缺失 + 显式 WGP_COMPAT_VOCAB）时给用户看的醒目提示；正常模式 None。"""
     status = store.contract_status()
@@ -476,10 +489,82 @@ def contract_notice() -> str | None:
             f"fingerprint={status['fingerprint']}）。本次审计不是完整契约审计。")
 
 
+def run_legacy_ca_check(root: Path, strict: bool, dup_threshold: float,
+                        as_json: bool, impact_ids: list[str],
+                        pack_names: list[str], coverage: bool = False) -> int:
+    """旧 CA 审计入口；输出与退出码保持既有契约。"""
+    if not 0.0 < dup_threshold <= 1.0:
+        print(f"error: --dup-threshold 必须在 (0, 1] 内，收到 {dup_threshold}",
+              file=sys.stderr)
+        return 2
+
+    try:
+        packs, extra_known = _load_packs(pack_names)
+    except RegistryError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if packs is None:
+        print("error: 扩展包 econ 不可用（econ.py 应与 canonlint.py 同目录）",
+              file=sys.stderr)
+        return 2
+
+    root = root.resolve()
+    if not root.is_dir():
+        print(f"error: {root} 不是目录", file=sys.stderr)
+        return 2
+    if not store.looks_like_world(root):
+        print(f"error: {root} 不像一个世界仓库：没有 entries/，目录里也没有一篇"
+              "带 frontmatter 的条目卡（指错目录了？）", file=sys.stderr)
+        return 2
+
+    all_entries, index, findings, reports = run(
+        root, dup_threshold, impact_ids, extra_known=extra_known, packs=packs)
+    coverage_report = None
+    if coverage:
+        from judges.coverage import analyze_coverage
+
+        coverage_report = analyze_coverage(all_entries, packs, set())
+    findings.sort(key=lambda f: (LEVEL_ORDER.get(f.level, 3), f.rule, f.entry))
+    errors = [f for f in findings if f.level == "error"]
+    warnings = [f for f in findings if f.level == "warning"]
+    n_entries = sum(1 for e in all_entries if not e.parse_error)
+
+    if as_json:
+        print(json.dumps({
+            "protocol_version": PROTOCOL_VERSION,
+            "entries": n_entries,
+            "findings": [{"rule": f.rule, "level": f.level, "entry": f.entry,
+                          "message": f.message} for f in findings],
+            "reports": reports,
+            **({"coverage": coverage_report}
+               if coverage_report is not None else {}),
+        }, ensure_ascii=False, indent=2))
+    else:
+        for f in findings:
+            print(f)
+        for r in reports:
+            print(f"[CA504] report  {r['subject']}: 下游待复核 → "
+                  f"{r['downstream'] or '(无下游)'}")
+        print(f"\n{n_entries} 个条目 | {len(errors)} 错误 | {len(warnings)} 警告")
+        if coverage_report is not None:
+            from judges.coverage import render_coverage
+
+            print()
+            print(render_coverage(coverage_report))
+
+    if errors or (strict and warnings):
+        return 1
+    return 0
+
+
 def main() -> int:
     notice = contract_notice()
     if notice:
         print(notice, file=sys.stderr)
+    if len(sys.argv) > 1 and sys.argv[1] in {
+            "check", "coverage", "migrate", "graph", "view", "fork"}:
+        from unified.cli import main as unified_main
+        return unified_main(sys.argv[1:])
     # 人类工作流子命令：init / new / link / export / ledger / event；其余按审计（check）处理
     if len(sys.argv) > 1 and sys.argv[1] in ("init", "new", "link", "export", "ledger", "event"):
         cmd = sys.argv[1]
@@ -490,7 +575,8 @@ def main() -> int:
             sp.add_argument("root_pos", type=Path, nargs="?", default=None,
                             help="世界仓库目录（位置参数，等价 --root）")
         if cmd == "new":
-            sp.add_argument("type", nargs="?", choices=sorted(VALID_TYPES))
+            # 统一世界允许 flow/moment/shift 等任意合法 type；legacy 由 store.cmd_new 拒绝。
+            sp.add_argument("type", nargs="?")
             sp.add_argument("title", nargs="?")
             sp.add_argument("--id")
             sp.add_argument("--author")
@@ -536,6 +622,13 @@ def main() -> int:
         if cmd == "new":
             # 层级词表是理论，归判定器；存储层只收下它
             fields = _event_fields_from_args(a)
+            if (a.root / "world.yaml").is_file():
+                from unified.write import create_entry
+
+                result = create_entry(
+                    a.root, a.type, a.title, a.id, fields=fields,
+                    author=a.author, load_bearing=a.load_bearing, layer=a.layer)
+                return _print_write_result(result, "已写入 `{entry_id}`")
             packs, _ = _load_packs([])
             return store.cmd_new(
                 a.root, a.type, a.title, a.id,
@@ -546,6 +639,12 @@ def main() -> int:
             fields = _event_fields_from_args(a) or {}
             fields["event_kind"] = a.kind
             title = a.title or f"{a.kind} 事件"
+            if (a.root / "world.yaml").is_file():
+                from unified.write import create_entry
+
+                result = create_entry(a.root, "event", title, a.id,
+                                      fields=fields, author=a.author)
+                return _print_write_result(result, "已写入 `{entry_id}`")
             packs, _ = _load_packs([])
             return store.cmd_new(
                 a.root, "event", title, a.id,
@@ -553,6 +652,11 @@ def main() -> int:
                 fields=fields,
                 verify=lambda path: _post_write_problems(a.root, path, packs))
         if cmd == "link":
+            if (a.root / "world.yaml").is_file():
+                from unified.write import link_entry
+
+                result = link_entry(a.root, a.src, a.dst, a.kind, a.critical)
+                return _print_write_result(result, "已连线 `{entry_id}`")
             return store.cmd_link(a.root, a.src, a.dst, a.kind, a.critical,
                                   kind_choices=KIND_INITIAL_SET)
         if cmd == "export":
@@ -560,16 +664,32 @@ def main() -> int:
             if not root.is_dir():
                 print(f"error: {root} 不是目录", file=sys.stderr)
                 return 2
-            try:
-                packs, extra_known = _load_packs(a.pack)
-            except RegistryError as e:
-                print(f"error: {e}", file=sys.stderr)
-                return 2
-            if packs is None:
-                print("error: 扩展包 econ 不可用（econ.py 应与 canonlint.py 同目录）",
-                      file=sys.stderr)
-                return 2
-            data = export_world(root, packs, a.impact, extra_known)
+            if (root / "world.yaml").is_file():
+                from unified.config import ConfigError, load_world_config
+                from unified.export import export_unified
+
+                try:
+                    config = load_world_config(root)
+                    missing = sorted(set(a.pack) - set(config.packs))
+                    if missing:
+                        print(f"error: --pack {missing} 未在 world.yaml 的 packs 中启用",
+                              file=sys.stderr)
+                        return 2
+                    data = export_unified(root, a.impact)
+                except (ConfigError, ContractError, RegistryError) as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 2
+            else:
+                try:
+                    packs, extra_known = _load_packs(a.pack)
+                except RegistryError as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 2
+                if packs is None:
+                    print("error: 扩展包 econ 不可用（econ.py 应与 canonlint.py 同目录）",
+                          file=sys.stderr)
+                    return 2
+                data = export_world(root, packs, a.impact, extra_known)
             text = json.dumps(data, ensure_ascii=False, indent=2)
             if a.out:
                 a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -613,60 +733,19 @@ def main() -> int:
                     help="CA504：输出指定条目的下游影响闭包")
     ap.add_argument("--pack", action="append", default=[], choices=["econ"],
                     help="启用协议扩展包（econ = WGP-econ 数值系统，CA6xx）")
+    ap.add_argument("--coverage", action="store_true",
+                    help="附加跳过可见性报告（不改变判定与退出码）")
     args = ap.parse_args()
 
-    # 相似度阈值必须落在 (0, 1]：>1 会让 CA201 永远不触发（静默关掉一条规则），
-    # ≤0 会让任意两条都算重复。越界是用法错误（退出码 2），不是「安静地换个行为」。
-    if not 0.0 < args.dup_threshold <= 1.0:
-        print(f"error: --dup-threshold 必须在 (0, 1] 内，收到 {args.dup_threshold}",
-              file=sys.stderr)
-        return 2
-
-    try:
-        packs, extra_known = _load_packs(args.pack)
-    except RegistryError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    if packs is None:
-        print("error: 扩展包 econ 不可用（econ.py 应与 canonlint.py 同目录）",
-              file=sys.stderr)
-        return 2
-
-    root = args.root.resolve()
-    if not root.is_dir():
-        print(f"error: {root} 不是目录", file=sys.stderr)
-        return 2
-    if not store.looks_like_world(root):
-        print(f"error: {root} 不像一个世界仓库：没有 entries/，目录里也没有一篇"
-              "带 frontmatter 的条目卡（指错目录了？）", file=sys.stderr)
-        return 2
-
-    all_entries, index, findings, reports = run(root, args.dup_threshold, args.impact,
-                                                extra_known=extra_known, packs=packs)
-
-    findings.sort(key=lambda f: (LEVEL_ORDER.get(f.level, 3), f.rule, f.entry))
-    errors = [f for f in findings if f.level == "error"]
-    warnings = [f for f in findings if f.level == "warning"]
-    n_entries = sum(1 for e in all_entries if not e.parse_error)
-
-    if args.json:
-        print(json.dumps({
-            "protocol_version": PROTOCOL_VERSION,
-            "entries": n_entries,
-            "findings": [{"rule": f.rule, "level": f.level, "entry": f.entry,
-                          "message": f.message} for f in findings],
-            "reports": reports,
-        }, ensure_ascii=False, indent=2))
-    else:
-        for f in findings:
-            print(f)
-        for r in reports:
-            print(f"[CA504] report  {r['subject']}: 下游待复核 → {r['downstream'] or '(无下游)'}")
-        print(f"\n{n_entries} 个条目 | {len(errors)} 错误 | {len(warnings)} 警告")
-
-    if errors or (args.strict and warnings):
-        return 1
-    return 0
+    return run_legacy_ca_check(
+        root=args.root,
+        strict=args.strict,
+        dup_threshold=args.dup_threshold,
+        as_json=args.json,
+        impact_ids=args.impact,
+        pack_names=args.pack,
+        coverage=args.coverage,
+    )
 
 
 if __name__ == "__main__":

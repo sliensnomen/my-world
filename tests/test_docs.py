@@ -34,6 +34,7 @@ DOCS = (
     "docs/使用参考/给前端的说明.md",
     "docs/使用参考/前端开工清单.md",
     "docs/使用参考/规模预算.md",
+    "docs/使用参考/统一世界.md",
     "docs/使用参考/功能底账/README.md",
     "docs/使用参考/功能底账/世界仓库与条目.md",
     "docs/使用参考/功能底账/结构审计与影响分析.md",
@@ -287,7 +288,7 @@ def check_test_counts_match_docs():
     cases = list_len(run_file, "CASES")
     # 套数不写死：磁盘上有什么就以什么为准——新加一套，README / CONTRIBUTING / CI / 这里
     # 四处都必须跟着变，否则这一项红。
-    order = ["run_tests.py", "test_schema.py", "test_store.py", "test_serve.py", "test_docs.py"]
+    order = ["run_tests.py", "test_schema.py", "test_store.py", "test_serve.py", "test_docs.py", "test_unified.py"]
     on_disk = test_suite_files()
     assert sorted(order) == sorted(on_disk), (
         f"tests/ 里的套件与这份清单不一致：磁盘 {on_disk}，清单 {order}"
@@ -299,6 +300,7 @@ def check_test_counts_match_docs():
         "test_store.py": list_len(ROOT / "tests/test_store.py", "CHECKS"),
         "test_serve.py": list_len(ROOT / "tests/test_serve.py", "CHECKS"),
         "test_docs.py": list_len(ROOT / "tests/test_docs.py", "CHECKS"),
+        "test_unified.py": list_len(ROOT / "tests/test_unified.py", "CHECKS"),
     }
     ran = ci_scripts("canonlint")
     for name in order:  # 每一套都得在 CI 里真的跑，不能只在文档里写着
@@ -355,6 +357,8 @@ def check_doc_paths_exist():
         "CONSTITUTION.md": "由 canonlint init 在世界仓库里生成，本仓库不该有",
         "classlint.yaml": "由 classlint init 在世界仓库里生成，本仓库不该有",
         "econ.yaml": "世界仓库根的可选参数文件，由作者按 PROTOCOL-ECON.md §2.1 创建；本仓库不该有",
+        "world.yaml": "统一世界的 manifest，由作者创建或迁移器生成；本仓库不该有",
+        "entities.yaml": "统一世界的实体别名表（默认路径），由作者创建或迁移器生成；本仓库不该有",
         "codex/entities.yaml": "世界仓库的实体别名表（classlint mentions 已实现），本仓库不该有",
         "AGENTS.md": "仓库主本地代理规矩，明确不入库（.gitignore）；仅在本地存在，索引与发现范围都排除",
         "01_Requirements.md": "classlint 早期规划里的文档名，从未进仓库",

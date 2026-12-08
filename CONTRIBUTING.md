@@ -59,11 +59,15 @@ python3 tests/test_schema.py
 python3 tests/test_store.py
 python3 tests/test_serve.py
 python3 tests/test_docs.py
+python3 tests/test_unified.py
 python3 classlint/tests/run_tests.py
 python3 spine/tests/run_tests.py
 ```
 
 ② 挑改动（菜谱见下）→ ③ 改 → ④ 重跑六条核心和冻结区检查 → ⑤ 提交 → ⑥ 开 PR（见 §5）。
+
+统一世界的 manifest、迁移、CLI/HTTP 写路径与 coverage 见
+[统一世界](docs/使用参考/统一世界.md)；新行为必须同时改测试和该文档。
 
 ### 菜谱 A：加一个字段
 
@@ -120,11 +124,12 @@ python3 spine/tests/run_tests.py
 ## 4. 验证命令（改完必须跑）
 
 ```bash
-python3 tests/run_tests.py            # 19 个世界夹具 + 112 项检查，逐字节比对快照（11 个 tests/world-* 目录、19 种跑法）
+python3 tests/run_tests.py            # 19 个世界夹具 + 116 项检查，逐字节比对快照（11 个 tests/world-* 目录、19 种跑法）
 python3 tests/test_schema.py          # 契约 ↔ 代码常量
 python3 tests/test_store.py           # 存储层边界与写入路径
 python3 tests/test_serve.py           # 接口（serve.py）与解析器（wgp-client.js），含后端 fail-fast
 python3 tests/test_docs.py            # 文档里的数字 ↔ 代码
+python3 tests/test_unified.py         # 统一世界：manifest、迁移、写事务、HTTP、graph、coverage、端到端
 python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
 python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契约自检 + 依赖方向锁 + 迁移对账
 ```
@@ -145,7 +150,7 @@ python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契�
 
 | 检查名（分支保护依赖） | 跑什么 |
 |---|---|
-| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `spine/tests/run_tests.py`（spine 冻结区） |
+| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `tests/test_unified.py` → `spine/tests/run_tests.py`（spine 冻结区） |
 | `classlint (3.12)` / `classlint (3.14)` | `classlint/tests/run_tests.py` |
 
 **CI 不审计这个仓库本身**（为什么：本仓库没有 `entries/` 之类的入口目录，`canonlint . --strict`

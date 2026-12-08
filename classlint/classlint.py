@@ -18,9 +18,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import unicodedata
-from dataclasses import dataclass
-from functools import cached_property
 from pathlib import Path
 
 import yaml
@@ -34,12 +31,21 @@ if str(_ROOT) not in sys.path:
 
 from store.contract import ContractError  # noqa: E402
 try:
-    from store import model as shared_model  # noqa: E402
-    from store import policy as shared_policy  # noqa: E402
     from store import parse as shared  # noqa: E402
 except ContractError as exc:
     print(f"error: {exc}", file=sys.stderr)
     sys.exit(2)
+
+from judges.cl.mentions import body_mentions, load_entity_aliases  # noqa: E402
+from judges.cl.model import (  # noqa: E402
+    ConfigError,
+    Edge,
+    Entry,
+    Finding,
+    PERSONAL_RELATIONS,
+    World,
+    canonical_rel,
+)
 
 VERSION = "0.10"
 
@@ -59,18 +65,9 @@ ALL_RELATION_NAMES: tuple[str, ...] = shared.ALL_RELATION_NAMES
 CONTRACT_ATTESTED: frozenset[str] = shared.CONTRACT_ATTESTED
 
 
-def canonical_rel(name: str) -> str:
-    """把任意历史拼法的关系名归一到规范名；未知名原样返回（自由档保留自定义关系）。"""
-    return shared.canonical_relation_name(name)
-
-
 # F14 修复：契约列过的九种关系及其历史拼法不再报 CL103；契约之外的关系名仍然报。
 # 判据是契约认证拼法 ∪ 规范名（而非机械变体）：自由档的自定义字段仍该被 CL103 拦下。
-# ---- 个人关系层（协议 v0.5） ---------------------------------------------------
-# 五种个人关系是 classlint 自己的语境层，不进 WGP 契约：字段只在本引擎的字段表里认，
-# 形状非法一律 CL104。每条边可带 `what` 性质标签（如「兄弟」「庇护」）与 `note`。
-PERSONAL_RELATIONS = ("kin", "allegiance", "bond", "affinity", "history")
-PERSONAL_RELATION_ATTRS = ("what", "note")
+# 个人关系常量、Entry/World 与别名函数都已移到 judges/cl/，这里保留旧名字的 re-export。
 
 KNOWN_FIELDS = ({"id", "title", "type", "relations"}
                 | set(ALL_RELATION_NAMES) | set(CONTRACT_ATTESTED)
@@ -119,228 +116,12 @@ WORLD_DIRS = [
 
 # ---- 数据模型与解析（读卡代码与 canonlint 共用 store/parse.py）----------------
 
-# 一条边：src 条目 —rel→ target。`rel` **一律是契约规范名**（见 canonical_rel）。
-# 类型本身在 store/parse.py（`Relation`，带 `.rel` 别名），两个引擎建的是同一种边。
-Edge = shared.Relation
-
-
-def _personal_relation_edges(e: "Entry") -> tuple[list[Edge], list[str]]:
-    """解析五种个人关系：简式 id 或对象式 `{id, what?, note?}`。返回 (边, 形状错误)。
-
-    这五种关系**不在**契约词表里——它们是 classlint 的语境层，所以在本引擎建边，
-    不往 store/model.py 里加（加进去会污染 canonlint 的契约面）。
-    """
-    edges: list[Edge] = []
-    errors: list[str] = []
-    for rel in PERSONAL_RELATIONS:
-        raw = e.meta.get(rel)
-        if raw is None:
-            continue
-        if not isinstance(raw, list):
-            errors.append(f"`{rel}` 必须是列表")
-            continue
-        for item in raw:
-            if isinstance(item, str):
-                if item.strip():
-                    edges.append(Edge(rel, item, {}))
-                else:
-                    errors.append(f"`{rel}` 的 id 不能是空串")
-                continue
-            if not isinstance(item, dict):
-                errors.append(f"`{rel}` 的元素必须是 id 或对象")
-                continue
-            target = item.get("id")
-            if not isinstance(target, str) or not target.strip():
-                errors.append(f"`{rel}` 的对象式元素必须含字符串 `id`")
-                continue
-            extra = sorted(set(item) - {"id", *PERSONAL_RELATION_ATTRS})
-            if extra:
-                errors.append(f"`{rel}` 关系属性 `{extra[0]}` 未定义"
-                              f"（允许 {'、'.join(PERSONAL_RELATION_ATTRS)}）")
-            attrs: dict[str, str] = {}
-            for key in PERSONAL_RELATION_ATTRS:
-                if key not in item:
-                    continue
-                if not isinstance(item[key], str):
-                    errors.append(f"`{rel}` 的 `{key}` 必须是字符串")
-                else:
-                    attrs[key] = item[key]
-            edges.append(Edge(rel, target, attrs))
-    return edges, errors
-
-
-@dataclass
-class Finding:
-    rule: str
-    level: str  # error | warning
-    entry: str
-    message: str
-
-    def __str__(self) -> str:
-        return f"[{self.rule}] {self.level:7s} {self.entry}: {self.message}"
-
-
-@dataclass
-class Entry(shared_model.Entry):
-    """一个条目 = 一个带 YAML frontmatter 的 Markdown 文件。
-
-    文件层字段（path/rel/meta/body/parse_error/id）与**边层**（关系视图、形状校验、
-    旧写法搬家）都继承自 `store/model.py`——两个引擎从同一份结果长出来。本类只剩
-    「形状问题要说成本引擎的编号」和「depends_on 按本引擎的口径」这两件事。
-    """
-
-    # 判定口径在 store/policy.py 显式声明（#14）：本引擎的口径 = CLASSLINT_POLICY。
-    # 协议 §2.2 把 `kind`/`critical` 降为可选（八层链与 kind 分族是 WGP 治理层的建模工具，
-    # 审计只关心边的存在性与方向）——所以注解开关是关的，近失换名建边保持开。
-    depends_on_requires_annotations = shared_policy.CLASSLINT_POLICY.depends_on_requires_annotations
-    rename_near_miss_edges = shared_policy.CLASSLINT_POLICY.rename_near_miss_edges
-
-    @cached_property
-    def edges(self) -> tuple[list[Edge], list[Finding]]:
-        """全部边 = 存储层的统一视图（契约是唯一真值表），结果缓存。
-
-        本引擎**不再自己建边**。以前它自带一套约 90 行的建边与形状校验，于是同一份
-        frontmatter 两个引擎给出两种结果：契约声明合法的 `conflicts_with: [{id, stance}]`
-        与 `exchanges_with: [{id, what}]` 被本引擎当成「未定义的属性」，**整条边消失**；
-        `depends_on` 的裸字符串与缺 `critical` 在 canonlint 报错、在本引擎却是边；
-        `depends_on + kind: legitimacy` 的搬家只在 canonlint 侧执行，PE002/PE003 因此
-        对同一份数据判得不一样（评审 blocker）。
-
-        形状问题一律映射成 CL104：本引擎只有这一个形状编号，存储层用的是 canonlint 的
-        CA107/CA109（契约 x-stricter-than-contract 记着这条；文案两个引擎逐字相同）。
-        """
-        errs = [Finding("CL104", "error", self.rel, e.msg)
-                for e in self.relation_shape_errors]
-        edges = list(self.relations)
-        personal, perrors = _personal_relation_edges(self)
-        edges.extend(personal)
-        errs.extend(Finding("CL104", "error", self.rel, msg) for msg in perrors)
-        return edges, errs
-
-
 def parse_entry(path: Path, root: Path) -> Entry:
     # 读文件这一步在 store/parse.py（与 canonlint 共用一份）；这里只装进本引擎的 Entry。
     return shared.read_frontmatter(path, root).as_entry(Entry)
 
 
 # ---- 世界模型（引擎遍历，规则只判断）------------------------------------------
-
-
-class World:
-    """引擎建好的世界模型：条目索引 + 全部关系边。规则通过它查询，不自己遍历文件。"""
-
-    def __init__(self, entries: list[Entry], index: dict[str, Entry]):
-        self.entries = entries
-        self.index = index
-        # id → 该 id 在索引里的那一条（撞 id 时按路径序首个赢，与 canonlint 的 CA105 同口径）。
-        # 规则要用「来源的路径」时一律走 `rel_of`，别再自己去翻 `index[...].rel`——
-        # 被遮蔽的条目不在 index 里，直接下标会 KeyError，而它在图里是有的。
-        self.rel_of: dict[str, str] = {e.id: e.rel for e in entries if e.id is not None}
-        self.edges: list[tuple[str, Edge, str]] = []  # (src_id, edge, 写下这条边的文件)
-        # 遍历的是**全部条目**，不是 `index.values()`：两张卡撞同一个 id 时，被遮蔽的那一张
-        # 不进索引（依路径序首个赢），但它写下的出边照旧要判——canonlint 侧早就这么做
-        # （CA105 那一行写着「被遮蔽那一份自己的出边照旧检查」），classlint 只在索引上兜圈，
-        # 于是同一个世界两个引擎的结论不同：无撞 id 报 2 条 CL105，有撞 id 只剩 1 条 CL102。
-        for e in entries:
-            if e.id is None:
-                continue
-            for edge in e.edges[0]:
-                self.edges.append((e.id, edge, e.rel))
-                # 「名分依据」与「正当化」是同一断言的两个方向：A derives_legitimacy_from B
-                # 就是 B legitimizes A。这里把反向边物化出来，PE003（找自我正当化的闭环）
-                # 因此不必关心作者把边写在哪一端——两个引擎对同一份数据必须同判。
-                # 目标必须真实存在：悬空的名分来源不能凭空充当锚点（悬空已由 CA401/CL105 报）。
-                if edge.rel == "derives_legitimacy_from" and edge.target in index:
-                    self.edges.append(
-                        (edge.target, Edge("legitimizes", e.id,
-                                           {"note": edge.attrs.get("note", "")}), e.rel))
-
-    def edges_of(self, rel: str) -> list[tuple[str, Edge, str]]:
-        """按关系名取边。入参允许任意历史拼法（canon-ref / canon_refs / canon_refs），
-        与存储层 `Entry.edges_of` 同一语义：查的是规范名。"""
-        want = canonical_rel(rel)
-        return [(s, e, rel_) for s, e, rel_ in self.edges if e.rel == want]
-
-    def find_edge(self, src: str, rels: set[str], dst: str) -> Edge | None:
-        for s, e, _rel in self.edges:
-            if s == src and e.rel in rels and e.target == dst:
-                return e
-        return None
-
-
-class ConfigError(Exception):
-    pass
-def load_entity_aliases(root: Path, index: dict[str, Entry]) -> dict[str, str]:
-    path = root / "codex" / "entities.yaml"
-    if not path.is_file():
-        return {}
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise ConfigError(f"{path} 解析失败: {exc}")
-    if data is None:
-        data = {}
-    if not isinstance(data, dict):
-        raise ConfigError(f"{path} 顶层必须是映射")
-    entities = data.get("entities", {})
-    if entities is None:
-        entities = {}
-    if not isinstance(entities, dict):
-        raise ConfigError(f"{path} 的 entities 必须是映射")
-    aliases: dict[str, str] = {}
-    for stable_id, record in entities.items():
-        if not isinstance(stable_id, str) or not ID_RE.match(stable_id):
-            raise ConfigError(f"{path} 的稳定 id 非法: {stable_id!r}")
-        if stable_id not in index:
-            raise ConfigError(f"{path} 的稳定 id `{stable_id}` 没有对应条目卡")
-        if not isinstance(record, dict):
-            raise ConfigError(f"{path} 的 `{stable_id}` 记录必须是映射")
-        raw = record.get("aliases", [])
-        if not isinstance(raw, list):
-            raise ConfigError(f"{path} 的 `{stable_id}.aliases` 必须是列表")
-        for alias in raw:
-            if not isinstance(alias, str) or not alias.strip():
-                raise ConfigError(f"{path} 的 `{stable_id}.aliases` 含空或非字符串别名: {alias!r}")
-            if alias in aliases:
-                raise ConfigError(f"{path} 的别名 `{alias}` 重复注册")
-            aliases[alias] = stable_id
-    return aliases
-
-
-def body_mentions(body: str, aliases: dict[str, str]) -> list[dict]:
-    if not aliases or not body:
-        return []
-
-    def ascii_word(char: str) -> bool:
-        return char.isascii() and (char.isalnum() or char == "_")
-
-    def boundary(char: str) -> bool:
-        return ascii_word(char) or char == "-"
-
-    ordered_aliases = sorted(aliases, key=lambda value: (-len(value), value))
-    counts: dict[tuple[str, str], int] = {}
-    first: dict[tuple[str, str], int] = {}
-    position = 0
-    while position < len(body):
-        for alias in ordered_aliases:
-            if not body.startswith(alias, position):
-                continue
-            end = position + len(alias)
-            if ascii_word(alias[0]) and position > 0 and boundary(body[position - 1]):
-                continue
-            if ascii_word(alias[-1]) and end < len(body) and boundary(body[end]):
-                continue
-            key = (aliases[alias], alias)
-            counts[key] = counts.get(key, 0) + 1
-            first.setdefault(key, position)
-            position = end
-            break
-        else:
-            position += 1
-    ordered = sorted(counts, key=lambda key: (first[key], key[0], key[1]))
-    return [{"entity": entity, "alias": alias, "count": counts[(entity, alias)]}
-            for entity, alias in ordered]
-
 
 def load_config(root: Path, rule_ids) -> dict:
     """读 classlint.yaml。rules: {PE00x: off} 可关 PE 规则；CL 结构规则不可关。
@@ -724,7 +505,7 @@ def cmd_init(root: Path) -> int:
 
 
 def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
-              accept_disabled_rules: bool = False) -> int:
+              accept_disabled_rules: bool = False, coverage: bool = False) -> int:
     """审计：输出全部发现（--impact 报告不参与退出码）。
 
     关掉规则（`classlint.yaml` 的 `rules: {PE00x: off}`）会让「通过」这句话变弱：世界
@@ -751,6 +532,14 @@ def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
         print(f"error: {e}", file=sys.stderr)
         return 2
 
+    coverage_report = None
+    if coverage:
+        from judges.coverage import analyze_coverage
+        from judges.registry import select_packs
+
+        registry = select_packs("classlint", ["core-cl", "pe"])
+        coverage_report = analyze_coverage(entries, registry.selected, disabled)
+
     reports = impact_report(index, impact_ids) if impact_ids else []
     order = {"error": 0, "warning": 1}
     findings.sort(key=lambda f: (order.get(f.level, 2), f.rule, f.entry))
@@ -770,6 +559,8 @@ def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
             "reports": reports,
             "rules_disabled": sorted(disabled),
             "judgement_complete": not disabled,
+            **({"coverage": coverage_report}
+               if coverage_report is not None else {}),
         }, ensure_ascii=False, indent=2, default=str))
     else:
         for f in findings:
@@ -782,6 +573,11 @@ def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
         if disabled and not accept_disabled_rules:
             print(f"判定不完整：{sorted(disabled)} 被 rules: off 关闭，本次「通过」只覆盖"
                   f"仍开着的规则。确认这是有意的，请加 --accept-disabled-rules")
+        if coverage_report is not None:
+            from judges.coverage import render_coverage
+
+            print()
+            print(render_coverage(coverage_report))
     if errors:
         return 1
     if disabled and not accept_disabled_rules:
@@ -815,6 +611,8 @@ def main() -> int:
                          help="影响报告：指定条目的 depends_on 下游闭包（不进退出码）")
     p_check.add_argument("--accept-disabled-rules", action="store_true",
                          help="接受 rules: off 关掉的规则：关着规则也返回 0（默认返回 3）")
+    p_check.add_argument("--coverage", action="store_true",
+                         help="附加跳过可见性报告（不改变判定与退出码）")
     p_graph = sp.add_parser("graph", help="关系图生成（DOT 或 JSON）")
     p_graph.add_argument("root", type=Path, nargs="?", default=Path("."))
     p_graph.add_argument("--format", choices=["dot", "json"], default="dot")
@@ -839,7 +637,8 @@ def main() -> int:
         return cmd_view(root, args.out)
     if args.cmd == "fork":
         return cmd_fork(root, args.name)
-    return cmd_check(root, args.json, args.impact, args.accept_disabled_rules)
+    return cmd_check(root, args.json, args.impact, args.accept_disabled_rules,
+                     args.coverage)
 
 
 if __name__ == "__main__":

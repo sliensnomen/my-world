@@ -184,9 +184,10 @@ _CONDITIONAL_CA_RULES = frozenset({"CA107", "CA401", "CA402", "CA404", "CA501", 
 
 
 def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
-                  dup_threshold=0.85) -> None:
+                  dup_threshold=0.85, governed=None, unified=False) -> None:
     """按结构→内容→引用→链→事件→流水→查重执行完整 core-ca。"""
     rules = {rule.id: rule for rule in pack.rules}
+    governed = governed or (lambda entry: True)
     world = {"all_entries": all_entries, "index": index, "issues": issues}
     dispatched: set[str] = set()
 
@@ -205,7 +206,14 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
         def add(level, message):
             adapted_emit(rule, level, entry.rel, message)
 
-        return rule.check(entry, entry.rel, add, **kwargs)
+        try:
+            return rule.check(entry, entry.rel, add, **kwargs)
+        except RegistryError:
+            raise
+        except Exception as exc:
+            emit('CA100', 'error', entry.rel,
+                 f'规则 {rule_id} 无法处理该条目：{type(exc).__name__}: {exc}')
+            return None
 
     def run_world(rule_id, **kwargs):
         rule = rules[rule_id]
@@ -219,6 +227,8 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
 
     run_world("CA114")
     for entry in all_entries:
+        is_governed = governed(entry)
+
         def run_schema_errors(errors):
             for error in errors:
                 if error.rule not in ("CA107", "CA109"):
@@ -228,21 +238,24 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
         run_entry("CA100", entry)
         if entry.parse_error:
             continue
-        run_entry("CA101", entry)
-        run_entry("CA102", entry, phase="fields")
+        if is_governed:
+            run_entry("CA101", entry)
+            run_entry("CA102", entry, phase="fields")
         run_entry("CA103", entry)
         run_entry("CA105", entry)
         run_entry("CA106", entry, known_fields=known_fields)
         run_entry("CA112", entry)
-        run_entry("CA109", entry, phase="booleans")
+        if is_governed:
+            run_entry("CA109", entry, phase="booleans")
         run_entry("CA109", entry, phase="schema")
-        run_schema_errors(entry.deps[1])
-        run_entry("CA108", entry)
-        run_schema_errors(entry.conflicts[1])
-        run_entry("CA102", entry, phase="stance")
-        run_schema_errors(entry.canon_ref_ids[1])
-        run_schema_errors(entry.named_relation_errors)
-        run_schema_errors(entry.relation_errors)
+        if is_governed:
+            run_schema_errors(entry.deps[1])
+            run_entry("CA108", entry)
+            run_schema_errors(entry.conflicts[1])
+            run_entry("CA102", entry, phase="stance")
+            run_schema_errors(entry.canon_ref_ids[1])
+            run_schema_errors(entry.named_relation_errors)
+            run_schema_errors(entry.relation_errors)
         run_entry("CA110", entry)
         run_entry("CA111", entry)
         run_entry("CA104", entry)
@@ -251,7 +264,7 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
 
     refs.apply(all_entries, index, run_entry, run_world)
     chain.apply(index, run_entry, run_world)
-    events.apply(all_entries, run_entry)
+    events.apply(all_entries, run_entry, unified=unified)
     ca_ledger.apply(run_world)
     registered = {rule.id for rule in pack.rules}
     expected = set(ca_ledger.SCHEDULE)
@@ -260,8 +273,11 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
         raise RegistryError(
             f"core-ca/ledger 日程与登记规则不一致：未调度 {missing}，未登记 {unknown}")
     duplicates.apply(run_world, dup_threshold)
-    verify_schedule(pack, dispatched, conditional=_CONDITIONAL_CA_RULES, site="core-ca",
-                    check_missing=any(not e.parse_error for e in all_entries))
+    conditional = _CONDITIONAL_CA_RULES
+    if unified:
+        conditional = conditional | frozenset({"CA101", "CA102", "CA108"})
+    verify_schedule(pack, dispatched, conditional=conditional, site="core-ca",
+                    check_missing=bool(index))
 
 
 def apply_core_ca_ledger(pack: Pack, index, emit) -> None:

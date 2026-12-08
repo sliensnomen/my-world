@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import yaml
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,7 +47,7 @@ CASES: list[tuple[str, list[str]]] = [
     ("world-middle-earth", ["tests/world-middle-earth"]),
     ("world-econ", ["tests/world-econ"]),
     ("world-econ+pack-econ", ["tests/world-econ", "--pack", "econ"]),
-    # 1.4 econ 食物链（协议 1.34）：缺口 warning 与 import/justification 放行一起钉住。
+    # 1.4 econ 食物链（协议 1.35）：缺口 warning 与 import/justification 放行一起钉住。
     # 默认 exit=0、--strict exit=1，证明 CA603 缺口确实是 warning。
     ("world-econ-food+pack-econ", ["tests/world-econ-food", "--pack", "econ"]),
     ("world-econ-food+pack-econ+strict", ["tests/world-econ-food", "--pack", "econ", "--strict"]),
@@ -4076,7 +4077,7 @@ def check_registry_core_ca_pack() -> list[str]:
             problems.append(f"{rule_id} 必须登记 error/warning 两种实际级别")
 
     # CA504 是 report 级：进入 reports，绝不混进 Finding（快照另钉 CLI 形状）
-    packs, extra_known = canonlint._load_packs([])
+    packs, extra_known = canonlint.load_packs([])
     assert packs is not None
     _e, _i, findings, reports = canonlint.run(
         HERE / "world-arrakis", 0.85, ["sandworm-cycle"],
@@ -4088,7 +4089,7 @@ def check_registry_core_ca_pack() -> list[str]:
 
     # 重复显式 --pack econ：同一 Pack 执行两次，CA601/602 原样翻倍
     def econ_findings(names):
-        packs, extra_known = canonlint._load_packs(names)
+        packs, extra_known = canonlint.load_packs(names)
         assert packs is not None, "econ Pack 应可用"
         return [(f.rule, f.level, f.entry, f.message)
                 for f in canonlint.run(HERE / "world-econ", 0.85, [],
@@ -4154,6 +4155,372 @@ def check_registry_schedule_rejects_unscheduled_rules() -> list[str]:
     return []
 
 
+def check_bad_event_kind_and_empty_index_are_isolated():
+    problems = []
+    for bad_id in ('[transfer]', '{transfer: true}'):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'entries').mkdir()
+            (root / 'entries/ev.md').write_text(
+                '---\nid: ev\ntitle: ev\ntype: event\nevent_kind: ' + bad_id + '\n---\n',
+                encoding='utf-8')
+            audit_rc, audit_out, audit_err = run_case([str(root)])
+            if audit_rc != 1 or 'CA102' not in audit_out or 'Traceback' in audit_err:
+                problems.append((bad_id, 'audit', audit_rc, audit_out, audit_err))
+            ledger_rc, ledger_out, ledger_err = run_case(['ledger', str(root)])
+            if ledger_rc != 0 or 'Traceback' in ledger_err:
+                problems.append((bad_id, 'ledger', ledger_rc, ledger_out, ledger_err))
+            export_rc, export_out, export_err = run_case(['export', str(root)])
+            if export_rc != 0 or 'CA102' not in export_out or 'Traceback' in export_err:
+                problems.append((bad_id, 'export', export_rc, export_out, export_err))
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / 'entries').mkdir()
+        (root / 'entries/bad.md').write_text(
+            '---\nid: 123\ntitle: bad\ntype: item\n---\n', encoding='utf-8')
+        rc, out, err = run_case([str(root)])
+        if rc != 1 or 'CA105' not in out or 'RegistryError' in err:
+            problems.append(('empty-index', rc, out, err))
+    return problems
+
+
+def check_entry_isolation_does_not_recurse() -> list[str]:
+    """单卡异常隔离不得递归调用 CA100/CL100：它们已在每条目开头调度过。"""
+    from judges.ca.pack import apply_core_ca, PACK as CA_PACK
+    from judges.cl.pack import apply_core_cl, PACK as CL_PACK
+    from judges.ca.vocab import KNOWN_FIELDS as CA_KNOWN_FIELDS
+    from judges.cl.structure import scan as cl_scan
+    from judges.model import Pack, Rule
+    from store.layout import collect
+    import judges.ca.structure as ca_structure
+    import judges.cl.structure as cl_structure
+    import classlint.classlint as cl_module
+
+    text = _card("ok")
+    tmp = tempfile.TemporaryDirectory(prefix="canonlint-isolate-norecurse-")
+    problems = []
+    with tmp:
+        root = Path(tmp.name)
+        (root / "entries").mkdir()
+        (root / "entries" / "ok.md").write_text(text, encoding="utf-8")
+        (root / "codex").mkdir()
+        (root / "codex" / "ok.md").write_text(text, encoding="utf-8")
+
+        ca_entries, ca_index, ca_issues = collect(root)
+        if not ca_entries:
+            return ["未能从临时世界收集到 CA 条目"]
+
+        # CA100：第一次调用抛 RuntimeError，之后委托给原实现。
+        ca_calls = [0]
+        original_ca100 = ca_structure.check_ca100
+
+        def wrapped_ca100(entry, rel, add, **kwargs):
+            ca_calls[0] += 1
+            if ca_calls[0] == 1:
+                raise RuntimeError("simulated CA100 failure")
+            return original_ca100(entry, rel, add, **kwargs)
+
+        ca_rules = tuple(
+            Rule(id=r.id, pack=r.pack, scope=r.scope, entry_domain=r.entry_domain,
+                 check=wrapped_ca100 if r.id == "CA100" else r.check,
+                 default_level=r.default_level, levels=r.levels, order=r.order)
+            for r in CA_PACK.rules
+        )
+        ca_pack = Pack(name=CA_PACK.name, version=CA_PACK.version,
+                       engine=CA_PACK.engine, ca106_fields=CA_PACK.ca106_fields,
+                       rules=ca_rules)
+
+        ca_findings: list[tuple[str, str, str, str]] = []
+
+        def ca_emit(rule_id, level, rel, message):
+            ca_findings.append((rule_id, level, rel, message))
+
+        apply_core_ca(ca_pack, ca_entries, ca_index, ca_issues, CA_KNOWN_FIELDS, ca_emit)
+        if ca_calls[0] != 1:
+            problems.append(f"CA100 包装器应只被调用 1 次，实际 {ca_calls[0]} 次")
+        ca100_count = sum(1 for f in ca_findings if f[0] == "CA100")
+        if ca100_count != 1:
+            problems.append(f"应恰好发出 1 条 CA100 finding，实际 {ca100_count}：{ca_findings}")
+
+        # CL100：classlint 用 codex/ 目录，同样只调用一次、只发出一条 CL100 finding。
+        cl_entries, cl_index = cl_scan(root, cl_module.parse_entry, "codex")
+        if not cl_entries:
+            return ["未能从临时世界收集到 CL 条目"]
+
+        cl_calls = [0]
+        original_cl100 = cl_structure.check_cl100
+
+        def wrapped_cl100(entry, rel, add, **kwargs):
+            cl_calls[0] += 1
+            if cl_calls[0] == 1:
+                raise RuntimeError("simulated CL100 failure")
+            return original_cl100(entry, rel, add, **kwargs)
+
+        cl_rules = tuple(
+            Rule(id=r.id, pack=r.pack, scope=r.scope, entry_domain=r.entry_domain,
+                 check=wrapped_cl100 if r.id == "CL100" else r.check,
+                 default_level=r.default_level, levels=r.levels, order=r.order)
+            for r in CL_PACK.rules
+        )
+        cl_pack = Pack(name=CL_PACK.name, version=CL_PACK.version,
+                       engine=CL_PACK.engine, ca106_fields=CL_PACK.ca106_fields,
+                       rules=cl_rules)
+
+        cl_findings: list[tuple[str, str, str, str]] = []
+
+        def cl_emit(rule_id, level, rel, message):
+            cl_findings.append((rule_id, level, rel, message))
+
+        cl_world = cl_module.World(cl_entries, cl_index)
+        apply_core_cl(cl_pack, cl_entries, cl_index, cl_world, cl_module.KNOWN_FIELDS, cl_emit)
+        if cl_calls[0] != 1:
+            problems.append(f"CL100 包装器应只被调用 1 次，实际 {cl_calls[0]} 次")
+        cl100_count = sum(1 for f in cl_findings if f[0] == "CL100")
+        if cl100_count != 1:
+            problems.append(f"应恰好发出 1 条 CL100 finding，实际 {cl100_count}：{cl_findings}")
+
+    return problems
+
+
+def put_probe_card(root, meta):
+    base = {
+        'title': meta['id'], 'author': 'probe', 'date': '2026-01-01',
+        'status': 'draft', 'load_bearing': False, 'canon_refs': [],
+        'conflicts_with': [], 'depends_on': [], 'superseded_by': None,
+        'ai_assisted': False,
+    }
+    base.update(meta)
+    directory = 'events' if base['type'] == 'event' else 'items'
+    path = root / 'entries' / directory / f"{base['id']}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('---\n' + yaml.safe_dump(base, sort_keys=False) + '---\n正文。',
+                    encoding='utf-8')
+
+
+def make_endpoint_world_and_run(name):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for eid in ('a', 'b', 'c'):
+            put_probe_card(root, {'id': eid, 'type': 'item'})
+        events = {
+            'second-transform': [
+                {'id': 't1', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['b'], 'when': '1', 'when_sort': 1},
+                {'id': 't2', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['c'], 'when': '2', 'when_sort': 2},
+            ],
+            'result-reborn': [
+                {'id': 't1', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['b'], 'when': '1', 'when_sort': 1},
+                {'id': 'b1', 'type': 'event', 'event_kind': 'birth',
+                 'object': ['b'], 'when': '2', 'when_sort': 2},
+            ],
+            'shared-result': [
+                {'id': 't1', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['b'], 'when': '1', 'when_sort': 1},
+                {'id': 't2', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['c'], 'result': ['b'], 'when': '2', 'when_sort': 2},
+            ],
+            'self-transform': [
+                {'id': 't1', 'type': 'event', 'event_kind': 'transform',
+                 'object': ['a'], 'result': ['a'], 'when': '1', 'when_sort': 1},
+            ],
+        }[name]
+        for meta in events:
+            put_probe_card(root, meta)
+        return run_case([str(root)])
+
+
+def _norm_message(message: str, ids: tuple[str, ...]) -> str:
+    """把测试 id 替换成占位符，使两种 id 顺序的产物可比较。"""
+    for i in sorted(ids, key=len, reverse=True):
+        message = message.replace(i, '<id>')
+    return message
+
+
+def semantic_ca703(ids):
+    import canonlint
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for eid in ('gem', 'x', 'y', 'z'):
+            put_probe_card(root, {'id': eid, 'type': 'item' if eid == 'gem' else 'character'})
+        put_probe_card(root, {'id': 'h', 'type': 'character', 'status': 'canon',
+                              'owns': ['gem']})
+        put_probe_card(root, {'id': 'ev-create', 'type': 'event', 'event_kind': 'create',
+                              'object': ['gem'], 'when': '1', 'when_sort': 1})
+        first, second = ids
+        put_probe_card(root, {
+            'id': first, 'type': 'event', 'event_kind': 'transfer',
+            'by': ['h'], 'from': ['x'], 'to': ['y'], 'object': ['gem'],
+            'when': '2', 'when_sort': 2,
+        })
+        put_probe_card(root, {
+            'id': second, 'type': 'event', 'event_kind': 'transfer',
+            'by': ['h'], 'from': ['y'], 'to': ['z'], 'object': ['gem'],
+            'when': '2', 'when_sort': 2,
+        })
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, ids))
+                            for f in findings if f.rule == 'CA703'))
+
+
+def semantic_ca703_non_exempt(ids):
+    """创建时间更早、但已经不是第一笔转手：from 不命中时必须报 CA703。"""
+    import canonlint
+    second_id = ids[0]
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for eid in ('gem', 'x', 'y', 'z', 'h'):
+            put_probe_card(root, {'id': eid,
+                                  'type': 'item' if eid == 'gem' else 'character'})
+        put_probe_card(root, {'id': 'h', 'type': 'character', 'status': 'canon',
+                              'owns': ['gem']})
+        put_probe_card(root, {'id': 'ev-create', 'type': 'event',
+                              'event_kind': 'create', 'object': ['gem'],
+                              'when': '1', 'when_sort': 1})
+        # 第一笔转手：创建时间更早且此前无转手，豁免
+        put_probe_card(root, {'id': 'ev-first', 'type': 'event',
+                              'event_kind': 'transfer', 'by': ['h'],
+                              'from': ['h'], 'to': ['y'], 'object': ['gem'],
+                              'when': '2', 'when_sort': 2})
+        # 第二笔转手：from 不是当前持有人，应报 CA703
+        put_probe_card(root, {
+            'id': second_id, 'type': 'event', 'event_kind': 'transfer',
+            'by': ['h'], 'from': ['x'], 'to': ['z'], 'object': ['gem'],
+            'when': '3', 'when_sort': 3,
+        })
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, (second_id,)))
+                            for f in findings if f.rule == 'CA703'))
+
+
+def semantic_ca703_same_tick_create_transfer(ids):
+    """同刻 create + transfer：creation 不严格更早，transfer 的 from 没有证据，应报 CA703。"""
+    import canonlint
+    first, second = ids
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        put_probe_card(root, {'id': 'gem', 'type': 'item'})
+        put_probe_card(root, {'id': 'x', 'type': 'character'})
+        put_probe_card(root, {'id': 'y', 'type': 'character'})
+        put_probe_card(root, {'id': first, 'type': 'event', 'event_kind': 'create',
+                              'object': ['gem'], 'when': '1', 'when_sort': 1})
+        put_probe_card(root, {'id': second, 'type': 'event', 'event_kind': 'transfer',
+                              'by': ['x'], 'from': ['x'], 'to': ['y'], 'object': ['gem'],
+                              'when': '1', 'when_sort': 1})
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, ids))
+                            for f in findings if f.rule == 'CA703'))
+
+
+def semantic_ca714_birth_death(ids):
+    """同刻 birth + death：无论 id 顺序如何，都必须报 CA714。"""
+    import canonlint
+    first, second = ids
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        put_probe_card(root, {'id': 'obj', 'type': 'item'})
+        put_probe_card(root, {'id': first, 'type': 'event', 'event_kind': 'birth',
+                              'object': ['obj'], 'when': '1', 'when_sort': 1})
+        put_probe_card(root, {'id': second, 'type': 'event', 'event_kind': 'death',
+                              'object': ['obj'], 'when': '1', 'when_sort': 1})
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, ids))
+                            for f in findings if f.rule == 'CA714'))
+
+
+def semantic_ca714_transform_destroy(ids):
+    """同刻 transform object end + destroy end：两个 end 端点冲突，必须报 CA714。"""
+    import canonlint
+    first, second = ids
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        put_probe_card(root, {'id': 'a', 'type': 'item'})
+        put_probe_card(root, {'id': 'b', 'type': 'item'})
+        put_probe_card(root, {'id': first, 'type': 'event', 'event_kind': 'transform',
+                              'object': ['a'], 'result': ['b'],
+                              'when': '1', 'when_sort': 1})
+        put_probe_card(root, {'id': second, 'type': 'event', 'event_kind': 'destroy',
+                              'object': ['a'], 'when': '1', 'when_sort': 1})
+        _, _, findings, _ = canonlint.run(root, 0.85, [])
+        return tuple(sorted((f.rule, f.level,
+                             _norm_message(f.message, ids))
+                            for f in findings if f.rule == 'CA714'))
+
+
+def check_endpoint_boundaries_and_ca703_are_order_independent():
+    problems = []
+    for name in ('second-transform', 'result-reborn', 'shared-result', 'self-transform'):
+        rc, out, err = make_endpoint_world_and_run(name)
+        if rc != 1 or 'CA714' not in out or 'Traceback' in err:
+            problems.append((name, rc, out, err))
+
+    # 同刻两笔 transfer 的 id 置换必须给出完全相同的标准化 CA703 结果。
+    first = semantic_ca703(('aa', 'bb'))
+    second = semantic_ca703(('zz', 'bb'))
+    if first != second:
+        problems.append(('id-permutation', first, second))
+
+    # 非豁免控制：创建时间更早、但已经不是第一笔转手，必须报 CA703。
+    ctl_a = semantic_ca703_non_exempt(('ev-second',))
+    ctl_b = semantic_ca703_non_exempt(('zz-second',))
+    if ctl_a != ctl_b:
+        problems.append(('non-exempt-permutation', ctl_a, ctl_b))
+    if not any(rule == 'CA703' for rule, _level, _msg in ctl_a):
+        problems.append(('non-exempt-control-missing-ca703', ctl_a))
+
+    # 同刻 create + transfer：creation 不严格更早，transfer 没有先前持有证据，必须报 CA703。
+    st_a = semantic_ca703_same_tick_create_transfer(('ev-create', 'ev-transfer'))
+    st_b = semantic_ca703_same_tick_create_transfer(('ev-transfer', 'ev-create'))
+    if st_a != st_b:
+        problems.append(('same-tick-create-transfer-id-order', st_a, st_b))
+    if len([1 for rule, _level, _msg in st_a if rule == 'CA703']) != 1:
+        problems.append(('same-tick-create-transfer-not-single-ca703', st_a))
+
+    # 同刻 birth + death：id 顺序不能影响是否报错。
+    bd_a = semantic_ca714_birth_death(('ev-birth', 'ev-death'))
+    bd_b = semantic_ca714_birth_death(('ev-death', 'ev-birth'))
+    if bd_a != bd_b:
+        problems.append(('birth-death-id-order', bd_a, bd_b))
+    if not any(rule == 'CA714' for rule, _level, _msg in bd_a):
+        problems.append(('birth-death-missing-ca714', bd_a))
+
+    # 同刻 transform + destroy：两个 end 端点冲突，id 顺序不能影响是否报错。
+    td_a = semantic_ca714_transform_destroy(('ev-transform', 'ev-destroy'))
+    td_b = semantic_ca714_transform_destroy(('ev-destroy', 'ev-transform'))
+    if td_a != td_b:
+        problems.append(('transform-destroy-id-order', td_a, td_b))
+    if not any(rule == 'CA714' for rule, _level, _msg in td_a):
+        problems.append(('transform-destroy-missing-ca714', td_a))
+
+    return problems
+
+
+def check_coverage_does_not_change_legacy_judgement() -> list[str]:
+    """--coverage 只是附加报告：判定、退出码与 stderr 必须逐字节不变。"""
+    problems = []
+    for world in ("tests/world-clean", "tests/world-ledger"):
+        base = [PY, str(TOOL), world, "--json"]
+        plain = subprocess.run(base, cwd=ROOT, capture_output=True, text=True)
+        with_cov = subprocess.run(base + ["--coverage"], cwd=ROOT,
+                                  capture_output=True, text=True)
+        if (plain.returncode, plain.stderr) != (with_cov.returncode, with_cov.stderr):
+            problems.append(f"{world}: --coverage 改变了退出码或 stderr")
+            continue
+        plain_data = json.loads(plain.stdout)
+        cov_data = json.loads(with_cov.stdout)
+        report = cov_data.pop("coverage", None)
+        if plain_data != cov_data:
+            problems.append(f"{world}: --coverage 改变了审计输出")
+        if report is None or report.get("skips") != []:
+            problems.append(f"{world}: 干净基准的 coverage 不是空跳过：{report}")
+    return problems
+
+
 def main() -> int:
     update = "--update" in sys.argv[1:]
     failures: list[str] = []
@@ -4196,6 +4563,8 @@ def main() -> int:
     extras = [
         ("不可提交的形态（悬空软链 / 名为 *.md 的目录）", check_undeclarable_shapes),
         ("--json 契约（键名与类型）", check_json_schema),
+        ("--coverage 不改判定（干净基准零跳过）",
+         check_coverage_does_not_change_legacy_judgement),
         ("CA504 影响报告是只读的（不改变退出码）", check_impact_is_advisory),
         ("--help 能看到 init/new/link", check_help_discoverable),
         ("缺 pyyaml 时干净退出（提示 + 退出码 2）", check_missing_dependency_is_clean),
@@ -4309,6 +4678,12 @@ def main() -> int:
          check_registry_core_ca_pack),
         ("econ 只遍历 index_parseable（不审被遮蔽条目）",
          check_registry_econ_skips_shadowed_entries),
+        ("坏 event_kind 与空索引被隔离：不 traceback、不误报 CA503",
+         check_bad_event_kind_and_empty_index_are_isolated),
+        ("单卡异常隔离不递归调用 CA100/CL100",
+         check_entry_isolation_does_not_recurse),
+        ("统一端点账本：transform 边界与 CA703 同刻 id 序无关",
+         check_endpoint_boundaries_and_ca703_are_order_independent),
     ]
     for label, check in extras:
         problems = check()

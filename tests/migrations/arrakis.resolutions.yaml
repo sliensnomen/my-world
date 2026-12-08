@@ -1,0 +1,133 @@
+entries:
+  arrakis:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  bene-gesserit:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  choam:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  choam-dividends:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  corrino-imperium:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  fremen:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  fremen-bribes:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  harkonnen-fief:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  kynes-terraform-plan:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  missionaria-protectiva:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  navigator-dune:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  navigator-messiah:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  paul-muaddib:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  salusa-secundus:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  sandworm-cycle:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  sardaukar:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  shield-lasgun-dune:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  shield-lasgun-later:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  spacing-guild:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  spice-harvest:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  spice-melange:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union
+  water-rings:
+    action: merge
+    fields:
+      title: canon
+      body: canon
+      depends_on: union

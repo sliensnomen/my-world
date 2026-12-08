@@ -159,12 +159,22 @@ class Handler(BaseHTTPRequestHandler):
         热路径只花一次目录 stat 的钱。
         """
         root = self.server.wgp_root
-        sig = _world_signature(root)
+        unified = (root / "world.yaml").is_file()
+        if unified:
+            from unified.export import config_fingerprint, export_unified
+
+            # world.yaml 的内容也进缓存键：Pack 与 rules 改了，旧导出必须失效。
+            sig = (_world_signature(root), config_fingerprint(root))
+        else:
+            sig = _world_signature(root)
         cached = getattr(self.server, "wgp_export_cache", None)
         if cached and cached[0] == sig:
             return cached[1]
-        data = canonlint.export_world(root, self.server.wgp_packs,
-                                      (), self.server.wgp_extra_known)
+        if unified:
+            data = export_unified(root)
+        else:
+            data = canonlint.export_world(root, self.server.wgp_packs,
+                                          (), self.server.wgp_extra_known)
         with self.server.wgp_cache_lock:
             self.server.wgp_export_cache = (sig, data)
         return data
@@ -271,7 +281,10 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(urlparse(self.path).path)
         self._req_id = None  # keep-alive 会复用 handler 实例，别把上一笔的 id 记进日志
         action = {"/api/entry": "entry", "/api/event": "event",
-                  "/api/status": "status"}.get(path, "unknown")
+                  "/api/status": "status"}.get(path)
+        if action is None and path.startswith("/api/entry/"):
+            action = "update"
+        action = action or "unknown"
         if not getattr(self.server, "wgp_writable", False):
             return self._readonly()
         if not self._token_ok():
@@ -295,6 +308,16 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             return err
         self._req_id = data.get("id") if isinstance(data.get("id"), str) else None
+        if self._req_id is None and path.startswith("/api/entry/"):
+            self._req_id = path[len("/api/entry/"):] or None
+        if self._is_unified():
+            disabled = self._export().get("rules_disabled") or []
+            if disabled and not getattr(self.server, "wgp_accept_disabled_rules", False):
+                return self._finish(action, 409, {
+                    "code": "judgement_incomplete",
+                    "error": "PE 规则被 rules: off 关闭，判定不完整，拒绝写入",
+                    "rules_disabled": disabled,
+                })
         try:
             # 写锁只包「写卡 + 全库审 + 回滚」这一段：审计回滚是差集删除，
             # 不串行化的话 A 的回滚会删掉 B 刚建好的卡。
@@ -302,6 +325,8 @@ class Handler(BaseHTTPRequestHandler):
             # 「读—改—写—审—回滚」，否则外部 CLI 能在审计窗口里插进来。
             with self.server.wgp_write_lock, canonlint.store.world_transaction(
                     self.server.wgp_root):
+                if self._is_unified():
+                    return self._post_unified(path, data, action)
                 if path == "/api/entry":
                     return self._post_card(False, data, action)
                 if path == "/api/event":
@@ -483,6 +508,120 @@ class Handler(BaseHTTPRequestHandler):
                              for f in errors]})
         return self._finish(action, 201, {"ok": True, "id": out.get("id", entry_id)})
 
+    # ---- 统一世界写路径 -------------------------------------------------
+
+    def _is_unified(self) -> bool:
+        return (self.server.wgp_root / "world.yaml").is_file()
+
+    def _write_http_result(self, action: str, result, ok_code: int):
+        errors = [finding for finding in result.findings
+                  if finding.level == "error"]
+        if errors:
+            return self._finish(action, 422, {
+                "error": "审计不通过，已回滚",
+                "findings": [{"rule": f.rule, "level": f.level,
+                              "entry": f.entry, "message": f.message}
+                             for f in errors]})
+        if result.error == "legs_confirmation_required":
+            return self._finish(action, 409, {
+                "code": result.error, "error": "改事件腿需要 confirm_legs=true"})
+        if result.code == 2:
+            return self._finish(action, 400, {
+                "code": "invalid_write", "error": result.error or "参数非法"})
+        if result.code == 1:
+            return self._finish(action, 409, {
+                "code": "write_conflict", "error": result.error or "写入冲突"})
+        return self._finish(action, ok_code, {"ok": True, "id": result.entry_id})
+
+    def _post_unified(self, path: str, data: dict, action: str):
+        if path == "/api/entry":
+            return self._unified_create(False, data, action)
+        if path == "/api/event":
+            return self._unified_create(True, data, action)
+        if path == "/api/status":
+            return self._unified_status(data, action)
+        if path.startswith("/api/entry/"):
+            return self._unified_update(path[len("/api/entry/"):], data, action)
+        return self._finish(action, 404, {
+            "error": f"没有这个路由: {path}", "routes": ROUTES})
+
+    def _unified_create(self, event: bool, data: dict, action: str):
+        from unified.write import create_entry
+
+        entry_id = data.get("id")
+        if entry_id is not None and not isinstance(entry_id, str):
+            return self._finish(action, 400, {"error": "id 必须是字符串"})
+        author = data.get("author")
+        if author is not None and not isinstance(author, str):
+            return self._finish(action, 400, {"error": "author 必须是字符串"})
+        layer = data.get("layer") if isinstance(data.get("layer"), str) else None
+        reserved = {"id", "title", "type", "author", "load_bearing", "layer"}
+        fields = {key: value for key, value in data.items() if key not in reserved}
+
+        if event:
+            kind = data.get("event_kind")
+            experimental = (isinstance(kind, str) and kind.startswith("x-")
+                            and len(kind) > 2)
+            if not isinstance(kind, str) or (
+                    kind not in canonlint.ledger.EVENT_KINDS and not experimental):
+                return self._finish(action, 400, {
+                    "error": f"event_kind={kind!r} 非法，须为 "
+                             f"{sorted(canonlint.ledger.EVENT_KINDS)} 或 x- 开头的实验值"})
+            title = data.get("title") or f"{kind} 事件"
+            if not isinstance(title, str):
+                return self._finish(action, 400, {"error": "title 必须是字符串"})
+            type_ = "event"
+            fields["event_kind"] = kind
+        else:
+            type_ = data.get("type")
+            title = data.get("title")
+            if (not isinstance(type_, str) or not type_
+                    or not isinstance(title, str) or not title):
+                return self._finish(action, 400, {
+                    "error": "写卡必须给字符串 type 与 title"})
+
+        result = create_entry(
+            self.server.wgp_root, type_, title, entry_id,
+            fields=fields or None, author=author,
+            load_bearing=data.get("load_bearing") is True, layer=layer)
+        return self._write_http_result(action, result, 201)
+
+    def _unified_update(self, entry_id: str, data: dict, action: str):
+        from unified.write import update_entry
+
+        updates = data.get("updates")
+        if not isinstance(updates, dict):
+            return self._finish(action, 400, {"error": "updates 必须是 JSON 对象"})
+        result = update_entry(self.server.wgp_root, entry_id, updates,
+                              confirm_legs=data.get("confirm_legs") is True)
+        return self._write_http_result(action, result, 200)
+
+    def _unified_status(self, data: dict, action: str):
+        from unified.write import update_entry
+
+        entry_id = data.get("id")
+        if not isinstance(entry_id, str) or not entry_id:
+            return self._finish(action, 400, {"error": "id 必须是非空字符串"})
+        updates: dict = {}
+        if "status" in data:
+            status = data["status"]
+            if not isinstance(status, str) or status not in canonlint.VALID_STATUS:
+                return self._finish(action, 400, {
+                    "error": f"status={status!r} 非法，须为 "
+                             f"{sorted(canonlint.VALID_STATUS)}"})
+            updates["status"] = status
+        if "superseded_by" in data:
+            sup = data["superseded_by"]
+            if sup is not None and not isinstance(sup, str):
+                return self._finish(action, 400, {
+                    "error": "superseded_by 必须是字符串或 null"})
+            updates["superseded_by"] = sup
+        if not updates:
+            return self._finish(action, 400, {
+                "error": "必须给至少一个字段（status/superseded_by）"})
+        result = update_entry(self.server.wgp_root, entry_id, updates)
+        return self._write_http_result(action, result, 200)
+
     def do_OPTIONS(self):  # noqa: N802
         # 浏览器的 CORS 预检打的就是 OPTIONS。以前没有这个方法 → 501 + HTML 错误页，
         # 预检失败，前端连 GET 都发不出去。写模式下必须把 POST 列进去，否则
@@ -603,20 +742,22 @@ code{{background:#f2f2f2;padding:.1em .3em;border-radius:3px}}td{{padding:.2rem 
 
 def make_server(root: Path, host: str, port: int, packs=(), extra_known=frozenset(),
                 quiet: bool = False, writable: bool = False,
-                token: str | None = None, write_log: Path | None = None) -> ThreadingHTTPServer:
+                token: str | None = None, write_log: Path | None = None,
+                accept_disabled_rules: bool = False) -> ThreadingHTTPServer:
     """起一个 server（不阻塞）。端口给 0 = 让系统随便挑一个空端口。
 
     packs 为空时按默认选择（core-ca）加载——直接调工厂函数的调用方（测试、嵌入）
     不该被迫先学会 Pack 加载。
     """
     if not packs:
-        packs, extra_known = canonlint._load_packs([])
+        packs, extra_known = canonlint.load_packs([])
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.wgp_root = root.resolve()            # type: ignore[attr-defined]
     httpd.wgp_packs = tuple(packs)             # type: ignore[attr-defined]
     httpd.wgp_extra_known = extra_known        # type: ignore[attr-defined]
     httpd.quiet = quiet                        # type: ignore[attr-defined]
     httpd.wgp_writable = writable              # type: ignore[attr-defined]
+    httpd.wgp_accept_disabled_rules = bool(accept_disabled_rules)  # type: ignore[attr-defined]
     # 写请求串行化：审计回滚是「写卡 → 全库审 → 红就删」，两个请求交错会互删新卡。
     httpd.wgp_write_lock = threading.Lock()    # type: ignore[attr-defined]
     httpd.wgp_cache_lock = threading.Lock()    # type: ignore[attr-defined]
@@ -630,9 +771,11 @@ def make_server(root: Path, host: str, port: int, packs=(), extra_known=frozense
 
 def serve(root: Path, host: str, port: int, packs=(), extra_known=frozenset(),
           quiet: bool = False, writable: bool = False,
-          token: str | None = None, write_log: Path | None = None) -> None:
+          token: str | None = None, write_log: Path | None = None,
+          accept_disabled_rules: bool = False) -> None:
     httpd = make_server(root, host, port, packs, extra_known, quiet, writable,
-                        token=token, write_log=write_log)
+                        token=token, write_log=write_log,
+                        accept_disabled_rules=accept_disabled_rules)
     real_port = httpd.server_address[1]
     shown = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     # flush=True：`--port 0` 常被管道/子进程用来读端口，缓冲着就等于没打印
@@ -671,6 +814,8 @@ def main(argv=None) -> int:
                     help="写请求要 Bearer token（也可用环境变量 WGP_TOKEN；不设 = 不验）")
     ap.add_argument("--write-log", type=Path, default=None,
                     help="把每次写请求的结果追加成 JSONL（时间/来源/动作/id/状态/规则）")
+    ap.add_argument("--accept-disabled-rules", action="store_true",
+                    help="统一世界里 PE 规则被 rules: off 关闭时仍允许写（默认拒绝）")
     a = ap.parse_args(argv)
 
     root = a.root.resolve()
@@ -679,7 +824,7 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        packs, extra_known = canonlint._load_packs(a.pack)
+        packs, extra_known = canonlint.load_packs(a.pack)
     except canonlint.RegistryError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -688,7 +833,8 @@ def main(argv=None) -> int:
         return 2
 
     serve(root, a.host, a.port, packs, extra_known, a.quiet, a.writable,
-          token=a.token, write_log=a.write_log)
+          token=a.token, write_log=a.write_log,
+          accept_disabled_rules=a.accept_disabled_rules)
     return 0
 
 

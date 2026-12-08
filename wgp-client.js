@@ -96,6 +96,7 @@
       vocabularies: data.vocabularies || {},
       findings: data.findings || [],
       reports: data.reports || [],
+      facets: data.facets || {},
       assets: data.assets || [],
       entries: entries,
       relations: relations,
@@ -112,6 +113,12 @@
     /* 取一个条目。给 id，也可以给 path（坏文件没有 id）。 */
     world.entry = function (key) {
       return byId[key] || byPath[key] || null;
+    };
+
+    /* 一个条目的 class 侧分面（flow 字段、正文 mentions）。id 或 path 都行。 */
+    world.facet = function (key) {
+      var e = world.entry(key);
+      return (e && e.path && world.facets[e.path]) || null;
     };
 
     /* 一个条目的全部关系：出去的 + 进来的。

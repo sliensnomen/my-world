@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 1.4 econ 食物链夹具世界 world-econ-food（协议 1.34，CA603）。
+"""生成 1.4 econ 食物链夹具世界 world-econ-food（协议 1.35，CA603）。
 
 卡片分工（PROTOCOL-ECON.md §4）：
 - food-gap：1000 人口 × 0.6 = 600 需求，粮 500 → warning

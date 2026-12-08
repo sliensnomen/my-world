@@ -26,7 +26,9 @@ class Pack:
     engine: str
     ca106_fields: frozenset[str]
     rules: tuple[Rule, ...]
+    input_fields: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ca106_fields", frozenset(self.ca106_fields))
         object.__setattr__(self, "rules", tuple(self.rules))
+        object.__setattr__(self, "input_fields", frozenset(self.input_fields))

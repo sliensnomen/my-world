@@ -1002,6 +1002,28 @@ def check_registry_cl_pe_registration_and_behavior() -> int:
     return failures
 
 
+def check_coverage_flag_does_not_change_json() -> int:
+    """--coverage 只是附加报告：clean 世界的审计 JSON 去掉该键后必须逐字段相同。"""
+    def run(flag: bool):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = classlint.cmd_check(TESTS / "clean", True, [], False,
+                                       coverage=flag)
+        return code, json.loads(out.getvalue())
+
+    plain_code, plain = run(False)
+    cov_code, cov = run(True)
+    if plain_code != cov_code or "coverage" in plain:
+        print("FAIL --coverage 改变了 clean 世界的基础输出")
+        return 1
+    report = cov.pop("coverage", None)
+    if plain != cov or report is None or report.get("skips") != []:
+        print(f"FAIL --coverage 报告不符合预期：{report}")
+        return 1
+    print("PASS --coverage 只附加报告（clean 世界零跳过）")
+    return 0
+
+
 def main() -> int:
     failures = 0
     worlds = sorted(p.name for p in TESTS.iterdir()
@@ -1041,6 +1063,7 @@ def main() -> int:
     failures += check_issue43_null_assertions()
     failures += check_view_html_generation()
     failures += check_fork_branch()
+    failures += check_coverage_flag_does_not_change_json()
     extra = set(EXPECTED) - set(worlds)
     for name in sorted(extra):
         print(f"FAIL {name}: EXPECTED 登记了期望但夹具目录不存在")

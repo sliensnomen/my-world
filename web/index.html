@@ -115,9 +115,15 @@ function renderEntries(filter) {
     const fs = (fmap[e.path] || []).map(f =>
       `<span class="badge ${f.level}">${f.rule}</span>`).join("");
     const badges = e.parse_error ? `<span class="badge error">读不出</span>` : fs;
+    const facet = (WORLD.facets || {})[e.path] || {};
+    const flow = ["line", "from", "to", "what", "amount", "unit"]
+      .filter(k => facet.meta && facet.meta[k] !== undefined)
+      .map(k => `${k}=${esc(facet.meta[k])}`).join(" ");
+    const mentions = (facet.mentions || []).map(m =>
+      `<span class="badge type">@${esc(m.alias)}</span>`).join("");
     html += `<tr><td><code>${esc(e.id)}</code></td>
       <td class="findings-col"><span class="badge type">${esc(e.type)}</span><span class="badge type">${esc(e.status)}</span>${e.load_bearing?'<span class="badge warning">承重</span>':''}</td>
-      <td><a href="/api/entry/${encodeURIComponent(e.id)}">${esc(e.title)}</a><br><span class="muted">${esc(e.body_excerpt||"").slice(0,60)}…</span></td>
+      <td><a href="/api/entry/${encodeURIComponent(e.id)}">${esc(e.title)}</a><br><span class="muted">${esc(e.body_excerpt||"").slice(0,60)}…</span>${flow?`<br><span class="muted">${flow}</span>`:""} ${mentions}</td>
       <td class="findings-col">${badges}</td></tr>`;
   }
   html += "</table>";
@@ -126,17 +132,25 @@ function renderEntries(filter) {
     a.addEventListener("click", () => renderEntries(a.dataset.f || null)));
 }
 
-function renderFindings() {
+function renderFindings(pack) {
+  const findings = WORLD.findings.filter(f =>
+    !pack || String(f.rule || "").startsWith(pack));
   const groups = {};
-  for (const f of WORLD.findings) (groups[f.rule] ||= []).push(f);
-  let html = "";
+  for (const f of findings) (groups[f.rule] ||= []).push(f);
+  let html = `<div class="filters">规则包：` +
+    ["", "CA", "CL", "PE"].map(p =>
+      `<a data-pack="${p}" class="${(pack || "") === p ? "active" : ""}">${p || "全部"}</a>`
+    ).join("") + `</div>`;
   for (const rule of Object.keys(groups).sort()) {
     const fs = groups[rule];
     html += `<details open><summary><span class="badge ${fs[0].level}">${rule}</span> ${fs.length} 条</summary><div class="body"><table>`;
     for (const f of fs) html += `<tr><td><code>${esc(f.entry)}</code></td><td>${esc(f.message)}</td></tr>`;
     html += "</table></div></details>";
   }
-  $("#main").innerHTML = html || `<div class="empty">零 findings——这个世界全绿。</div>`;
+  $("#main").innerHTML = html +
+    (findings.length ? "" : `<div class="empty">这个规则包没有 findings。</div>`);
+  document.querySelectorAll(".filters a[data-pack]").forEach(a =>
+    a.addEventListener("click", () => renderFindings(a.dataset.pack || null)));
 }
 
 const CERTAINTY_LABEL = {known: "确定", unknown: "猜的", ambiguous: "未定"};
