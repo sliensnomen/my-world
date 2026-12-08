@@ -86,17 +86,32 @@ def create_entry(root: Path, type_: str | None, title: str | None,
                 + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
                 + "---\n")
 
+        written = text.encode("utf-8")
+        created = False
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "x", encoding="utf-8", newline="") as handle:
+                created = True
                 handle.write(text)
         except FileExistsError:
             return WriteResult(1, entry_id, [], f"{rel} 已存在，拒绝覆盖")
         except OSError as exc:
+            if created:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
             return WriteResult(2, entry_id, [], f"建卡失败：{exc}")
 
-        written = text.encode("utf-8")
-        after = run_unified(root)
+        try:
+            after = run_unified(root)
+        except BaseException:
+            if store_write.unlink_if_unchanged(path, written):
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
+            raise
         new = _new_findings(baseline.findings, after.findings)
         if _errors(new):
             if not store_write.unlink_if_unchanged(path, written):
@@ -195,7 +210,11 @@ def link_entry(root: Path, src: str, dst: str, kind: str,
         except OSError as exc:
             return WriteResult(2, src, [], f"写入失败：{exc}")
 
-        after = run_unified(root)
+        try:
+            after = run_unified(root)
+        except BaseException:
+            store_write.restore_if_unchanged(entry.path, written, old)
+            raise
         new = _new_findings(baseline.findings, after.findings)
         if _errors(new):
             if not store_write.restore_if_unchanged(entry.path, written, old):
@@ -240,7 +259,11 @@ def update_entry(root: Path, entry_id: str, updates: dict,
                 return WriteResult(2, entry_id, [], f"写入失败：{exc}")
 
         written = entry.path.read_bytes()
-        after = run_unified(root)
+        try:
+            after = run_unified(root)
+        except BaseException:
+            store_write.restore_if_unchanged(entry.path, written, old)
+            raise
         new = _new_findings(baseline.findings, after.findings)
         if _errors(new):
             if not store_write.restore_if_unchanged(entry.path, written, old):

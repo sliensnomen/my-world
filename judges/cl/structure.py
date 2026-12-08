@@ -233,11 +233,11 @@ def check_cl101(entry, rel, add) -> None:
             add("error", f"缺少必填字段 `{field}`")
 
 
-def check_cl110(entry, rel, add) -> None:
+def check_cl110(entry, rel, add, fields=NULL_ASSERTION_FIELDS) -> None:
     """#43：关系/断言字段写了显式 null——契约要求数组，null 不等于「没写」。"""
     if entry.parse_error:
         return
-    for field in sorted(NULL_ASSERTION_FIELDS):
+    for field in sorted(fields):
         if field in entry.meta and entry.meta[field] is None:
             add("error", f"字段 `{field}` 写了显式 null；契约要求数组，null 不等于"
                          f"「没写」——请删掉该字段或写成 []")
@@ -250,7 +250,38 @@ def check_cl102(entry, rel, add, index) -> None:
         add("error", f"id `{entry.id}` 重复：{index[entry.id].rel} 与 {entry.rel}")
 
 
-def check_cl103(entry, rel, add, known_fields) -> None:
+EVENT_PLACEMENT_FIELDS = frozenset({
+    "event_kind", "when", "when_sort", "by", "to", "object", "from", "result",
+})
+
+
+def field_placement_errors(entry) -> list[str]:
+    errors: list[str] = []
+    kind = entry.meta.get("type")
+    class_special_types = {"flow", *TIMELINE_TYPES}
+    for key in entry.meta:
+        if not isinstance(key, str) or key.startswith("x-"):
+            continue
+        if kind == "flow" and key in FLOW_FIELDS:
+            continue
+        if kind != "flow" and key in FLOW_ENTITY_FIELDS:
+            continue
+        if kind in TIMELINE_TYPES and key in TIMELINE_FIELDS:
+            continue
+        if key in EVENT_PLACEMENT_FIELDS:
+            if kind == "event" or kind not in class_special_types:
+                continue
+        elif key not in FLOW_FIELDS | FLOW_ENTITY_FIELDS | TIMELINE_FIELDS:
+            continue
+        errors.append(f"未定义字段 `{key}`（扩展字段须 x- 前缀）")
+    return errors
+
+
+def check_cl103(entry, rel, add, known_fields=(), placement_only: bool = False) -> None:
+    if placement_only:
+        for error in field_placement_errors(entry):
+            add("error", error)
+        return
     for key in entry.meta:
         if key not in known_fields and not str(key).startswith("x-"):
             # 流量层字段只在 `type: flow` 的条目上合法（协议 v0.2 §2.3）。

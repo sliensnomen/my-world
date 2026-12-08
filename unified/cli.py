@@ -28,6 +28,9 @@ def _finding_dict(finding) -> dict:
 
 
 def _run_unified_check(root: Path, args) -> int:
+    if not 0.0 < args.dup_threshold <= 1.0:
+        return _error(
+            f"--dup-threshold 必须在 (0, 1] 内，收到 {args.dup_threshold}")
     if args.pack:
         config = load_world_config(root)
         missing = sorted(set(args.pack) - set(config.packs))
