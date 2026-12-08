@@ -708,6 +708,8 @@ def check_unified_write_transactions():
 
     gate = update_entry(root, "a", {"by": ["b"]})
     assert gate.code == 2 and gate.error == "legs_confirmation_required"
+    identity = update_entry(root, "a", {"id": "a-renamed"})
+    assert identity.code == 2 and "id" in identity.error
     assert (root / "entries/a.md").read_bytes() == before
 
     rc, out, err = run_cli([

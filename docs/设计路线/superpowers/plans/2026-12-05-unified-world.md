@@ -1,6 +1,6 @@
 # Unified World Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** 在不改变两套协议与旧世界行为的前提下，交付一个可审计、可迁移、可写入、可展示的 canonlint/classlint 统一世界。
 
@@ -79,7 +79,7 @@
 - Consumes: 已批准的规格、当前未提交的规格/计划文档、`origin/main`。
 - Produces: 包含 1.4 和本设计的干净集成基线；后续任务只从该基线分叉。
 
-- [ ] **Step 1: 验证 1.4 已在 main 中且规格无占位符**
+- [x] **Step 1: 验证 1.4 已在 main 中且规格无占位符**
 
 Run:
 
@@ -99,7 +99,7 @@ PY
 
 Expected: 两条命令均成功，确认不再合入已消失的 `origin/2.0`。
 
-- [ ] **Step 2: 合并 main 并只解决文档索引冲突**
+- [x] **Step 2: 合并 main 并只解决文档索引冲突**
 
 Run:
 
@@ -109,7 +109,7 @@ git merge --no-ff origin/main
 
 若 `docs/README.md` 冲突，以 main 的最新索引为底，保留本规格和本计划两行，分类均为 `设计路线`，状态均为 `草案`。不得用整文件覆盖抹掉 main 新增的功能底账。
 
-- [ ] **Step 3: 重跑最新基线**
+- [x] **Step 3: 重跑最新基线**
 
 Run:
 
@@ -125,7 +125,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 spine/tests/run_tests.py
 
 Expected: 七套全绿；若 main 已前进，记录新的提交号与实测项数，不沿用旧数字。
 
-- [ ] **Step 4: 提交基线与两份设计材料**
+- [x] **Step 4: 提交基线与两份设计材料**
 
 ```bash
 git add docs/README.md docs/设计路线/superpowers/specs/2026-12-05-unified-world-design.md docs/设计路线/superpowers/plans/2026-12-05-unified-world.md
@@ -145,7 +145,7 @@ git commit -m "记录统一世界设计与实施计划并同步 1.4 基线"
 - Consumes: `EventView.kind`、现有 `run_entry` 适配器、`verify_schedule`。
 - Produces: `is_complete_event()` 对任意 YAML 值安全；单卡规则异常转成 CA100；空索引不错报 CA503 死规则。
 
-- [ ] **Step 1: 写三个失败反例**
+- [x] **Step 1: 写三个失败反例**
 
 在 `tests/run_tests.py` 新增：
 
@@ -179,13 +179,13 @@ def check_bad_event_kind_and_empty_index_are_isolated():
     return problems
 ```
 
-- [ ] **Step 2: 运行并确认失败模式**
+- [x] **Step 2: 运行并确认失败模式**
 
 Run: `python3 -c "from tests.run_tests import check_bad_event_kind_and_empty_index_are_isolated as c; assert not c(), c()"`.
 
 Expected: list/dict 触发 TypeError；唯一坏 id 触发 CA503 日程 RegistryError。
 
-- [ ] **Step 3: 实现类型守卫、单卡异常隔离和空索引条件**
+- [x] **Step 3: 实现类型守卫、单卡异常隔离和空索引条件**
 
 `ledger.py`：
 
@@ -210,13 +210,13 @@ except Exception as exc:
 
 `apply_core_ca` 的 `verify_schedule` 改用 `check_missing=bool(index)`；`unknown` 调度仍照常校验。`judges/cl/pack.py` 的条目规则使用同样的单卡隔离，但映射为 CL100，旧正常输出不变。
 
-- [ ] **Step 4: 重跑反例与六套旧回归**
+- [x] **Step 4: 重跑反例与六套旧回归**
 
 Run: 上述 focused 命令，再运行 `tests/run_tests.py`、`tests/test_schema.py`、`tests/test_store.py`、`tests/test_serve.py`、`tests/test_docs.py`、`classlint/tests/run_tests.py`。
 
 Expected: 主审计和 export 有 CA102、ledger 不崩溃、唯一坏 id 有 CA105，其余六套全绿。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add ledger.py judges/ca/pack.py judges/cl/pack.py tests/run_tests.py
@@ -238,7 +238,7 @@ git commit -m "隔离坏卡判定异常并修正空索引日程"
 - Consumes: `ordered_events()` 的稳定事件视图。
 - Produces: `Endpoint`、`endpoint_boundaries(index)`；CA714 与 `existence_windows()` 共用同一边界序列；CA703 同刻分组。
 
-- [ ] **Step 1: 写 transform 与 id 置换失败测试**
+- [x] **Step 1: 写 transform 与 id 置换失败测试**
 
 新增 `check_endpoint_boundaries_and_ca703_are_order_independent()`，辅助函数也一并写入 `tests/run_tests.py`：
 
@@ -337,11 +337,11 @@ def check_endpoint_boundaries_and_ca703_are_order_independent():
 
 这四种 transform 分别覆盖二次转化、result 再生、result 撞车和自转化；同刻转账覆盖链式来源在改名后的判定不变性。
 
-- [ ] **Step 2: 确认旧实现漏报且 id 改变结论**
+- [x] **Step 2: 确认旧实现漏报且 id 改变结论**
 
 Run focused 命令。Expected: transform 三类静默、自转化静默、CA703 随 id 改变警告对象或数量。
 
-- [ ] **Step 3: 提取单一 Endpoint 序列并让两条规则消费**
+- [x] **Step 3: 提取单一 Endpoint 序列并让两条规则消费**
 
 `ledger.py` 新增：
 
@@ -374,7 +374,7 @@ def endpoint_boundaries(index):
 
 `existence_windows()` 只折叠该序列；CA714 用同一序列查绝对重复端点、严格更早的终结、result 撞车和 object/result 交集。CA703 按 `(object, when_sort)` 分组：同批共享第一笔豁免和上一严格时刻持有证据，不拿同批另一笔的 `to` 当历史；创建时间必须严格更早才豁免。批次落点不一致时保留全部候选，不按 id 选一笔。
 
-- [ ] **Step 4: 升协议、核对有意快照并重跑六套**
+- [x] **Step 4: 升协议、核对有意快照并重跑六套**
 
 将 `PROTOCOL_VERSION` 改为 `1.35`，在 `PROTOCOL.md` 与协议修订史记录 CA714 transform 账本统一及 CA703 同刻规则，文档样例版本同步为 1.35。运行：
 
@@ -385,7 +385,7 @@ git diff tests/snapshots
 
 逐行只接受 CA714/CA703 有意变化；随后跑六套，focused 测试必须全绿。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add ledger.py judges/ca/ledger.py canonlint.py PROTOCOL.md docs/设计路线/协议修订史.md docs/使用参考/给前端的说明.md tests/run_tests.py tests/snapshots
@@ -403,7 +403,7 @@ git commit -m "统一事件端点账本并消除同刻 id 序判定"
 - Consumes: 世界根路径、现有 `classlint.yaml`、`store.layout.ENTRY_DIRS`。
 - Produces: `Profile`、`WorldConfig`、`ConfigError`、`load_world_config(root)`、`require_unified_config(root)`、`detect_profile(root)`、`disabled_rules(config, registered_pe_ids)`。
 
-- [ ] **Step 1: 建立统一测试入口并写 manifest 失败测试**
+- [x] **Step 1: 建立统一测试入口并写 manifest 失败测试**
 
 `tests/test_unified.py` 使用普通 `CHECKS` + `main()`，文件头统一放入：
 
@@ -450,13 +450,13 @@ def check_manifest_and_profiles():
 
 同时测试缺 manifest 的 CA、class 识别，以及同时存在 entries/codex 卡片时新入口报配置错误。
 
-- [ ] **Step 2: 运行 focused 测试确认接口不存在**
+- [x] **Step 2: 运行 focused 测试确认接口不存在**
 
 Run: `PYTHONDONTWRITEBYTECODE=1 python3 tests/test_unified.py`.
 
 Expected: ImportError `unified.config` 或 `load_world_config` 不存在。
 
-- [ ] **Step 3: 实现严格 manifest 和 profile 识别**
+- [x] **Step 3: 实现严格 manifest 和 profile 识别**
 
 ```python
 Profile = Literal['legacy-ca', 'legacy-class', 'unified']
@@ -476,13 +476,13 @@ class ConfigError(ValueError):
 
 `load_world_config` 使用 `yaml.safe_load`，要求映射、封闭键集合、`model=unified`、`layout=entries`、Pack 精确集合及 aliases 为根内相对路径。`require_unified_config` 在 manifest 缺失时抛 ConfigError，否则返回 WorldConfig。`detect_profile` 只在 unified manifest 存在时返回 unified；无 manifest 的 entries/codex 双源在新入口抛 ConfigError。`disabled_rules` 只接受已注册 PE id 和 off/False，其他 id 或值抛 ConfigError。
 
-- [ ] **Step 4: 重跑 focused 与文档检查**
+- [x] **Step 4: 重跑 focused 与文档检查**
 
 Run: `python3 tests/test_unified.py && python3 tests/test_docs.py`.
 
 Expected: 新增测试和文档索引全绿；旧代码尚未调用新入口，无旧行为变化。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/config.py unified/__init__.py tests/test_unified.py
@@ -502,7 +502,7 @@ git commit -m "新增统一世界配置与运行模式识别"
 - Consumes: Task 4 的 `WorldConfig`、`store.parse.read_frontmatter`、`store.model.Entry`。
 - Produces: `GOVERNANCE_FIELDS`、`is_governed(raw)`、`WorldSources`、`WorldViews`、`scan_sources(root)`、`build_views(sources)`、`load_entity_aliases(root, index, aliases_path=None)`；classlint 旧 `Entry/World/load_entity_aliases/body_mentions` 名字继续可导入。
 
-- [ ] **Step 1: 写双视图与兼容失败测试**
+- [x] **Step 1: 写双视图与兼容失败测试**
 
 ```python
 def check_dual_views_preserve_policy_and_class_graph():
@@ -525,13 +525,13 @@ def check_dual_views_preserve_policy_and_class_graph():
 
 再写一张含 `status` 的治理卡，断言其 CA 视图为严格注解，class 视图仍保留同一条宽松边。旧 `classlint.Entry/World` 从 `judges.cl.model` re-export 后，31 个旧世界不得变化。
 
-- [ ] **Step 2: 运行 focused 与旧 class 测试，确认新接口缺失**
+- [x] **Step 2: 运行 focused 与旧 class 测试，确认新接口缺失**
 
 Run: `python3 tests/test_unified.py && python3 classlint/tests/run_tests.py`.
 
 Expected: unified 接口失败；旧 class 在抽取前应作为基线通过。
 
-- [ ] **Step 3: 实现扫描、治理判定和双视图**
+- [x] **Step 3: 实现扫描、治理判定和双视图**
 
 ```python
 GOVERNANCE_FIELDS = frozenset({
@@ -574,13 +574,13 @@ class WorldViews:
 
 将 class `Entry/World` 移到 `judges/cl/model.py`，将别名函数移到 `judges/cl/mentions.py`。`load_entity_aliases` 的 `aliases_path=None` 默认仍取 `root/codex/entities.yaml`，统一世界显式传 `root / config.aliases`；`classlint/classlint.py` 仅 re-export 并继续旧调用。
 
-- [ ] **Step 4: 重跑 focused 和 class 全量**
+- [x] **Step 4: 重跑 focused 和 class 全量**
 
 Run: `python3 tests/test_unified.py && python3 classlint/tests/run_tests.py && python3 tests/test_store.py`.
 
 Expected: 双视图测试通过，31 个 class 世界及 store 边界全绿。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/model.py judges/cl/model.py judges/cl/mentions.py classlint/classlint.py tests/test_unified.py
@@ -602,7 +602,7 @@ git commit -m "抽取共享双视图与 class 世界模型"
 - Consumes: Task 5 的双视图、CL 字段常量和个人关系。
 - Produces: `Pack.input_fields`、`Registry.input_fields`、`select_packs('world', ...)`、公开 `canonlint.load_packs`。
 
-- [ ] **Step 1: 写组合加载和公开接口失败测试**
+- [x] **Step 1: 写组合加载和公开接口失败测试**
 
 ```python
 import canonlint
@@ -616,11 +616,11 @@ def test_world_registry_loads_all_packs_and_input_fields():
     assert canonlint.load_packs is canonlint._load_packs
 ```
 
-- [ ] **Step 2: 运行并确认 world 选择域和公开名失败**
+- [x] **Step 2: 运行并确认 world 选择域和公开名失败**
 
 Run focused 命令。Expected: `未知 Pack: world/core-ca`，且 `canonlint.load_packs` 不存在。
 
-- [ ] **Step 3: 增加独立输入字段与 world 映射**
+- [x] **Step 3: 增加独立输入字段与 world 映射**
 
 `judges/model.py`：
 
@@ -637,13 +637,13 @@ class Pack:
 
 保持 `__post_init__` 同时冻结两个字段。`Registry.input_fields` 返回选择集并集；`_PACK_MODULES` 为 `world/core-ca`、`world/core-cl`、`world/pe`、`world/econ` 建立映射，Pack 自身 engine 不改。`core-cl.input_fields` 收集流量、时间线、需求、个人关系字段，`ca106_fields` 继续为空。`canonlint.load_packs = _load_packs`，serve 与测试改用公开名。
 
-- [ ] **Step 4: 重跑 focused、Registry 矩阵和 serve 测试**
+- [x] **Step 4: 重跑 focused、Registry 矩阵和 serve 测试**
 
 Run: `python3 tests/test_unified.py && python3 tests/run_tests.py && python3 tests/test_serve.py`.
 
 Expected: world 加载成功，旧 canonlint/classlint 选择域、字段冲突和 HTTP 行为不变。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add judges/model.py judges/registry.py judges/cl/pack.py canonlint.py serve.py tests/test_unified.py tests/run_tests.py
@@ -663,7 +663,7 @@ git commit -m "开放组合判定加载与统一输入字段表"
 - Consumes: Task 5 的 `WorldViews`、Task 6 的组合 Registry、Task 4 的 PE 开关。
 - Produces: `UnifiedResult`、`run_unified(root, dup_threshold=0.85, impact_ids=(), coverage=None)`；`apply_unified_cl()`；`check_cl105(..., include_relations=True)`。
 
-- [ ] **Step 1: 写混合卡片归属矩阵失败测试**
+- [x] **Step 1: 写混合卡片归属矩阵失败测试**
 
 在 `tests/test_unified.py` 加入可复用辅助函数：
 
@@ -724,11 +724,11 @@ def test_unified_rule_ownership_matrix():
 
 另加 flow.from、moment.source、kin 三个悬空用例，各自只允许一条 CL105，不允许 CA401 重报；再写显式 null，只允许 CA109。
 
-- [ ] **Step 2: 运行并确认组合调度尚不存在**
+- [x] **Step 2: 运行并确认组合调度尚不存在**
 
 Run focused 命令。Expected: `run_unified` 不存在；若先跑全量旧引擎则会出现 CA/CL 双报。
 
-- [ ] **Step 3: 实现 CA 分域与 CL 专属日程**
+- [x] **Step 3: 实现 CA 分域与 CL 专属日程**
 
 `judges/ca/pack.py` 为 `apply_core_ca` 增加可选参数：
 
@@ -787,13 +787,13 @@ def run_unified(root, dup_threshold=0.85, impact_ids=(), coverage=None):
     return UnifiedResult(views, findings, reports, disabled, registry.selected)
 ```
 
-- [ ] **Step 4: 重跑归属矩阵和旧回归**
+- [x] **Step 4: 重跑归属矩阵和旧回归**
 
 Run: `python3 tests/test_unified.py && python3 tests/run_tests.py && python3 classlint/tests/run_tests.py`.
 
 Expected: 混合卡恰好一条结构 finding，PE 见宽松边，旧日程与旧快照不变。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/audit.py judges/ca/pack.py judges/cl/pack.py judges/cl/structure.py tests/test_unified.py
@@ -811,7 +811,7 @@ git commit -m "接入统一分域判定日程"
 - Consumes: `detect_profile`、`run_unified`、旧 `classlint.cmd_check`。
 - Produces: `unified.cli.main(argv)`、`run_legacy_ca_check(root: Path, strict: bool, dup_threshold: float, as_json: bool, impact_ids: list[str], pack_names: list[str]) -> int`；旧 `canonlint.main()` 仅在 `check/migrate/graph/view/fork` 时薄转发。
 
-- [ ] **Step 1: 写真实 CLI 失败测试**
+- [x] **Step 1: 写真实 CLI 失败测试**
 
 ```python
 def run_cli(args):
@@ -837,11 +837,11 @@ def test_check_json_and_exit_matrix():
 
 另测配置错误为 2、error 为 1、无错为 0；旧 `canonlint <world>` 与 `classlint check` 快照不得改变。
 
-- [ ] **Step 2: 运行并确认 `check` 被旧解析器误当路径**
+- [x] **Step 2: 运行并确认 `check` 被旧解析器误当路径**
 
 Run focused 命令。Expected: 旧 CLI 报“不是目录”或 unified.cli 不存在。
 
-- [ ] **Step 3: 实现薄转发和统一输出**
+- [x] **Step 3: 实现薄转发和统一输出**
 
 `canonlint.py` 在任何旧命令解析前：
 
@@ -855,13 +855,13 @@ if len(sys.argv) > 1 and sys.argv[1] in {'check', 'migrate', 'graph', 'view', 'f
 
 退出码严格按 2 → 1 → 3 → 0 优先级；`--strict` 不改 Finding。
 
-- [ ] **Step 4: 重跑 CLI 矩阵与旧快照**
+- [x] **Step 4: 重跑 CLI 矩阵与旧快照**
 
 Run: `python3 tests/test_unified.py && python3 tests/run_tests.py && python3 classlint/tests/run_tests.py`.
 
 Expected: 统一矩阵通过，旧 stdout/stderr/退出码不变。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/cli.py canonlint.py tests/test_unified.py
@@ -882,7 +882,7 @@ git commit -m "增加统一检查入口与退出码合同"
 - Consumes: `UnifiedResult.views/findings/reports/disabled/packs`、`canonlint.build_export`、class facets/mentions。
 - Produces: `export_unified(root)`、`facets_for_entry(raw, class_entry, aliases)`、配置感知缓存键；旧 `export_world` 签名不变。
 
-- [ ] **Step 1: 写导出与缓存失败测试**
+- [x] **Step 1: 写导出与缓存失败测试**
 
 ```python
 def make_unified_root_with_flow_and_aliases():
@@ -944,11 +944,11 @@ def test_unified_export_facets_and_cache_invalidation():
 
 同时断言个人关系边只出现一次、旧 `/api/world` 快照不变。
 
-- [ ] **Step 2: 运行并确认导出缺 class 数据且缓存未区分配置**
+- [x] **Step 2: 运行并确认导出缺 class 数据且缓存未区分配置**
 
 Run focused 命令。Expected: `export_unified` 不存在；现有导出无 facets，修改 rules 后仍可能命中旧结果。
 
-- [ ] **Step 3: 实现统一导出和缓存键**
+- [x] **Step 3: 实现统一导出和缓存键**
 
 ```python
 CLASS_FACET_FIELDS = (
@@ -968,13 +968,13 @@ def facets_for_entry(raw, class_entry, aliases):
 
 serve 缓存键改为 `(world_signature, world.yaml 内容与 Pack/PE 配置的稳定指纹)`；不能只缓存进程启动时的 Pack 名而忽略 world.yaml 变化。
 
-- [ ] **Step 4: 重跑导出/HTTP 与旧接口测试**
+- [x] **Step 4: 重跑导出/HTTP 与旧接口测试**
 
 Run: `python3 tests/test_unified.py && python3 tests/test_serve.py`.
 
 Expected: 统一 export 与 HTTP 深相等，配置修改立即失效，旧接口逐字段不变。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/export.py canonlint.py serve.py wgp-client.js tests/test_unified.py tests/test_serve.py
@@ -992,7 +992,7 @@ git commit -m "统一世界导出并识别配置缓存变化"
 - Consumes: 独立 CA 根、class 根、双视图和规范化关系边。
 - Produces: `FieldConflict`、`MigrationPlan`、`build_migration_plan(canon_root, class_root)`、`load_resolutions(path)`、`validate_resolutions(plan, resolutions)`。
 
-- [ ] **Step 1: 写 dry-run 与冲突模型失败测试**
+- [x] **Step 1: 写 dry-run 与冲突模型失败测试**
 
 ```python
 def make_ca_world(title, body, depends):
@@ -1039,11 +1039,11 @@ def test_migration_dry_run_reports_all_conflicts_without_writing():
 
 测试还必须断言单方独有卡不要求 resolution、相同字段不要求选源。
 
-- [ ] **Step 2: 运行并确认迁移接口不存在**
+- [x] **Step 2: 运行并确认迁移接口不存在**
 
 Run focused 命令。Expected: `unified.migrate` 不存在。
 
-- [ ] **Step 3: 实现确定性的迁移计划**
+- [x] **Step 3: 实现确定性的迁移计划**
 
 ```python
 @dataclass(frozen=True)
@@ -1064,7 +1064,7 @@ class MigrationPlan:
 
 `load_resolutions` 只接受 `entries.<id>.action=merge` 和字段级 `canon/class/union`；未知 id、未知字段、非法动作、缺失 action 均抛 ConfigError。
 
-- [ ] **Step 4: 重跑 dry-run 并验证源树哈希不变**
+- [x] **Step 4: 重跑 dry-run 并验证源树哈希不变**
 
 Run focused 命令及：
 
@@ -1080,7 +1080,7 @@ PY
 
 Expected: 测试通过且 dry-run 前后摘要一致。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/migrate.py unified/cli.py tests/test_unified.py
@@ -1100,7 +1100,7 @@ git commit -m "新增双源迁移冲突计划与裁决校验"
 - Consumes: Task 10 的 plan/resolutions、Task 7 的 `run_unified`。
 - Produces: `write_unified(plan, resolutions, output_root) -> MigrationResult`、`MigrationResult.remaining_findings`；真实沙丘/冰火 resolutions。
 
-- [ ] **Step 1: 写输出安全与最小成功迁移测试**
+- [x] **Step 1: 写输出安全与最小成功迁移测试**
 
 ```python
 def test_migration_write_is_atomic_and_source_readonly():
@@ -1131,11 +1131,11 @@ def test_migration_write_is_atomic_and_source_readonly():
 
 另写缺 `action: merge`、缺字段 resolution 两种失败，均断言输出目录不存在；`union` 只允许关系字段，title/body 禁止。
 
-- [ ] **Step 2: 运行并确认写出接口缺失**
+- [x] **Step 2: 运行并确认写出接口缺失**
 
 Run focused 命令。Expected: `write_unified` 不存在。
 
-- [ ] **Step 3: 实现 resolutions 应用、通用卡写出和迁移后审计**
+- [x] **Step 3: 实现 resolutions 应用、通用卡写出和迁移后审计**
 
 `write_unified` 仅在全部冲突已解决且输出不存在/为空时创建目录。`CONSTITUTION.md` 从 canon 复制；aliases 从 class 的 `codex/entities.yaml` 复制为根 `entities.yaml`；econ 配置按源 Pack 保留。生成 manifest、通用类型卡片和正文，随后调用 `run_unified`：
 
@@ -1149,7 +1149,7 @@ class MigrationResult:
 
 未解决冲突不得提前创建输出。`remaining_findings` 只收 error 级 Finding；warning 进入 `report` 但不使命令失败。迁移后 error 必须使命令返回 1，不能把“文件已生成”说成“审计全绿”。
 
-- [ ] **Step 4: 生成真实 resolutions 并做五类差分**
+- [x] **Step 4: 生成真实 resolutions 并做五类差分**
 
 用下列确定规则生成文件：所有共有 id 都 `action: merge`；title/body 选 canon；冲突的 depends_on 选 union；其余字段只在有冲突时选 canon。
 
@@ -1178,7 +1178,7 @@ PY
 
 运行两套迁移并比较：id 集合、规范化关系集合、CA/CL/PE Finding、统一导出、退出码。原有两套卡哈希不得改变；所有 class 专属字段与事件卡不得丢失。若合并裸依赖给治理卡带来 CA107，必须作为 `remaining_findings` 明示并人工处置，不得静默改成合法。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/migrate.py unified/cli.py tests/test_unified.py tests/migrations
@@ -1198,7 +1198,7 @@ git commit -m "实现可回滚迁移写入与真实语料对账"
 - Consumes: `store.world_transaction/unlink_if_unchanged/restore_if_unchanged`、Task 7 的统一审计。
 - Produces: `WriteResult`、`create_entry()`、`link_entry()`、`update_entry()`；统一 new/event/link 与后续 HTTP 共用。
 
-- [ ] **Step 1: 写跨卡 PE 错误和回滚失败测试**
+- [x] **Step 1: 写跨卡 PE 错误和回滚失败测试**
 
 ```python
 def test_cross_card_pe_error_rolls_back_new_flow():
@@ -1217,11 +1217,11 @@ def test_cross_card_pe_error_rolls_back_new_flow():
 
 再写合法 flow 成功、link 自指回滚、非空目录保护、第三方内容改变时不覆盖。`tests/test_store.py` 继续断言 store 不 import judges。
 
-- [ ] **Step 2: 运行并确认通用 flow 无法写入且 link 仍裸写**
+- [x] **Step 2: 运行并确认通用 flow 无法写入且 link 仍裸写**
 
 Run focused 命令。Expected: 现有 `store.cmd_new` 拒绝未知 type=flow；统一写入接口不存在。
 
-- [ ] **Step 3: 实现统一写事务**
+- [x] **Step 3: 实现统一写事务**
 
 ```python
 @dataclass
@@ -1236,13 +1236,13 @@ class WriteResult:
 
 `link_entry` 保存源卡旧字节，复用 store 的结构插入后跑统一审计，失败用 `restore_if_unchanged`。`update_entry` 对标量复用 `set_fields`；事件腿更新必须 `confirm_legs=True`，否则返回 `legs_confirmation_required`。所有接口只返回结果，不让 store 依赖 judges。
 
-- [ ] **Step 4: 重跑写入矩阵、store 边界和统一回归**
+- [x] **Step 4: 重跑写入矩阵、store 边界和统一回归**
 
 Run: `python3 tests/test_unified.py && python3 tests/test_store.py`.
 
 Expected: PE008 使新 flow 回滚，合法写入成功，link 不再裸写，store AST 边界通过。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/write.py unified/cli.py canonlint.py tests/test_unified.py tests/test_store.py
@@ -1262,7 +1262,7 @@ git commit -m "统一写事务并拦截跨卡判定失败"
 - Consumes: Task 12 的 `WriteResult/create_entry/link_entry/update_entry`、统一审计差集。
 - Produces: 统一世界的 `/api/entry`、`/api/event`、`/api/status`、`POST /api/entry/<id>`；`judgement_incomplete` 写入门禁。
 
-- [ ] **Step 1: 写真实 HTTP 失败矩阵**
+- [x] **Step 1: 写真实 HTTP 失败矩阵**
 
 使用 `make_server` 和真实请求，覆盖：
 
@@ -1310,11 +1310,11 @@ def test_unified_http_writes_and_leg_confirmation():
 
 另测 PE003=off 时所有写路由均为 409 `judgement_incomplete`；显式 `--accept-disabled-rules` 后才能写。合法 flow、status 升格和标题更新必须成功，422 后磁盘与写前一致。
 
-- [ ] **Step 2: 运行并确认 unified 世界仍走旧 store/CA 写路径**
+- [x] **Step 2: 运行并确认 unified 世界仍走旧 store/CA 写路径**
 
 Run focused HTTP 测试。Expected: 通用类型被旧 `store.cmd_new` 拒绝，`/api/entry/<id>` 尚不存在，PE 不完整没有写入门。
 
-- [ ] **Step 3: 让 HTTP 复用统一写事务**
+- [x] **Step 3: 让 HTTP 复用统一写事务**
 
 `serve.py` 的 `_audit` 按 profile 选择 `run_unified` 或旧 `canonlint.run`，继续复用 `_error_signatures`。统一 `/api/entry` 与 `/api/event` 调 `create_entry`，`/api/status` 调 `update_entry`；旧路径保持原实现。
 
@@ -1351,13 +1351,13 @@ def write_http_result(result):
 
 在 `main()` 增加 `--accept-disabled-rules`，仅它显式存在时才允许 PE 不完整世界写入；`make_server` 同步增加 `accept_disabled_rules=False` 参数并保存为 `httpd.wgp_accept_disabled_rules`，供测试工厂和 main 共用。默认不写 `allow_disabled` 配置也不得靠环境变量暗中放行。
 
-- [ ] **Step 4: 重跑真实 HTTP 与旧接口全量**
+- [x] **Step 4: 重跑真实 HTTP 与旧接口全量**
 
 Run: `python3 tests/test_unified.py && python3 tests/test_serve.py`.
 
 Expected: 新增矩阵通过，旧可写路由、token、跨源、回滚和日志行为不变。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add serve.py unified/write.py unified/cli.py tests/test_serve.py tests/test_unified.py
@@ -1380,7 +1380,7 @@ git commit -m "统一接口写入并拦截不完整判定"
 - Consumes: 仓库根 `CONSTITUTION.md`。
 - Produces: `GovernancePolicy`、`load_governance_policy(root)`；`_status_transition_error` 只信仓库宪章。
 
-- [ ] **Step 1: 写自我授权与宪章授权的失败测试**
+- [x] **Step 1: 写自我授权与宪章授权的失败测试**
 
 ```python
 def test_fast_lane_requires_constitution_not_frontmatter():
@@ -1405,11 +1405,11 @@ def test_fast_lane_requires_constitution_not_frontmatter():
 
 另测非精确行 `- fast-lane: false`、注释行和卡片既有 `x-fast-lane: true` 均不得放行。
 
-- [ ] **Step 2: 运行并确认同一笔 frontmatter 仍可自证**
+- [x] **Step 2: 运行并确认同一笔 frontmatter 仍可自证**
 
 Run focused 命令。Expected: 旧实现接受 `updates['x-fast-lane'] is True`，与审计中立性冲突。
 
-- [ ] **Step 3: 实现窄宪章解析并删除卡片授权**
+- [x] **Step 3: 实现窄宪章解析并删除卡片授权**
 
 `store/governance.py`：
 
@@ -1435,13 +1435,13 @@ def load_governance_policy(root):
 
 将 `_status_transition_error(meta, updates)` 改为 `_status_transition_error(root, meta, updates)`，并同步 `set_fields` 的唯一调用点；它只读取 `load_governance_policy(root).allow_fast_lane`，完全删除 `meta/updates['x-fast-lane']` 分支。CLI 与 HTTP 继续共用 `set_fields`。
 
-- [ ] **Step 4: 升协议、重跑写入矩阵与六套**
+- [x] **Step 4: 升协议、重跑写入矩阵与六套**
 
 将 `PROTOCOL_VERSION` 改为 `1.36`，修订史写明授权来源从卡片改为仓库宪章，文档样例同步。运行 focused、`test_store`、`test_serve` 和其余六套。
 
 Expected: 卡片自证始终失败，只有精确宪章声明放行；无 traceback。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add store/governance.py store/write.py canonlint.py PROTOCOL.md docs/设计路线/协议修订史.md docs/使用参考/给前端的说明.md tests/test_store.py tests/test_serve.py
@@ -1463,7 +1463,7 @@ git commit -m "把快速通道授权收回仓库宪章"
 - Consumes: Task 5 的 class World、Task 9 的统一导出。
 - Produces: `graph_data(views)`、`timeline_data(views)`、`fork_world(root, name)`；Web 的 Pack 诊断与 facets 展示。
 
-- [ ] **Step 1: 写统一投影和前端失败测试**
+- [x] **Step 1: 写统一投影和前端失败测试**
 
 ```python
 def make_unified_root_with_all_card_kinds():
@@ -1508,11 +1508,11 @@ def test_unified_graph_timeline_fork_and_client_facets():
 
 `tests/test_client_js.js` 增加 `world.facets` 读取、flow 字段渲染和 Pack 过滤；原有 neighbors/mindmap 行为不变。
 
-- [ ] **Step 2: 运行并确认统一入口和 facets 尚不存在**
+- [x] **Step 2: 运行并确认统一入口和 facets 尚不存在**
 
 Run focused 命令。Expected: `graph_data` 不存在，客户端拿不到 `data.facets`。
 
-- [ ] **Step 3: 实现统一投影与现有 Web 增量**
+- [x] **Step 3: 实现统一投影与现有 Web 增量**
 
 `unified/projections.py` 直接读 class World，不重跑规则：
 
@@ -1536,7 +1536,7 @@ def graph_data(views):
 
 `wgp-client.js` 增加 `facets: data.facets || {}`；`web/index.html` 保持事件主视图，新增 Pack 过滤和 facets 面板，所有文本继续用 `textContent`/既有 `esc`，不引入框架。
 
-- [ ] **Step 4: 重跑投影、JS 与真实 Git 分支测试**
+- [x] **Step 4: 重跑投影、JS 与真实 Git 分支测试**
 
 Run:
 
@@ -1559,7 +1559,7 @@ rm -f /tmp/unified-world.json /tmp/unified-bad.json
 
 Expected: 统一投影正确，旧 class 31 世界不变，新 fork 只在临时世界创建分支。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add unified/projections.py unified/cli.py canonlint.py web/index.html wgp-client.js tests/test_unified.py tests/test_client_js.js
@@ -1582,7 +1582,7 @@ git commit -m "接入统一图形时间线与网页分面"
 - Consumes: 完整事件、canon owns 断言、同刻动作组、Pack/PE 选择集。
 - Produces: `Skip`、`analyze_coverage(views, packs, disabled)`、`render_coverage(report)`；`--coverage` 与 `canonlint coverage`。
 
-- [ ] **Step 1: 写三类 reason、零判定差和干净基准测试**
+- [x] **Step 1: 写三类 reason、零判定差和干净基准测试**
 
 ```python
 def make_coverage_world():
@@ -1638,11 +1638,11 @@ def test_coverage_three_reasons_and_no_judgement_change():
 
 对 `tests/world-clean` 与 `tests/world-ledger` 断言 `skips == []`；`canonlint coverage` 只输出覆盖报告且用毒丸证明没有调用 Finding emit。classlint 的 `check --coverage` 同样不改变旧输出。
 
-- [ ] **Step 2: 运行并确认跳过目前不可见**
+- [x] **Step 2: 运行并确认跳过目前不可见**
 
 Run focused 命令。Expected: 现有输出没有 coverage；独立 coverage 命令不存在。
 
-- [ ] **Step 3: 实现独立分析器和可选输出**
+- [x] **Step 3: 实现独立分析器和可选输出**
 
 `judges/coverage.py`：
 
@@ -1667,13 +1667,13 @@ REASONS = frozenset({
 
 报告含 entries_read、rules_selected、skips、skip_counts、not_enabled。将 `coverage` 加入 Task 8 的统一转发集合和 `unified.cli` 解析器。`canonlint coverage` 使用独立分析器，不跑完整判定；`--coverage` 在完整审计上附同一报告，顶层新增 `coverage`，不加 flag 时输出逐字节不变。报告永不改变退出码。
 
-- [ ] **Step 4: 重跑覆盖矩阵和六套旧回归**
+- [x] **Step 4: 重跑覆盖矩阵和六套旧回归**
 
 Run focused、`tests/run_tests.py`、`classlint/tests/run_tests.py`、`tests/test_unified.py`.
 
 Expected: 三类 reason 正确，干净基准零跳过，毒丸证明独立 coverage 没跑 Finding 日程。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add judges/coverage.py canonlint.py classlint/classlint.py unified/audit.py unified/cli.py tests/run_tests.py tests/test_unified.py classlint/tests/run_tests.py
@@ -1698,7 +1698,7 @@ git commit -m "让三类判定跳过可见且不改判"
 - Consumes: 前 16 项任务的实际接口和测试结果。
 - Produces: 用户文档、CI 全覆盖、性能记录、规格转现行和可交付分支。
 
-- [ ] **Step 1: 写文档/CI 对账和混合世界端到端验收**
+- [x] **Step 1: 写文档/CI 对账和混合世界端到端验收**
 
 新增 `docs/使用参考/统一世界.md`，给出实际命令：
 
@@ -1765,13 +1765,13 @@ def test_unified_end_to_end_acceptance():
         assert get_json(base, '/api/world') == export_unified(root)
 ```
 
-- [ ] **Step 2: 运行端到端测试并确认全部真实调用通过**
+- [x] **Step 2: 运行端到端测试并确认全部真实调用通过**
 
 Run: `python3 tests/test_unified.py && python3 tests/test_serve.py`.
 
 Expected: 混合世界至少 20 张事件卡、3 类诊断全部可定位；合法写入成功，非法写入回滚，Web 使用同一 JSON。
 
-- [ ] **Step 3: 实测性能并同步实际文档数字**
+- [x] **Step 3: 实测性能并同步实际文档数字**
 
 给 `tests/bench_scale.py` 增加 `--unified`，复用同一合成世界分别跑旧 CA 和统一 export：
 
@@ -1783,7 +1783,7 @@ python3 tests/bench_scale.py --entries 1000 --body 2000 --unified
 
 用 AST/执行器实际输出的检查项数更新 README、CONTRIBUTING 和文档索引；规格转 `现行`，计划转 `历史`。所有新文档按最新 main 的分类登记。
 
-- [ ] **Step 4: 跑完整交付矩阵并检查工作区**
+- [x] **Step 4: 跑完整交付矩阵并检查工作区**
 
 Run:
 
@@ -1805,7 +1805,7 @@ git status --short
 
 Expected: 可用版本全部通过，diff 无空白错误，最终无测试生成物。若本机 3.12 不存在，必须明确记录“本地未验证，需 CI 3.12 通过”，不得宣称全矩阵已本地通过。
 
-- [ ] **Step 5: 提交交付文档**
+- [x] **Step 5: 提交交付文档**
 
 ```bash
 git add docs README.md CONTRIBUTING.md .github/workflows/canonlint.yml tests/bench_scale.py tests/test_docs.py tests/test_unified.py tests/test_serve.py

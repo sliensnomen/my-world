@@ -210,6 +210,8 @@ def update_entry(root: Path, entry_id: str, updates: dict,
                  confirm_legs: bool = False) -> WriteResult:
     """标量字段走 store.set_fields；事件腿字段必须显式 confirm_legs。"""
     root = Path(root)
+    if "id" in updates and updates["id"] != entry_id:
+        return WriteResult(2, entry_id, [], "id 不可改（身份由文件名与索引共同固定）")
     legs = sorted(set(updates) & set(EVENT_FIELDS))
     if legs and not confirm_legs:
         return WriteResult(2, entry_id, [], "legs_confirmation_required")

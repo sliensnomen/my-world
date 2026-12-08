@@ -201,12 +201,18 @@ def _unified_views(root: Path):
     return build_views(scan_sources(root))
 
 
+def _dot_text(value) -> str:
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _dot(data: dict) -> str:
     lines = ["digraph world {"]
     for node in data["nodes"]:
-        lines.append(f'  "{node["id"]}" [label="{node["title"]}"];')
+        lines.append(f'  "{_dot_text(node["id"])}" '
+                     f'[label="{_dot_text(node["title"])}"];')
     for edge in data["edges"]:
-        lines.append(f'  "{edge["src"]}" -> "{edge["dst"]}" [label="{edge["rel"]}"];')
+        lines.append(f'  "{_dot_text(edge["src"])}" -> "{_dot_text(edge["dst"])}" '
+                     f'[label="{_dot_text(edge["rel"])}"];')
     lines.append("}")
     return "\n".join(lines)
 
