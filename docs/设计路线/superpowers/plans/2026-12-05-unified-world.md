@@ -10,6 +10,8 @@
 
 **Spec:** `docs/设计路线/superpowers/specs/2026-12-05-unified-world-design.md`
 
+> 状态：历史。17 项任务已全部执行并提交；保留红绿验证与验收记录。
+
 ## Global Constraints
 
 - 统一产品名为 `canonlint`；不新增第三品牌命令，不恢复“事件唯一、实体卡消亡”的 2.0 路线。

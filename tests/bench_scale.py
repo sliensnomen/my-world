@@ -41,6 +41,39 @@ def make_world(count: int, body_len: int) -> Path:
     return world
 
 
+def make_unified_world(count: int, body_len: int) -> Path:
+    world = make_world(count, body_len)
+    (world / "world.yaml").write_text(
+        "model: unified\nlayout: entries\n"
+        "packs: [core-ca, core-cl, pe]\nrules: {}\n", encoding="utf-8")
+    return world
+
+
+def bench_unified(count: int, body_len: int) -> dict:
+    """同一批卡片：旧 CA 导出 vs 统一导出（冷启动，不含 HTTP）。"""
+    from unified.export import export_unified
+
+    world = make_unified_world(count, body_len)
+    packs, _ = canonlint.load_packs([])
+    t0 = time.perf_counter()
+    canonlint.export_world(world, packs, (), frozenset())
+    ca_ms = (time.perf_counter() - t0) * 1000
+    t0 = time.perf_counter()
+    data = export_unified(world)
+    unified_ms = (time.perf_counter() - t0) * 1000
+    return {
+        "entries": count,
+        "body": body_len,
+        "ca_export_ms": round(ca_ms, 1),
+        "unified_export_ms": round(unified_ms, 1),
+        "ratio": round(unified_ms / ca_ms, 3) if ca_ms else None,
+        "entries_in_export": len(data["entries"]),
+        "facets": len(data.get("facets", {})),
+        "python": sys.version.split()[0],
+        "machine": f"{sys.platform} {__import__('platform').machine()}",
+    }
+
+
 def bench(count: int, body_len: int) -> dict:
     world = make_world(count, body_len)
     t0 = time.perf_counter()
@@ -78,8 +111,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--entries", default="200,1000")
     ap.add_argument("--body", type=int, default=4000)
+    ap.add_argument("--unified", action="store_true",
+                    help="同一批卡片对比旧 CA 导出与统一导出的冷启动耗时")
     args = ap.parse_args()
-    rows = [bench(int(n), args.body) for n in args.entries.split(",")]
+    runner = bench_unified if args.unified else bench
+    rows = [runner(int(n), args.body) for n in args.entries.split(",")]
     print(json.dumps(rows, ensure_ascii=False, indent=2))
     return 0
 

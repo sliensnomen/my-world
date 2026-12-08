@@ -155,7 +155,7 @@ def _migrate(args) -> int:
         return 0
     try:
         result = write_unified(plan, resolutions, args.output)
-    except (ConfigError, ContractError) as exc:
+    except (ConfigError, ContractError, RegistryError) as exc:
         return _error(exc)
     print(f"迁移写入：{result.output}")
     print(f"条目 {result.report['entries']} | 错误 {result.report['findings']['error']}"

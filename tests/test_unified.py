@@ -775,6 +775,66 @@ def check_unified_http_writes_and_gates():
         assert (gated / "entries/location/port-gate.md").is_file()
 
 
+def make_acceptance_world():
+    root = make_unified_root()
+    put_card(root, "item.md", required_ca_meta(id="item", type="item"))
+    for number in range(20):
+        put_card(root, f"ev-{number:02}.md", {
+            "id": f"ev-{number:02}", "title": f"事件 {number}",
+            "type": "event", "event_kind": "modify", "object": ["item"],
+            "when": str(number), "when_sort": number,
+        })
+    put_card(root, "bad-ca.md", required_ca_meta(
+        id="bad-ca", type="faction") | {"unknown-field": True})
+    put_card(root, "a.md", required_ca_meta(
+        id="a", type="faction") | {"coerces": ["b"]})
+    put_card(root, "b.md", {"id": "b", "title": "B", "type": "faction"})
+    put_card(root, "flow-bad.md", {
+        "id": "flow-bad", "title": "坏流量", "type": "flow",
+        "line": "logistics", "from": "b", "to": "a",
+        "what": "grain", "amount": 0, "unit": "石",
+    })
+    put_card(root, "moment-bad.md", {
+        "id": "moment-bad", "title": "坏时刻", "type": "moment",
+        "at": "bad", "text": "坏时刻", "affects": ["a"],
+    })
+    return root
+
+
+def check_unified_end_to_end_acceptance():
+    from unified.export import export_unified
+
+    root = make_acceptance_world()
+    rc, out, err = run_cli(["check", str(root), "--json"])
+    findings = json.loads(out)["findings"]
+    rules = {finding["rule"] for finding in findings}
+    assert rc == 1 and {"CA106", "CL108", "CL109"} <= rules, (rc, sorted(rules))
+    data = export_unified(root)
+    assert {entry["id"] for entry in data["entries"]
+            if entry["type"] == "event"} == {
+                f"ev-{number:02}" for number in range(20)}
+
+    with running_server(root, writable=True) as base:
+        assert get_json(base, "/api/world") == data
+        with urllib.request.urlopen(base + "/web/index.html") as response:
+            assert response.status == 200
+            assert "世界仓库" in response.read().decode("utf-8")
+
+        status, _ = post_json(base, "/api/entry", {
+            "type": "location", "title": "新港", "id": "new-port",
+        })
+        assert status == 201
+        status, body = post_json(base, "/api/entry", {
+            "type": "flow", "title": "税线", "id": "flow-tax",
+            "line": "logistics", "from": "b", "to": "a",
+            "what": "grain", "amount": 10, "unit": "石",
+        })
+        assert status == 422, (status, body)
+        assert "PE008" in body
+        assert not (root / "entries/flow/flow-tax.md").exists()
+        assert get_json(base, "/api/world") == export_unified(root)
+
+
 def make_coverage_world():
     root = make_unified_root()
     put_card(root, "item.md", required_ca_meta(id="item", type="item"))
@@ -1007,6 +1067,7 @@ CHECKS = (
     ("统一 HTTP 写入与不完整判定门禁", check_unified_http_writes_and_gates),
     ("统一关系图、时间线、fork 与 facets", check_unified_graph_timeline_fork_and_facets),
     ("三类跳过可见且不改变判定", check_coverage_three_reasons_and_no_judgement_change),
+    ("混合世界端到端验收", check_unified_end_to_end_acceptance),
 )
 
 

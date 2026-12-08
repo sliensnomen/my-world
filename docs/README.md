@@ -59,9 +59,10 @@
 | [docs/使用参考/前端开工清单.md](使用参考/前端开工清单.md) | 使用参考 | 现行 | 前后端分工、已完成界面与剩余工作 | 界面交付状态变化时同步 |
 | [docs/使用参考/协作流程.md](使用参考/协作流程.md) | 使用参考 | 现行 | 世界状态机与 Git/CI 协作映射 | 分支保护、门禁和评审流程变化时同步 |
 | [docs/使用参考/规模预算.md](使用参考/规模预算.md) | 使用参考 | 现行 | 世界规模与接口延迟的可复现预算、基准脚本与已知边界 | 规模目标、接口延迟或缓存策略变化时同步 |
+| [docs/使用参考/统一世界.md](使用参考/统一世界.md) | 使用参考 | 现行 | 统一世界的 manifest、迁移、CLI/HTTP 写路径与回归命令 | 统一入口、写门禁或迁移格式变化时同步 |
 | [docs/使用参考/判定规则总表.md](使用参考/判定规则总表.md) | 使用参考 | 现行 | 症状导读、CA/CL/PE 总表与外部标准对照 | 规则、事件词表或退出码变化时同步 |
 | [docs/设计路线/事件流水设计.md](设计路线/事件流水设计.md) | 设计路线 | 现行 | 账本模型的设计决定、规则边界与 backlog | 事件语义、导出能力和后续裁决变化时同步 |
-| [docs/设计路线/协议修订史.md](设计路线/协议修订史.md) | 设计路线 | 历史 | 原 `PROTOCOL.md` 的 v0.2–v1.35 修订记录，不是现行契约 | 新增协议修订记录时同步；历史结论不回写 |
+| [docs/设计路线/协议修订史.md](设计路线/协议修订史.md) | 设计路线 | 历史 | 原 `PROTOCOL.md` 的 v0.2–v1.36 修订记录，不是现行契约 | 新增协议修订记录时同步；历史结论不回写 |
 | [docs/设计路线/世界模型设计.md](设计路线/世界模型设计.md) | 设计路线 | 历史 | 账本模型的早期讨论稿 | 后续决定见事件流水设计，不改写历史 |
 | [docs/评审过程/代码评审提示词.md](评审过程/代码评审提示词.md) | 评审过程 | 模板 | 单份对抗性代码评审任务书 | 方法保留，仓库命令与能力描述变化时同步 |
 | [docs/评审过程/代码评审提示词-分段.md](评审过程/代码评审提示词-分段.md) | 评审过程 | 模板 | 按语义、存储、接口、测试、对账分段的评审任务书 | 方法保留，范围与当前接口描述变化时同步 |
@@ -89,5 +90,5 @@
 | [docs/设计路线/superpowers/specs/2026-10-28-documentation-governance-design.md](设计路线/superpowers/specs/2026-10-28-documentation-governance-design.md) | 设计路线 | 现行 | 本轮文档治理的已确认设计规格 | 已实施，后续文档政策变化时同步 |
 | [docs/设计路线/superpowers/plans/2026-10-28-documentation-governance.md](设计路线/superpowers/plans/2026-10-28-documentation-governance.md) | 设计路线 | 历史 | 本轮文档治理的逐步实施计划 | 已执行，保留红绿验证与验收记录 |
 | [docs/设计路线/superpowers/plans/2026-11-04-conclusion-assertions.md](设计路线/superpowers/plans/2026-11-04-conclusion-assertions.md) | 设计路线 | 历史 | 结论断言与干净所有权模型（B 方案）的分期实施计划（已完成） | 执行时逐项勾选，完成后转为历史；对应 GitHub issue #10 的后续部分 |
-| [docs/设计路线/superpowers/specs/2026-12-05-unified-world-design.md](设计路线/superpowers/specs/2026-12-05-unified-world-design.md) | 设计路线 | 草案 | canonlint/classlint 统一世界、双视图、Registry、迁移与写事务设计 | 40 项方案拍板已完成；书面审阅、范围或接口决策变化时同步 |
-| [docs/设计路线/superpowers/plans/2026-12-05-unified-world.md](设计路线/superpowers/plans/2026-12-05-unified-world.md) | 设计路线 | 草案 | 统一世界的 17 项逐测试、逐提交实施计划 | 规格已通过；任务接口、验收或执行方式变化时同步 |
+| [docs/设计路线/superpowers/specs/2026-12-05-unified-world-design.md](设计路线/superpowers/specs/2026-12-05-unified-world-design.md) | 设计路线 | 现行 | canonlint/classlint 统一世界、双视图、Registry、迁移与写事务设计 | 已实施；后续统一入口、写门禁或迁移语义变化时同步 |
+| [docs/设计路线/superpowers/plans/2026-12-05-unified-world.md](设计路线/superpowers/plans/2026-12-05-unified-world.md) | 设计路线 | 历史 | 统一世界的 17 项逐测试、逐提交实施计划 | 已执行完毕，保留红绿验证与验收记录 |
