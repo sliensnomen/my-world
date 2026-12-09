@@ -42,7 +42,8 @@ def _run_unified_check(root: Path, args) -> int:
     from classlint import classlint as class_engine
     from judges.coverage import analyze_coverage, render_coverage
 
-    coverage = (analyze_coverage(result.views, result.packs, result.disabled)
+    coverage = (analyze_coverage(result.views, result.packs, result.disabled,
+                                 root=result.views.root)
                 if args.coverage else None)
     errors = [finding for finding in result.findings if finding.level == "error"]
     warnings = [finding for finding in result.findings if finding.level == "warning"]
@@ -188,7 +189,9 @@ def _coverage(args) -> int:
         registry = select_packs("world", config.packs)
         pe = next(pack for pack in registry.selected if pack.name == "pe")
         disabled = disabled_rules(config, {rule.id for rule in pe.rules})
-        report = analyze_coverage(_unified_views(root), registry.selected, disabled)
+        views = _unified_views(root)
+        report = analyze_coverage(views, registry.selected, disabled,
+                                  root=views.root)
     except (ConfigError, ContractError, RegistryError) as exc:
         return _error(exc)
     if args.json:

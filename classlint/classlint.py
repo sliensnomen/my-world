@@ -538,7 +538,8 @@ def cmd_check(root: Path, as_json: bool, impact_ids: list[str],
         from judges.registry import select_packs
 
         registry = select_packs("classlint", ["core-cl", "pe"])
-        coverage_report = analyze_coverage(entries, registry.selected, disabled)
+        coverage_report = analyze_coverage(
+            entries, registry.selected, disabled, root=root)
 
     reports = impact_report(index, impact_ids) if impact_ids else []
     order = {"error": 0, "warning": 1}

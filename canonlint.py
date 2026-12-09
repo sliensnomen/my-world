@@ -523,7 +523,7 @@ def run_legacy_ca_check(root: Path, strict: bool, dup_threshold: float,
     if coverage:
         from judges.coverage import analyze_coverage
 
-        coverage_report = analyze_coverage(all_entries, packs, set())
+        coverage_report = analyze_coverage(all_entries, packs, set(), root=root)
     findings.sort(key=lambda f: (LEVEL_ORDER.get(f.level, 3), f.rule, f.entry))
     errors = [f for f in findings if f.level == "error"]
     warnings = [f for f in findings if f.level == "warning"]
