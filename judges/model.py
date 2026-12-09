@@ -14,9 +14,14 @@ class Rule:
     default_level: str
     levels: frozenset[str]
     order: int
+    # 双报关系只做声明与对账，不参与调度；真正“只报一条”需要另一次判定变更。
+    suppresses: frozenset[str] = frozenset()
+    suppressed_by: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "levels", frozenset(self.levels))
+        object.__setattr__(self, "suppresses", frozenset(self.suppresses))
+        object.__setattr__(self, "suppressed_by", frozenset(self.suppressed_by))
 
 
 @dataclass(frozen=True)

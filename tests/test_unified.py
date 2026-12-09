@@ -1128,7 +1128,38 @@ def make_coverage_world():
     return root
 
 
-def check_coverage_three_reasons_and_no_judgement_change():
+def make_coverage_p2_world():
+    root = make_unified_root(rules={"PE001": "off"})
+    put_card(root, "base.md", {
+        "id": "base", "title": "Base", "type": "resource",
+        "demand": {"grain": {"amount": "bad", "unit": "石"}},
+    })
+    put_card(root, "bad-layer.md", {
+        "id": "bad-layer", "title": "Bad", "type": "location",
+        "load_bearing": True, "layer": "not-a-layer",
+        "depends_on": [{"id": "base", "kind": "economy", "critical": True}],
+    })
+    put_card(root, "taxing.md", {
+        "id": "taxing", "title": "Tax", "type": "faction",
+    })
+    put_card(root, "log-tax.md", {
+        "id": "log-tax", "title": "Tax line", "type": "flow",
+        "line": "logistics", "from": "taxing", "to": "base",
+        "what": "tax", "amount": 1, "unit": "石", "trend": "rising",
+    })
+    put_card(root, "dangling.md", {
+        "id": "dangling", "title": "Dangling", "type": "faction",
+        "extracts": ["ghost"],
+    })
+    (root / "notes").mkdir()
+    (root / "notes" / "draft.md").write_text(
+        "---\nid: draft\ntitle: Draft\ntype: faction\n---\n草稿\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def check_coverage_report_and_no_judgement_change():
     from argparse import Namespace
 
     root = make_coverage_world()
@@ -1141,13 +1172,19 @@ def check_coverage_three_reasons_and_no_judgement_change():
     report = coverage_data.pop("coverage")
     assert coverage_data == plain
     assert report["skip_counts"] == {
+        "missing_layer": 0,
+        "missing_quantitative": 0,
+        "dangling_target": 0,
+        "out_of_scan_scope": 0,
+        "pack_disabled": 0,
         "missing_when_sort": 7,
         "assertion_exemption": 1,
         "same_moment_unordered": 1,
     }
-    assert all(item["reason"] in {
-        "missing_when_sort", "assertion_exemption", "same_moment_unordered",
-    } for item in report["skips"])
+    assert report["unscanned_files"] == []
+    assert report["not_enabled"] == [
+        {"pack": "econ", "rules": ["CA601", "CA602"]},
+    ]
 
     for world in ("world-clean", "world-ledger"):
         rc, out, err = run_cli([
@@ -1172,6 +1209,36 @@ def check_coverage_three_reasons_and_no_judgement_change():
         assert code == 0
     finally:
         ca.Finding = original
+
+
+def check_coverage_eight_reasons():
+    root = make_coverage_p2_world()
+    rc, out, err = run_cli(["check", str(root), "--json", "--coverage"])
+    assert rc in (0, 1) and not err, (rc, err)
+    report = json.loads(out)["coverage"]
+    assert report["skip_counts"] == {
+        "missing_when_sort": 0,
+        "missing_layer": 2,
+        "missing_quantitative": 2,
+        "assertion_exemption": 0,
+        "same_moment_unordered": 0,
+        "dangling_target": 1,
+        "out_of_scan_scope": 1,
+        "pack_disabled": 1,
+    }
+    assert report["unscanned_files"] == ["notes/draft.md"]
+    assert report["not_enabled"] == [
+        {"pack": "econ", "rules": ["CA601", "CA602"]},
+        {"pack": "pe", "rules": ["PE001"]},
+    ]
+    reasons = {(item["reason"], item["rule"]) for item in report["skips"]}
+    assert ("missing_layer", "CA501") in reasons
+    assert ("missing_layer", "CA503") in reasons
+    assert ("missing_quantitative", "PE006") in reasons
+    assert ("missing_quantitative", "PE010") in reasons
+    assert ("dangling_target", "PE005") in reasons
+    assert ("out_of_scan_scope", "") in reasons
+    assert ("pack_disabled", "PE001") in reasons
 
 
 def make_unified_root_with_all_card_kinds():
@@ -1335,7 +1402,8 @@ CHECKS = (
     ("统一写后审计异常时回滚", check_unified_write_audit_exception_rollback),
     ("统一 HTTP 写入与不完整判定门禁", check_unified_http_writes_and_gates),
     ("统一关系图、时间线、fork 与 facets", check_unified_graph_timeline_fork_and_facets),
-    ("三类跳过可见且不改变判定", check_coverage_three_reasons_and_no_judgement_change),
+    ("八类跳过可见且不改变判定", check_coverage_report_and_no_judgement_change),
+    ("八类跳过：P2 夹具", check_coverage_eight_reasons),
     ("混合世界端到端验收", check_unified_end_to_end_acceptance),
 )
 

@@ -3903,10 +3903,12 @@ def check_registry_loading_matrix() -> list[str]:
 
     def make_rule(rule_id="CA601", pack="p", scope="entry",
                   entry_domain="index_parseable", default_level="error",
-                  levels=frozenset({"error"}), order=1):
+                  levels=frozenset({"error"}), order=1,
+                  suppresses=frozenset(), suppressed_by=frozenset()):
         return Rule(id=rule_id, pack=pack, scope=scope, entry_domain=entry_domain,
                     check=noop, default_level=default_level,
-                    levels=levels, order=order)
+                    levels=levels, order=order,
+                    suppresses=suppresses, suppressed_by=suppressed_by)
 
     def make_pack(name="p", fields=frozenset(), rules=None):
         if rules is None:
@@ -3985,6 +3987,41 @@ def check_registry_loading_matrix() -> list[str]:
         actual = Registry({pack.name: pack}, (pack,)).selected[0].rules[0].levels
         if actual != levels:
             problems.append(f"{rule_id} 的 levels 应保留 {{error, info}}，实际 {actual}")
+
+    def pair_pack(*, a_suppresses=(), a_suppressed_by=(),
+                  b_suppresses=(), b_suppressed_by=()):
+        a = make_rule(rule_id="CA601", pack="p", order=1,
+                      suppresses=frozenset(a_suppresses),
+                      suppressed_by=frozenset(a_suppressed_by))
+        b = make_rule(rule_id="CA602", pack="p", order=2,
+                      suppresses=frozenset(b_suppresses),
+                      suppressed_by=frozenset(b_suppressed_by))
+        return make_pack(rules=(a, b))
+
+    symmetric = pair_pack(
+        a_suppresses=("CA602",), b_suppressed_by=("CA601",))
+    try:
+        Registry({symmetric.name: symmetric}, (symmetric,))
+    except Exception as e:
+        problems.append(f"对称双报声明应被接受，实际 {type(e).__name__}: {e}")
+
+    for label, pack in (
+        ("单边声明", pair_pack(a_suppresses=("CA602",))),
+        ("自指", pair_pack(a_suppresses=("CA601",),
+                           a_suppressed_by=("CA601",))),
+        ("未知目标", pair_pack(a_suppresses=("CA999",))),
+        ("环", pair_pack(
+            a_suppresses=("CA602",), a_suppressed_by=("CA602",),
+            b_suppresses=("CA601",), b_suppressed_by=("CA601",))),
+    ):
+        try:
+            Registry({pack.name: pack}, (pack,))
+        except RegistryError:
+            continue
+        except Exception as e:
+            problems.append(f"{label}：应抛 RegistryError，实际 {type(e).__name__}: {e}")
+        else:
+            problems.append(f"{label}：应被拒绝，实际被接受")
 
     with tempfile.TemporaryDirectory(prefix="canonlint-broken-econ-") as tmp:
         broken_tool = Path(tmp) / "canonlint.py"
