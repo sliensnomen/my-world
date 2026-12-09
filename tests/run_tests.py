@@ -4139,6 +4139,79 @@ def check_registry_core_ca_pack() -> list[str]:
         problems.append("world-econ 在 --pack econ 下应发出 CA601/602")
     elif doubled != single * 2:
         problems.append("重复 --pack econ 的 CA601/602 应原样执行两次")
+
+    # 双报关系必须写进元数据，而不是只躺在散文里；verify_suppressions 已在对账
+    # 目标存在/双向/无自指/无环，这里钉住两对既有分工。
+    for rule_id, other in (("CA402", "CA405"), ("CA705", "CA708")):
+        if other not in actual[rule_id].suppresses:
+            problems.append(f"{rule_id} 应声明 suppresses {other}")
+        if rule_id not in actual[other].suppressed_by:
+            problems.append(f"{other} 应声明 suppressed_by {rule_id}")
+    return problems
+
+
+def check_double_report_pairs_are_exclusive() -> list[str]:
+    """CA402/CA405 与 CA705/CA708 的既有分工：同一问题只报一条。"""
+    problems = []
+
+    def judge(cards, prefix):
+        tmp, world = _temp_world(prefix, cards)
+        with tmp:
+            _rc, out, err = _judge(world)
+        if err:
+            problems.append(f"{prefix} 把 traceback 写到了 stderr：\n{err}")
+        return out
+
+    def hit(out, rule, entry):
+        return any(f"[{rule}]" in line and entry in line for line in out.splitlines())
+
+    # 无有效承接者：CA405 报在 archived 条目侧，CA402 必须让位
+    cards = {
+        "old": _card("old", status="archived", body="old 正文" * 80),
+        "ref": _card("ref", template_relations=False,
+                     body="ref 正文" * 80,
+                     extra="canon_refs:\n  - old\n"),
+    }
+    out = judge(cards, "canonlint-double-ca405-")
+    if not hit(out, "CA405", "old.md"):
+        problems.append(f"archived 无承接者应报 CA405：\n{out}")
+    if hit(out, "CA402", "ref.md"):
+        problems.append(f"CA405 已报的 archived 引用，CA402 不该双报：\n{out}")
+
+    # 有有效承接者：CA402 报在引用方，CA405 必须让位
+    cards = {
+        "new": _card("new", body="new 正文" * 80),
+        "old": _card("old", status="archived", body="old 正文" * 80,
+                     extra="superseded_by: new\n"),
+        "ref": _card("ref", template_relations=False,
+                     body="ref 正文" * 80,
+                     extra="canon_refs:\n  - old\n"),
+    }
+    out = judge(cards, "canonlint-double-ca402-")
+    if not hit(out, "CA402", "ref.md"):
+        problems.append(f"archived 有承接者应报 CA402：\n{out}")
+    if hit(out, "CA405", "old.md"):
+        problems.append(f"CA402 已报的 archived 引用，CA405 不该双报：\n{out}")
+
+    # 死后 by 腿：CA705 报，CA708 只让出这条腿，不再报同一件事
+    cards = {
+        "killer": _card("killer", body="killer 正文" * 80),
+        "hero": _card("hero", body="hero 正文" * 80),
+        "gem": _card("gem", body="gem 正文" * 80),
+        "ev-death": _card("ev-death", (
+            "when: 元年\nevent_kind: death\nwhen_sort: 1\nobject:\n  - killer\n"
+        )).replace("type: location", "type: event"),
+        "ev-use": _card("ev-use", (
+            "when: 二年\nevent_kind: transfer\nwhen_sort: 2\n"
+            "by:\n  - killer\nto:\n  - hero\nobject:\n  - gem\n"
+        )).replace("type: location", "type: event"),
+    }
+    out = judge(cards, "canonlint-double-ca705-")
+    if not hit(out, "CA705", "ev-use.md"):
+        problems.append(f"死后 by 应报 CA705：\n{out}")
+    if hit(out, "CA708", "ev-use.md"):
+        problems.append(f"CA705 已报的死后 by，CA708 不该双报：\n{out}")
+
     return problems
 
 
@@ -4713,6 +4786,8 @@ def main() -> int:
          check_registry_caches_econ_module_but_keeps_duplicate_selection),
         ("core-ca 注册面：48 条规则登记齐全、CA504 只进 report、econ 重复执行两次",
          check_registry_core_ca_pack),
+        ("双报声明：CA402/CA405 与 CA705/CA708 只报一条",
+         check_double_report_pairs_are_exclusive),
         ("econ 只遍历 index_parseable（不审被遮蔽条目）",
          check_registry_econ_skips_shadowed_entries),
         ("坏 event_kind 与空索引被隔离：不 traceback、不误报 CA503",
