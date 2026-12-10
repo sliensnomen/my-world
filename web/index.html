@@ -36,6 +36,20 @@
   .filters a.active { font-weight: bold; }
   .muted { color: var(--gray); }
   .empty { color: var(--gray); padding: 24px; text-align: center; }
+  .timeline { position: relative; margin: 8px 0 24px 140px; padding-left: 22px; border-left: 2px solid var(--line); }
+  .timeline.unsorted { border-left-style: dashed; }
+  .tl-item { position: relative; margin-bottom: 12px; }
+  .tl-item::before { content: ""; position: absolute; left: -28px; top: 14px; width: 10px; height: 10px; border-radius: 50%; background: #333; }
+  .timeline.unsorted .tl-item::before { background: var(--gray); }
+  .tl-when { position: absolute; left: -132px; top: 10px; width: 108px; text-align: right; color: var(--gray); font-size: 13px; }
+  .tl-card { margin: 0; }
+  .tl-card summary { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .tl-card .body p { margin: 0 0 8px; }
+  @media (max-width: 640px) {
+    .timeline { margin-left: 0; padding-left: 16px; }
+    .tl-when { position: static; width: auto; text-align: left; margin-bottom: 4px; }
+    .tl-item::before { left: -21px; }
+  }
 </style>
 </head>
 <body>
@@ -43,6 +57,7 @@
   <h1>世界仓库</h1>
   <span class="meta" id="meta">加载中…</span>
   <nav>
+    <button data-view="timeline">时间轴</button>
     <button data-view="entries" class="active">台账</button>
     <button data-view="findings">审计</button>
     <button data-view="ledger">流水</button>
@@ -52,7 +67,7 @@
 </header>
 <main id="main"></main>
 <script>
-let WORLD = null, HEALTH = null;
+let WORLD = null, HEALTH = null, TIMELINE = null;
 const REQUIRED_FALLBACK = {"transfer":["by","to","object"],"custody":["by","to","object"],"grant":["by","to","object"],"move":["object","to"],"create":["object"],"destroy":["object"],"birth":["object"],"death":["object"],"join":["by","to"],"leave":["by","from"],"transform":["object","result"],"modify":["object"]};
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -78,8 +93,10 @@ async function postJSON(path, payload) {
 }
 
 async function boot() {
-  const res = await fetch("/api/world");
-  WORLD = await res.json();
+  const [worldRes, timelineRes] = await Promise.all([
+    fetch("/api/world"), fetch("/api/timeline")]);
+  WORLD = await worldRes.json();
+  TIMELINE = timelineRes.ok ? await timelineRes.json() : {events: [], unsorted: []};
   try { HEALTH = await (await fetch("/api/health")).json(); } catch (e) { HEALTH = null; }
   if (HEALTH && HEALTH.writable) $("#nav-event").hidden = false;
   const c = WORLD.counts;
@@ -91,7 +108,12 @@ async function boot() {
       b.classList.add("active");
       render(b.dataset.view);
     }));
-  render("entries");
+  const hasTimeline = (TIMELINE.events || []).length || (TIMELINE.unsorted || []).length;
+  const initial = hasTimeline ? "timeline" : "entries";
+  document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
+  const first = document.querySelector(`nav button[data-view="${initial}"]`);
+  if (first) first.classList.add("active");
+  render(initial);
 }
 
 function findingsByEntry() {
@@ -101,6 +123,73 @@ function findingsByEntry() {
     (map[key] ||= []).push(f);
   }
   return map;
+}
+
+let tlKind = "", tlStatus = "";
+
+function timelineCard(e, fmap) {
+  const fs = fmap[e.path] || [];
+  const badges = fs.map(f => `<span class="badge ${f.level}">${f.rule}</span>`).join("");
+  const when = (e.when === null || e.when === undefined || e.when === "")
+    ? "（未写时间）" : e.when;
+  const legs = [["by", e.by], ["from", e.from], ["to", e.to],
+                ["object", e.object], ["result", e.result]]
+    .map(([name, value]) => {
+      const vals = Array.isArray(value) ? value : (value ? [value] : []);
+      return vals.length ? `<tr><td>${name}</td><td>${vals.map(esc).join("、")}</td></tr>` : "";
+    }).join("");
+  const body = e.body_excerpt ? `<p>${esc(e.body_excerpt)}…</p>` : "";
+  return `<div class="tl-item">
+    <div class="tl-when">${esc(when)}</div>
+    <details class="tl-card">
+      <summary>
+        <span class="badge type">${esc(e.event_kind || "事件")}</span>
+        <strong>${esc(e.title || e.id)}</strong>
+        ${e.status ? `<span class="badge type">${esc(e.status)}</span>` : ""}
+        ${badges}
+      </summary>
+      <div class="body">
+        ${body}
+        ${legs ? `<table>${legs}</table>` : ""}
+        <p class="muted"><code>${esc(e.id)}</code> · <a href="/api/entry/${encodeURIComponent(e.id)}">看单卡</a></p>
+      </div>
+    </details>
+  </div>`;
+}
+
+function renderTimeline() {
+  const T = TIMELINE || {events: [], unsorted: []};
+  const all = (T.events || []).concat(T.unsorted || []);
+  if (!all.length) {
+    $("#main").innerHTML = `<div class="empty">这个世界还没有事件卡。去「记账」新增一笔，或直接写一张 type: event 的卡。</div>`;
+    return;
+  }
+  const kinds = [...new Set(all.map(e => e.event_kind).filter(Boolean))].sort();
+  const statuses = [...new Set(all.map(e => e.status).filter(Boolean))].sort();
+  const match = e => (!tlKind || e.event_kind === tlKind) &&
+                     (!tlStatus || e.status === tlStatus);
+  const events = (T.events || []).filter(match);
+  const unsorted = (T.unsorted || []).filter(match);
+  const fmap = findingsByEntry();
+  let html = `<div class="filters">事件类型：<a data-tk="" class="${!tlKind?'active':''}">全部</a>` +
+    kinds.map(k => `<a data-tk="${esc(k)}" class="${tlKind===k?'active':''}">${esc(k)}</a>`).join("") +
+    `</div><div class="filters">状态：<a data-ts="" class="${!tlStatus?'active':''}">全部</a>` +
+    statuses.map(s => `<a data-ts="${esc(s)}" class="${tlStatus===s?'active':''}">${esc(s)}</a>`).join("") +
+    `</div>`;
+  html += `<p class="muted">按 when_sort（作者给的先后序号）排；同序号按 id 稳定排序。` +
+    `${unsorted.length ? `另有 ${unsorted.length} 个事件没写 when_sort，放在下方「未定序」，不替它们猜先后。` : ""}</p>`;
+  html += events.length
+    ? `<div class="timeline">${events.map(e => timelineCard(e, fmap)).join("")}</div>`
+    : `<div class="empty">当前筛选下没有已定序的事件。</div>`;
+  if (unsorted.length) {
+    html += `<h3>未定序</h3><p class="muted">这些事件没有 when_sort；想给它们排先后，去卡片里补一个序号。</p>`;
+    html += `<div class="timeline unsorted">${unsorted.map(e => timelineCard(e, fmap)).join("")}</div>`;
+  }
+  $("#main").innerHTML = html;
+  document.querySelectorAll(".filters a[data-tk]").forEach(a =>
+    a.addEventListener("click", () => { tlKind = a.dataset.tk || ""; renderTimeline(); }));
+  document.querySelectorAll(".filters a[data-ts]").forEach(a =>
+    a.addEventListener("click", () => { tlStatus = a.dataset.ts || ""; renderTimeline(); }));
 }
 
 function renderEntries(filter) {
@@ -315,7 +404,8 @@ function renderTickets() {
 }
 
 function render(view) {
-  if (view === "entries") renderEntries(null);
+  if (view === "timeline") renderTimeline();
+  else if (view === "entries") renderEntries(null);
   else if (view === "findings") renderFindings();
   else if (view === "ledger") renderLedger();
   else if (view === "tickets") renderTickets();

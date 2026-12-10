@@ -62,7 +62,8 @@ def contract_headers(status: dict | None = None) -> dict:
     return headers
 
 WEB_DIR = HERE / "web"
-ROUTES = ["/", "/api/health", "/api/world", "/api/entry/<id>", "/api/raw/<path>", "/web/..."]
+ROUTES = ["/", "/api/health", "/api/world", "/api/timeline", "/api/entry/<id>",
+          "/api/raw/<path>", "/web/..."]
 _MAX_BODY = 1 << 20  # 写请求体上限：一张卡的 frontmatter 再大也用不到 1 MiB
 
 _CTYPES = {
@@ -210,6 +211,10 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path == "/api/world":
             return self._json(200, self._export())
+        if path == "/api/timeline":
+            # 时间轴是导出条目的只读投影：不新增判定，也不改 /api/world 的字段合同。
+            return self._json(200, canonlint.timeline_from_export(
+                self._export()["entries"]))
         if path.startswith("/api/entry/"):
             return self._entry(path[len("/api/entry/"):])
         if path.startswith("/api/raw/"):
