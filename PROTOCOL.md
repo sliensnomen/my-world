@@ -15,8 +15,8 @@
 > 2. 代码 + 测试 —— 行为由 `tests/snapshots/` 与 `classlint/tests/` 钉死；
 > 3. 本文档 —— 规则表（§6.3，**48 条**）与代码逐条互证，其余叙述是当时的意图；与代码不一致时以代码为准。
 >
-> 版本号只有一个来源：`canonlint.py` 的 `PROTOCOL_VERSION = "1.36"`（即 JSON 输出里的 `protocol_version`）。
-> 契约版本只有一个来源：`world.schema.json` 的 `x-contract-version = "0.9"`（即 JSON 输出里的 `contract_version`）；修订史里提到的 `0.2` 等是当时值。
+> 版本号只有一个来源：`canonlint.py` 的 `PROTOCOL_VERSION = "1.37"`（即 JSON 输出里的 `protocol_version`）。
+> 契约版本只有一个来源：`world.schema.json` 的 `x-contract-version = "0.10"`（即 JSON 输出里的 `contract_version`）；修订史里提到的 `0.2` 等是当时值。
 > 标题里的 v1.0.1 是这份文档当年的修订号，不再表示“已冻结”的承诺——**先有工具，才有协议**。
 >
 > 正文中保留的“修订记录第 N 条”交叉引用，统一指向[协议修订史](docs/设计路线/协议修订史.md)。附录 B 的裁决记录仍留在正文，因为现行条款直接引用它。
@@ -91,7 +91,7 @@ ai_assisted: false
 | `layer` | 条件必填 | enum | 见 §5.2；`load_bearing: true` 时必填 |
 | `superseded_by` | 条件必填 | id 或 null | 见 §3.4；`archived` 必填，其他状态可省略或填 null |
 | `ai_assisted` | 必须 | bool | 见 §7 AI 条款 |
-| `when` | 可选 | string | 故事内时间，自由文本（协议 1.2 事件流水） |
+| `when` | 可选 | string \| number | 故事内时间/纪年：自由文本或有限数字（协议 1.2/1.37）。数字只作时间轴刻度，先后仍看 `when_sort`；`bool`/`NaN`/`Infinity` 仍归 CA109 |
 | `when_sort` | 可选 | number | 时序排序键，只用于比较先后；不给就不参与时序判定（fail-open） |
 | `event_kind` | 可选 | enum | 十二值：`transfer`/`custody`/`move`/`create`/`destroy`/`grant`/`birth`/`death`/`join`/`leave`/`transform`/`modify`；`x-` 前缀实验值合法（CA102 info）。给了它才是「完整事件」，才进流水判定；**事件字段只许出现在 `type: event` 的卡上**（协议 1.8，否则 CA109） |
 | `by` | 可选 | id 列表 | 事件腿：施动者 |
@@ -374,7 +374,7 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 | CA106 | error | 存在不带 `x-` 前缀的未定义字段 |
 | CA107 | error | `depends_on` 对象违反 §5.4 schema（缺必填字段/含未定义的非 `x-` 字段）；规范形 `relations` 的注解键按**这条关系**校验（契约 `names[*].attrs`：`owns` 只收 `note`、`exchanges_with` 收 `what/note` 等），多写非 `x-` 键报本条（协议 1.18，issue #40 F1） |
 | CA108 | error/info | `depends_on[].kind` 在初始集外：无 `x-` 前缀 = error；有 `x-` 前缀 = info（案例收集） |
-| CA109 | error | 字段类型/格式非法：`canon_refs` 非列表或元素非字符串、`load_bearing`/`ai_assisted`/`critical` 非 bool、id 引用不符合 `^[a-z0-9-]+$` 格式（`world:id` 形式除外，归 CA401）等；关系字段写成显式 `null`（`depends_on: null` 等——null 不等于「没写」，协议 1.17）；事件字段（`event_kind` / `when` / `when_sort` / 五条腿）出现在非 `type: event` 的卡上（协议 1.8；`when`/`when_sort` 自 1.18 起一并拦）也归本条 |
+| CA109 | error | 字段类型/格式非法：`canon_refs` 非列表或元素非字符串、`load_bearing`/`ai_assisted`/`critical` 非 bool、id 引用不符合 `^[a-z0-9-]+$` 格式（`world:id` 形式除外，归 CA401）等；`when` 既不是字符串也不是有限数字（`bool`/`NaN`/`Infinity` 不算数字，协议 1.37）；关系字段写成显式 `null`（`depends_on: null` 等——null 不等于「没写」，协议 1.17）；事件字段（`event_kind` / `when` / `when_sort` / 五条腿）出现在非 `type: event` 的卡上（协议 1.8；`when`/`when_sort` 自 1.18 起一并拦）也归本条 |
 | CA110 | warning | 关系名拼写近失：规范形 `relations[].type` 与某个规范关系名的编辑距离 ≤1（如 `depends-onn`、`depend_on`、`extractss`）。距离在**去掉连字符/下划线之后**计算——不这么做，量的是分隔符风格而不是「打错没有」，协议自己举的例子 `depends-onn` 就会落在阈值之外、整条边静默。工具**真的把这条边按规范名建进图**（CA401/CA501/CA504 照判），本条只提示疑似拼写错误；距离 ≥2 的名字原样保留、不提示（自由档，见 §5.4） |
 | CA111 | warning | 旧写法迁移提示：某个关系名拆分前用「旧关系名 + 某个注解值」表达（见契约 `x-relation-vocabulary.deprecations`）。工具**已按新关系名判定**（结论与迁移后逐条相同），本条只提示作者改写，例如把 `depends_on` 里 `kind: legitimacy` 的那一条改写成关系名 `derives_legitimacy_from`。字段名按契约登记的每一种拼法都认（`depends_on` / `depends-on` / `dependson`，协议 1.17，issue #45）。这是唯一允许的迁移提示；迁移完成后本条不再触发 |
 | CA112 | error | YAML frontmatter 里有**重复键**。PyYAML 是 last-wins（后者覆盖）且一声不响：`depends_on` 写两遍时，写在前面的那一条边在解析结果里彻底消失，而所有规则都看不见它——「写了两遍」与「只写一遍」在工具眼里完全一样。本条规定必须报出来；写入命令（`link`）遇到重复键直接拒绝改写 |
@@ -411,13 +411,13 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 | CA721 | warning | 实体卡未被任何事件引用（1.4 事件优先）：引用口径只数事件五腿（`by`/`to`/`object`/`from`/`result`）与事件卡 `canon_refs`（规范形同判），实体间关系与正文 mention 不计。archived 实体卡豁免；事件卡自身不查；没有 `type: event` 卡的世界整体沉默；draft 照报 |
 | CA718 | error | 承接链不成立：承接者未定档（draft/archived）、类型与原条目不同、或 `superseded_by` 互相承接成环——降级处置没有终点 |
 | CA717 | error | 事件腿指向的实体类型与事件语义不符（`by` 只收 character/faction；`join` 的 to 只收 faction；`move` 的 to/from 只收 location；`birth` 的 object 只收 character；`destroy` 的 object 只收 item/location 等）——不是所有 id 都能当所有腿 |
-| CA716 | warning | `when` 是数字且与 `when_sort` 方向相反：同一客体的两个事件，编号小的 when 更大——故事时间与排序号对不上 |
+| CA716 | warning | `when` 是数字且与 `when_sort` 方向相反：同一客体的两个事件，编号小的 when 更大——故事时间与排序号对不上。数字 `when` 自 1.37 起是合法刻度；纪年与先后可以同时存在，先后仍以 `when_sort` 为准 |
 | CA714 | error | 端点事件不唯一或顺序矛盾：同一客体出现两次 `birth`/`create`、两次 `death`/`destroy`，或先死后生；`transform` 的 result 早已出生/终结，或客体在销毁后又被 transform，或同一笔 `transform` 的 `object` 与 `result` 有交集（自转化）。存在窗口统一从 `endpoint_boundaries()` 折叠；同刻端点事件不额外按 id 排序（协议 1.35） |
 | CA109（元数据） | error | `title` / `author` 必须是非空字符串；关系边指向自己（自指）也报 CA109 |
 
 **无传递违规原则：** CA402/CA404/CA405 只判**直接边**的违规。A 引用 B、B 违规并不使 A 连带违规；"连带影响"是 CA504 报告的职责，不是 error 的传染。
 
-**「不双报」原则与它的边界（v1.5 澄清，不改语义）：** 同一句话只报一次——腿形状写坏归 CA109，不叠 CA702；重复 id 归 CA114，不叠 CA105；窗口外的 `move` 归 CA708，不叠 CA711。但**不同的矛盾可以叠加在同一张卡上**：「断言 vs 流水」（CA704/CA709）说这张卡和账对不上，「断言 vs 断言」（CA707/CA710）说两张卡互相打架——修一处不消灭另一处，所以两条都报，这不是双报。
+**「不双报」原则与它的边界（v1.5 澄清，不改语义）：** 同一句话只报一次——腿形状写坏归 CA109，不叠 CA702；重复 id 归 CA114，不叠 CA105；窗口外的 `move` 归 CA708，不叠 CA711。但**不同的矛盾可以叠加在同一张卡上**：「断言 vs 流水」（CA704/CA709）说这张卡和账对不上，「断言 vs 断言」（CA707/CA710）说两张卡互相打架——修一处不消灭另一处，所以两条都报，这不是双报。**双报声明按主体消费（协议 1.37）**：CA402 与 CA405 以同一个 archived 目标为 `subject`，CA705 与 CA708 以「事件 id + 腿」为 `subject`；同一主体上只留压制方，不同条目、不同腿不互相压制。声明只删重复，不新增或改判。
 
 **三张依赖图（同一份 frontmatter，三条规则读的子图各不相同，必须分别记）：**
 
@@ -443,7 +443,7 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 
 ```json
 {
-  "protocol_version": "1.36",
+  "protocol_version": "1.37",
   "entries": 12,
   "findings": [
     {"rule": "CA402", "level": "error", "entry": "gray-harbor-fleet",

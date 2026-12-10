@@ -196,11 +196,11 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
     world = {"all_entries": all_entries, "index": index, "issues": issues}
     dispatched: set[str] = set()
 
-    def adapted_emit(rule: Rule, level, rel, message):
+    def adapted_emit(rule: Rule, level, rel, message, subject=None):
         actual_level = rule.default_level if level is None else level
         if actual_level not in rule.levels:
             raise RegistryError(f"规则 {rule.id} 发出未登记级别: {actual_level!r}")
-        emit(rule.id, actual_level, rel, message)
+        emit(rule.id, actual_level, rel, message, subject)
 
     def run_entry(rule_id, entry, **kwargs):
         rule = rules[rule_id]
@@ -208,8 +208,8 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
             raise RegistryError(f"core-ca 不能在条目日程调度规则 {rule.id}")
         dispatched.add(rule.id)
 
-        def add(level, message):
-            adapted_emit(rule, level, entry.rel, message)
+        def add(level, message, subject=None):
+            adapted_emit(rule, level, entry.rel, message, subject)
 
         try:
             return rule.check(entry, entry.rel, add, **kwargs)
@@ -228,7 +228,9 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
         context = dict(world)
         context.update(kwargs)
         return rule.check(
-            context, lambda level, rel, message: adapted_emit(rule, level, rel, message))
+            context,
+            lambda level, rel, message, subject=None:
+                adapted_emit(rule, level, rel, message, subject))
 
     run_world("CA114")
     for entry in all_entries:
@@ -297,11 +299,11 @@ def apply_core_ca_ledger(pack: Pack, index, emit) -> None:
             raise RegistryError(f"core-ca 不能在流水日程调度规则 {rule.id}")
         dispatched.add(rule.id)
 
-        def adapted_emit(level, rel, message):
+        def adapted_emit(level, rel, message, subject=None):
             actual_level = rule.default_level if level is None else level
             if actual_level not in rule.levels:
                 raise RegistryError(f"规则 {rule.id} 发出未登记级别: {actual_level!r}")
-            emit(rule.id, actual_level, rel, message)
+            emit(rule.id, actual_level, rel, message, subject)
 
         return rule.check(world, adapted_emit)
 

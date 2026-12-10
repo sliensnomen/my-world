@@ -39,7 +39,8 @@ except ContractError as exc:
     sys.exit(2)
 import ledger  # 事件流水：解析与派生状态（判定原料；判语在 judges/ 的 CA7xx）
 from judges.model import Pack
-from judges.registry import PackImportError, RegistryError, select_packs
+from judges.registry import (PackImportError, RegistryError, apply_suppressions,
+                             select_packs)
 from judges.ca.vocab import (  # 协议词表唯一定义点；本文件全量转发（tests/test_store.py 钉住）
     CA503_LAYERS, CA505_TRIGGER_LAYERS, KIND_INITIAL_SET, KNOWN_FIELDS,
     LAYER_INDEX, LAYERS, LOAD_BEARING_KEYWORDS, MIN_BODY_CHARS, MIN_DUP_CHARS,
@@ -47,8 +48,8 @@ from judges.ca.vocab import (  # 协议词表唯一定义点；本文件全量�
     REQUIRED_FIELDS, VALID_STANCE, VALID_STATUS, VALID_TYPES, WORLD_REF_RE,
     X_TYPE_RE, _RELATIONS_WITH_OWN_REFERENCE_RULES)
 
-PROTOCOL_VERSION = "1.36"  # 1.36：快速通道授权只认仓库宪章（CONSTITUTION.md），卡片 x-fast-lane 不再放行  # 1.35：统一端点账本（endpoint_boundaries）并消除同刻 id 序对 CA703/CA714 的判定影响；1.34：1.4 econ 食物链——CA603 缺口/配置错误（warning/error）；1.33：CA721 实体卡未被事件引用  # 1.30：#40 F4 规范形 relations 与旧字段二选一  # 1.10：同刻未定序与断言解耦；1.11：from 腿语义 + certainty 导出；1.12：CA713 转让起点断裂；1.13：CA705 覆盖 destroy、CA708 查四腿、CA201 豁免限 archived；1.14：未定序不再吞掉断言对账；1.15：CA703 交出者来源、CA501 锚点 layer、CA708 端点施动者、CA712 类型门禁（#38）；1.16：CA703 的 create/birth 豁免只限第一笔转手（#42），端点事件死后 by 不再双报（#44）；1.17：显式 null 关系字段报 CA109（#43）、CA111 认契约历史拼法（#45）、CA103 拒收 datetime（#46）；1.18：#40 F1/F2/F3——规范形注解键按关系名校验、非事件卡 when/when_sort 报 CA109、坏 YAML 不制造假悬空引用；1.19：#49 CA504 闭包从全部条目建图、#50 扫描判据统一（扁平散文不误报、条目子目录不跳过）；1.20：#38 端点类 CA714（重复/顺序端点事件）；1.21：#38 元数据/自指/CA505 泄压阀；1.22：#38 状态门禁 CA715（canon 引用非 canon）；1.23：#38 x- 实验类别成环也报 CA502；1.24：#38 CA301 补军事/财政同义词、CA704/709 文案改用客体 id；1.25：#38 新增 CA716（when 数字与 when_sort 反向）；1.26：#38 CA201 精确短重复不设长度豁免；1.27：#38 事件腿类型表 CA717（by/join/move/birth/destroy 等）
-CONTRACT_VERSION = "0.9"   # 与 world.schema.json 的 x-contract-version 一致（tests/test_docs.py 钉住）
+PROTOCOL_VERSION = "1.37"  # 1.37：when 接受有限数字（时间轴/纪年），双报声明按主体消费  # 1.36：快速通道授权只认仓库宪章（CONSTITUTION.md），卡片 x-fast-lane 不再放行  # 1.35：统一端点账本（endpoint_boundaries）并消除同刻 id 序对 CA703/CA714 的判定影响；1.34：1.4 econ 食物链——CA603 缺口/配置错误（warning/error）；1.33：CA721 实体卡未被事件引用  # 1.30：#40 F4 规范形 relations 与旧字段二选一  # 1.10：同刻未定序与断言解耦；1.11：from 腿语义 + certainty 导出；1.12：CA713 转让起点断裂；1.13：CA705 覆盖 destroy、CA708 查四腿、CA201 豁免限 archived；1.14：未定序不再吞掉断言对账；1.15：CA703 交出者来源、CA501 锚点 layer、CA708 端点施动者、CA712 类型门禁（#38）；1.16：CA703 的 create/birth 豁免只限第一笔转手（#42），端点事件死后 by 不再双报（#44）；1.17：显式 null 关系字段报 CA109（#43）、CA111 认契约历史拼法（#45）、CA103 拒收 datetime（#46）；1.18：#40 F1/F2/F3——规范形注解键按关系名校验、非事件卡 when/when_sort 报 CA109、坏 YAML 不制造假悬空引用；1.19：#49 CA504 闭包从全部条目建图、#50 扫描判据统一（扁平散文不误报、条目子目录不跳过）；1.20：#38 端点类 CA714（重复/顺序端点事件）；1.21：#38 元数据/自指/CA505 泄压阀；1.22：#38 状态门禁 CA715（canon 引用非 canon）；1.23：#38 x- 实验类别成环也报 CA502；1.24：#38 CA301 补军事/财政同义词、CA704/709 文案改用客体 id；1.25：#38 新增 CA716（when 数字与 when_sort 反向）；1.26：#38 CA201 精确短重复不设长度豁免；1.27：#38 事件腿类型表 CA717（by/join/move/birth/destroy 等）
+CONTRACT_VERSION = "0.10"  # 与 world.schema.json 的 x-contract-version 一致（tests/test_docs.py 钉住）
 
 # ---- 协议词表与阈值：唯一定义点在 judges/ca/vocab.py，文件头 import 转发 --------------
 # 词表名不许在本文件再绑定（tests/test_store.py 的「只有一份定义」锁）；
@@ -64,6 +65,9 @@ class Finding:
     level: str  # error | warning | info
     entry: str
     message: str
+    # 同一主体的判定键：双报消费只压「同一条规则 + 同一个 subject」的另一条。
+    # 没有主体语义的规则留 None，不会被跨主体全局压掉。
+    subject: str | None = None
 
     def __str__(self) -> str:
         return f"[{self.rule}] {self.level:7s} {self.entry}: {self.message}"
@@ -101,8 +105,10 @@ def ledger_report(root: Path, packs=()) -> int:
 
     apply_core_ca(
         core_ca, all_entries, index, issues, KNOWN_FIELDS,
-        lambda rule, level, rel, msg: findings.append(Finding(rule, level, rel, msg)),
+        lambda rule, level, rel, msg, subject=None:
+            findings.append(Finding(rule, level, rel, msg, subject)),
         dup_threshold=0.85)
+    apply_suppressions(findings, core_ca)
     n_entries = sum(1 for e in all_entries if not e.parse_error)
     print(f"{n_entries} 个条目 | {len(events)} 笔完整事件（有 when_sort 才进流水）")
     print("\n== 派生状态（结论断言 + 流水）==")
@@ -379,7 +385,8 @@ def _apply_core_ca(pack: Pack, all_entries, index, issues,
 
     apply_core_ca(
         pack, all_entries, index, issues, known_fields,
-        lambda rule, level, rel, msg: findings.append(Finding(rule, level, rel, msg)),
+        lambda rule, level, rel, msg, subject=None:
+            findings.append(Finding(rule, level, rel, msg, subject)),
         dup_threshold=dup_threshold)
 
 
@@ -418,6 +425,7 @@ def run(root: Path, dup_threshold: float, impact_ids: list[str],
     extension_packs = [p for p in packs
                        if not (isinstance(p, Pack) and p.name == "core-ca")]
     _apply_packs(extension_packs, index, findings, root)
+    apply_suppressions(findings, core_ca)
 
     if not impact_ids:
         reports = []

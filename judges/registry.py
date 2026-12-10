@@ -35,8 +35,8 @@ class RegistryError(ValueError):
 def verify_suppressions(pack: "Pack") -> None:
     """核对规则的双报声明：目标存在、双向一致、无自指、无环。
 
-    这里只验证元数据，不改调度：一条规则声明 ``suppresses`` 不会让被压的规则
-    停止发出 Finding。把声明变成行为是另一次判定变更，必须先有夹具再落地。
+    声明描述「同一主体上不要双报」；真正消费在 :func:`apply_suppressions`。
+    这里只验证元数据，不改 Finding 的输出。
     """
     rules = {rule.id: rule for rule in pack.rules}
     for rule in pack.rules:
@@ -79,6 +79,29 @@ def verify_suppressions(pack: "Pack") -> None:
     for rule_id in sorted(graph):
         if color[rule_id] == 0:
             visit(rule_id, [rule_id])
+
+
+def apply_suppressions(findings, pack: "Pack") -> None:
+    """消费双报声明：同一 ``subject`` 上，被压规则让位给已报的压制规则。
+
+    只按 ``(rule, subject)`` 匹配，不做全局规则压制。没有 subject 的 Finding
+    保持原样；这样 CA402 的 target、CA405 的 archived 条目、CA705/CA708 的
+    同一事件 ``by`` 腿才能各自对齐，不误伤别的条目或别的腿。
+    """
+    rules = {rule.id: rule for rule in pack.rules}
+    emitted = {(f.rule, f.subject) for f in findings if f.subject is not None}
+    kept = []
+    for finding in findings:
+        suppressed = False
+        rule = rules.get(finding.rule)
+        if rule is not None and finding.subject is not None:
+            for other in rule.suppressed_by:
+                if (other, finding.subject) in emitted:
+                    suppressed = True
+                    break
+        if not suppressed:
+            kept.append(finding)
+    findings[:] = kept
 
 
 class PackImportError(RegistryError):
