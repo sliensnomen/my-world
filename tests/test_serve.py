@@ -532,15 +532,44 @@ def check_导出透出事件字段与派生状态():
     assert jon["member_of"] == ["night-watch-order"], f"member_of 没透出：{jon}"
 
 
+def check_时间轴接口_按when_sort排序且不丢未定序():
+    """时间轴只读投影：有 when_sort 的按 (序号, id) 排，没有的单独进 unsorted。
+
+    用户拍板的是「不替作者猜先后」：数字 when 可以当纪年显示，但不能拿它补排序。
+    """
+    base = server_for(ROOT / "tests" / "world-ledger")
+    code, body, _headers = get(f"{base}/api/timeline")
+    assert code == 200, f"/api/timeline 返回 {code}"
+    data = json.loads(body)
+    ids = [e["id"] for e in data["events"]]
+    want = ["ev-bob-born", "ev-rock-founded", "ev-blade-forged",
+            "ev-blade-to-anna", "ev-command-granted", "ev-blade-in-keep",
+            "ev-host-marches", "ev-old-lord-dies", "ev-keep-burned"]
+    assert ids == want, f"时间轴顺序不对：{ids} != {want}"
+    assert data["unsorted"] == [], "world-ledger 不该有未定序事件"
+    assert set(data["events"][0]) == set(canonlint.TIMELINE_EVENT_FIELDS), \
+        f"时间轴字段不对：{sorted(data['events'][0])}"
+
+    base = server_for(WORLD)
+    code, body, _headers = get(f"{base}/api/timeline")
+    assert code == 200, f"/api/timeline 返回 {code}"
+    data = json.loads(body)
+    assert data["events"] == [], "world-arrakis 的事件都没有 when_sort，不该被硬排序"
+    got = [e["id"] for e in data["unsorted"]]
+    assert got == sorted(got), f"未定序事件没有稳定排序：{got}"
+    assert len(got) == 7, f"未定序事件丢了：{got}"
+
+
 def check_只读界面被伺候且指向数据源():
     """web/index.html（人机交互 Phase 1）：只读界面真实存在、从 /api/world 取数。
 
-    三个视图（台账/审计/流水）的关键字样都在；界面不引构建链（没有 <script src= 外链框架）。
+    六个视图（时间轴/台账/审计/流水/工单/记账）的关键字样都在；界面不引构建链。
     """
     page = ROOT / "web" / "index.html"
     assert page.is_file(), "web/index.html 不存在"
     text = page.read_text(encoding="utf-8")
-    for marker in ("/api/world", "台账", "审计", "流水", "派生状态", "certainty", "未定序"):
+    for marker in ("/api/world", "/api/timeline", "时间轴", "renderTimeline",
+                   "台账", "审计", "流水", "派生状态", "certainty", "未定序"):
         assert marker in text, f"web/index.html 少了 {marker!r}"
     fallback_match = re.search(r"const REQUIRED_FALLBACK = (\{.*\});", text)
     assert fallback_match, "web/index.html 缺少可解析的 REQUIRED_FALLBACK"
@@ -1011,6 +1040,7 @@ CHECKS = [
     ("文档里的 JSON 样例与真实导出一致", check_文档里的_JSON_样例与真实导出一致),
     ("字段说明覆盖真实导出的每个字段", check_字段说明覆盖真实导出的每个字段),
     ("导出透出事件字段与派生状态（B6）", check_导出透出事件字段与派生状态),
+    ("时间轴接口按 when_sort 排序且不丢未定序", check_时间轴接口_按when_sort排序且不丢未定序),
     ("只读界面被伺候且指向数据源（Phase 1）", check_只读界面被伺候且指向数据源),
     ("可写模式的写入与审计回滚（Phase 2）", check_可写模式的写入与审计回滚),
     ("治理端点的升格降级与回滚（Phase 3）", check_治理端点的升格降级与回滚),

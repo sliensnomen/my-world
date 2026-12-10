@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 from dataclasses import dataclass
@@ -164,6 +165,10 @@ def ledger_report(root: Path, packs=()) -> int:
 
 EXPORT_EXCERPT_CHARS = 200  # 与 CA104 的 MIN_BODY_CHARS 同一个量级：够看开头，不当正文用
 LEVEL_ORDER = {"error": 0, "warning": 1, "info": 2}
+TIMELINE_EVENT_FIELDS = (
+    "id", "path", "title", "when", "when_sort", "event_kind", "status",
+    "by", "to", "object", "from", "result", "body_excerpt",
+)
 
 
 def _entry_export(e: Entry) -> dict:
@@ -233,6 +238,33 @@ def _json_safe(value):
     if isinstance(value, (list, tuple)):
         return [_json_safe(v) for v in value]
     return value
+
+
+def _finite_number(value) -> bool:
+    """时间轴只把有限的 int/float 当序号；bool 是 int 的子类，必须排除。"""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def timeline_from_export(entries: list[dict]) -> dict:
+    """从导出条目里取事件时间轴，不改判定、不改退出码。
+
+    `when_sort` 是作者给的先后序号，不是年代刻度：按 `(when_sort, id)` 排序，
+    没有有限 `when_sort` 的事件进 `unsorted`，不拿数字 `when` 猜先后。
+    解析失败的卡不进轴（它连事件字段都不一定读得出来），但仍留在审计里。
+    """
+    events, unsorted = [], []
+    for entry in entries:
+        if entry.get("type") != "event" or entry.get("parse_error"):
+            continue
+        item = {key: entry.get(key) for key in TIMELINE_EVENT_FIELDS}
+        if _finite_number(item.get("when_sort")):
+            events.append(item)
+        else:
+            unsorted.append(item)
+    events.sort(key=lambda item: (item["when_sort"], item["id"] or ""))
+    unsorted.sort(key=lambda item: (item["id"] or "", item["path"] or ""))
+    return {"events": events, "unsorted": unsorted}
 
 
 def build_export(all_entries: list[Entry], findings: list[Finding],
