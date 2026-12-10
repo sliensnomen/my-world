@@ -74,7 +74,7 @@
 <header>
   <h1>世界仓库</h1>
   <span class="meta" id="meta">加载中…</span>
-  <button class="git-chip" id="git-chip" title="版本管理">Git 加载中…</button>
+  <button class="git-chip" id="git-chip" title="版本管理">版本库加载中…</button>
   <nav>
     <button data-view="timeline">时间轴</button>
     <button data-view="entries" class="active">台账</button>
@@ -371,7 +371,7 @@ function renderEventForm() {
       const c = WORLD.counts;
       $("#meta").textContent = `${c.entries} 条目 | ${c.errors} 错误 | ${c.warnings} 警告 | 协议 ${WORLD.protocol_version} / 契约 ${WORLD.contract_version}`;
     } else {
-      $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("HTTP " + res.status))}</span>`;
+      $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("请求失败（" + res.status + "）"))}</span>`;
       $("#f-findings").innerHTML = (data.findings || []).map(f =>
         `<p><span class="badge ${f.level}">${f.rule}</span> ${esc(f.message)}</p>`).join("");
     }
@@ -429,7 +429,7 @@ function renderTickets() {
         renderTickets();
         $("#f-msg").innerHTML = `<span style="color:var(--green)">已更新 ${esc(payload.id)}</span>`;
       } else {
-        $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("HTTP " + res.status))}</span>` +
+        $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("请求失败（" + res.status + "）"))}</span>` +
           (data.findings || []).map(f => `<p><span class="badge ${f.level}">${f.rule}</span> ${esc(f.message)}</p>`).join("");
       }
     }));
@@ -439,12 +439,12 @@ function updateGitChip() {
   const el = $("#git-chip");
   if (!el) return;
   if (!GIT || !GIT.repo) {
-    el.textContent = "Git 未初始化";
+    el.textContent = "尚未初始化版本库";
     el.classList.remove("dirty");
-    el.title = "这个世界还不是 Git 仓库";
+    el.title = "这个世界还没有版本库";
     return;
   }
-  const branch = GIT.branch || (GIT.detached ? "detached" : "未知分支");
+  const branch = GIT.branch || (GIT.detached ? "未在分支上" : "未知分支");
   el.textContent = branch + (GIT.dirty ? ` · ${GIT.dirty_count} 处未提交` : " · 干净");
   el.classList.toggle("dirty", !!GIT.dirty);
   el.title = "点开版本页：提交、分支、历史";
@@ -496,22 +496,22 @@ function drawGit() {
   const main = $("#main");
   if (!GIT || !GIT.repo) {
     main.innerHTML = `<h2>版本</h2>
-      <div class="empty">这个世界还不是 Git 仓库，网页没法看历史、提交或分支。<br>
+      <div class="empty">这个世界还没有版本库，网页没法看历史、提交或分支。<br>
       在终端里初始化一次，再刷新：<pre>cd &lt;世界目录&gt;
 git init
 git add -A
 git commit -m "初始世界"</pre>
-      Git 管的是世界目录里的 Markdown；draft → canon 仍走 PR/CI，不在网页里伪造评审。</div>`;
+      版本库管的是世界目录里的 Markdown；草稿升定稿仍走合并请求和持续集成，不在网页里伪造评审。</div>`;
     return;
   }
   const writable = !!(HEALTH && HEALTH.writable);
   const changes = GIT.changes || [];
   const commits = (GIT_LOG && GIT_LOG.commits) || [];
   const branches = (GIT_BRANCHES && GIT_BRANCHES.branches) || [];
-  const branch = GIT.branch || (GIT.detached ? "detached HEAD" : "（未知）");
+  const branch = GIT.branch || (GIT.detached ? "未在分支上" : "（未知）");
   let html = `<h2>版本</h2>
-    <p class="muted">当前分支 <code>${esc(branch)}</code> · HEAD <code>${esc(GIT.head || "（还没有提交）")}</code>
-    · 本地 Git，不自动 push；升格仍走 PR/CI。</p>`;
+    <p class="muted">当前分支 <code>${esc(branch)}</code> · 最新提交 <code>${esc(GIT.head || "（还没有提交）")}</code>
+    · 只写本地版本库，不自动推送；升格仍走合并请求和持续集成。</p>`;
   if (!writable) {
     html += `<p class="muted">只读模式：启动 <code>serve.py --writable</code> 后才能提交、建分支、切分支。</p>`;
   }
@@ -538,7 +538,7 @@ git commit -m "初始世界"</pre>
   html += `</section>`;
 
   html += `<section class="git-box"><h3>分支 <span class="muted">${branches.length}</span></h3>`;
-  html += `<table class="git-table"><tr><th></th><th>分支</th><th>HEAD</th><th></th></tr>`;
+  html += `<table class="git-table"><tr><th></th><th>分支</th><th>最新提交</th><th></th></tr>`;
   for (const b of branches) {
     const disabled = !writable || b.current || GIT.dirty;
     html += `<tr><td>${b.current ? "●" : ""}</td><td><code>${esc(b.name)}</code></td>
@@ -559,14 +559,19 @@ git commit -m "初始世界"</pre>
     html += `<p class="muted">还没有提交。</p>`;
   } else {
     for (const c of commits) {
+      const date = String(c.date || "").replace("T", " ").replace(/[+-]\d\d:\d\d$/, "");
+      const refs = String(c.refs || "")
+        .replace(/\bHEAD -> /g, "最新提交 → ")
+        .replace(/\bHEAD\b/g, "最新提交")
+        .replace(/\btag: /g, "标签：");
       html += `<div class="git-log-item" data-commit="${esc(c.hash)}">
         <span class="hash">${esc(c.short)}</span><b>${esc(c.subject)}</b>
-        <div class="muted">${esc(c.author)} · ${esc(c.date)}${c.refs ? " · " + esc(c.refs) : ""}</div>
+        <div class="muted">${esc(c.author)} · ${esc(date)}${refs ? " · " + esc(refs) : ""}</div>
       </div>`;
     }
   }
   html += `</section>
-    <section class="git-box"><h3>Diff</h3><div id="git-diff" class="muted">点上面任意一次提交看改动。</div></section>`;
+    <section class="git-box"><h3>改动对比</h3><div id="git-diff" class="muted">点上面任意一次提交看改动。</div></section>`;
   main.innerHTML = html;
 
   if (changes.length) {
@@ -589,7 +594,7 @@ git commit -m "初始世界"</pre>
       setGitMsg(`已提交 ${data.commit ? data.commit.short : ""}`, true);
     } else {
       commitBtn.disabled = false;
-      setGitMsg(data.error || ("HTTP " + res.status), false);
+      setGitMsg(data.error || ("请求失败（" + res.status + "）"), false);
     }
   });
   document.querySelectorAll("[data-branch]").forEach(btn => btn.addEventListener("click", async () => {
@@ -600,7 +605,7 @@ git commit -m "初始世界"</pre>
       await loadGitData();
       drawGit();
       setGitMsg(`已切到 ${btn.dataset.branch}`, true);
-    } else setGitMsg(data.error || ("HTTP " + res.status), false);
+    } else setGitMsg(data.error || ("请求失败（" + res.status + "）"), false);
   }));
   const createBtn = $("#git-create");
   if (createBtn) createBtn.addEventListener("click", async () => {
@@ -619,7 +624,7 @@ git commit -m "初始世界"</pre>
       setGitMsg(`已建分支 ${name}`, true);
     } else {
       createBtn.disabled = false;
-      setGitMsg(data.error || ("HTTP " + res.status), false);
+      setGitMsg(data.error || ("请求失败（" + res.status + "）"), false);
     }
   });
   document.querySelectorAll("[data-commit]").forEach(item => item.addEventListener("click", async () => {
@@ -627,7 +632,7 @@ git commit -m "初始世界"</pre>
     box.textContent = "加载中…";
     const res = await fetch(`/api/git/diff?commit=${encodeURIComponent(item.dataset.commit)}`);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) { box.textContent = data.error || ("HTTP " + res.status); return; }
+    if (!res.ok) { box.textContent = data.error || ("请求失败（" + res.status + "）"); return; }
     box.innerHTML = `<div class="muted">${esc(data.commit || "")}</div><pre class="diff">${esc(data.diff || "")}</pre>`;
   }));
 }
