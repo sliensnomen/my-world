@@ -12,12 +12,17 @@
     GET /api/entry/<id>    单个条目 + 跟它相关的边（进的和出的）
     GET /api/raw/<path>    世界目录里的原始文件（只读，给"看原文"用）
     GET /web/...           ./web 目录下的静态文件（前端可以放这儿，同源，省掉 CORS）
+    GET /api/git/...        世界仓库的 Git 状态/历史/分支/diff（只读）
     POST /api/entry        写一张卡（仅 --writable；写完即审，红则回滚）
     POST /api/event        记一笔账（仅 --writable；同上）
     POST /api/status       升格/降级（仅 --writable；同上）
+    POST /api/git/commit   提交选中文件（仅 --writable；本地 commit，不 push）
+    POST /api/git/branch   建分支并切过去（仅 --writable）
+    POST /api/git/checkout 切分支（仅 --writable）
 
 规矩
-    · 默认只读：任何非 GET/HEAD 一律 405；`--writable` 只开上面三条 POST。
+    · 默认只读：任何非 GET/HEAD 一律 405；`--writable` 只开写卡、记账、升格
+      和网页 Git 的 commit/branch/checkout。
     · 写请求只收同源页面发来的 `application/json`：跨源写（含表单式 simple POST）
       一律拒绝。默认只靠「同源」；`--token` 再加一道 Bearer 凭据，`--write-log`
       把每次写的结果记成 JSONL（只记结果，不记 token/请求体）。
@@ -37,13 +42,14 @@ import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import canonlint  # noqa: E402  （同一个目录里的参考实现）
+import gitweb  # noqa: E402  （网页的 Git 读/写服务）
 
 from store.contract import contract_status as _contract_status  # noqa: E402
 
@@ -63,7 +69,8 @@ def contract_headers(status: dict | None = None) -> dict:
 
 WEB_DIR = HERE / "web"
 ROUTES = ["/", "/api/health", "/api/world", "/api/timeline", "/api/entry/<id>",
-          "/api/raw/<path>", "/web/..."]
+          "/api/raw/<path>", "/api/git/status", "/api/git/log",
+          "/api/git/diff", "/api/git/branches", "/web/..."]
 _MAX_BODY = 1 << 20  # 写请求体上限：一张卡的 frontmatter 再大也用不到 1 MiB
 
 _CTYPES = {
@@ -215,6 +222,8 @@ class Handler(BaseHTTPRequestHandler):
             # 时间轴是导出条目的只读投影：不新增判定，也不改 /api/world 的字段合同。
             return self._json(200, canonlint.timeline_from_export(
                 self._export()["entries"]))
+        if path.startswith("/api/git/"):
+            return self._git_get(path)
         if path.startswith("/api/entry/"):
             return self._entry(path[len("/api/entry/"):])
         if path.startswith("/api/raw/"):
@@ -297,7 +306,9 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(urlparse(self.path).path)
         self._req_id = None  # keep-alive 会复用 handler 实例，别把上一笔的 id 记进日志
         action = {"/api/entry": "entry", "/api/event": "event",
-                  "/api/status": "status"}.get(path)
+                  "/api/status": "status", "/api/git/commit": "git_commit",
+                  "/api/git/branch": "git_branch",
+                  "/api/git/checkout": "git_checkout"}.get(path)
         if action is None and path.startswith("/api/entry/"):
             action = "update"
         action = action or "unknown"
@@ -326,6 +337,8 @@ class Handler(BaseHTTPRequestHandler):
         self._req_id = data.get("id") if isinstance(data.get("id"), str) else None
         if self._req_id is None and path.startswith("/api/entry/"):
             self._req_id = path[len("/api/entry/"):] or None
+        if path.startswith("/api/git/"):
+            return self._post_git(path, data, action)
         if self._is_unified():
             disabled = self._export().get("rules_disabled") or []
             if disabled and not getattr(self.server, "wgp_accept_disabled_rules", False):
@@ -359,6 +372,55 @@ class Handler(BaseHTTPRequestHandler):
                 return self._finish(action, 500, {
                     "error": f"服务器内部错误（{type(e).__name__}）"})
             raise
+
+    def _git_get(self, path: str) -> None:
+        query = urlparse(self.path).query
+        try:
+            q = parse_qs(query)
+            if path == "/api/git/status":
+                return self._json(200, gitweb.status(self.server.wgp_root))
+            if path == "/api/git/log":
+                try:
+                    limit = int((q.get("limit") or ["30"])[0])
+                except ValueError:
+                    limit = 30
+                return self._json(200, gitweb.log(self.server.wgp_root, limit))
+            if path == "/api/git/branches":
+                return self._json(200, gitweb.branches(self.server.wgp_root))
+            if path == "/api/git/diff":
+                commit = (q.get("commit") or [None])[0]
+                rel = (q.get("path") or [None])[0]
+                return self._json(200, gitweb.diff(self.server.wgp_root, commit, rel))
+            return self._json(404, {"error": f"没有这个路由: {path}", "routes": ROUTES})
+        except gitweb.GitError as exc:
+            return self._json(exc.status, {"code": exc.code, "error": str(exc)})
+
+    def _post_git(self, path: str, data: dict, action: str) -> None:
+        """Git 写入口：只在 --writable 下到得了这里；不走世界事务/审计回滚。"""
+        try:
+            with self.server.wgp_write_lock:
+                if path == "/api/git/commit":
+                    paths = data["paths"] if "paths" in data else None
+                    if paths is not None and not isinstance(paths, list):
+                        return self._finish(action, 400, {
+                            "code": "bad_paths", "error": "paths 必须是路径列表"})
+                    result = gitweb.commit(self.server.wgp_root, data.get("message"), paths)
+                elif path == "/api/git/branch":
+                    result = gitweb.create_branch(self.server.wgp_root, data.get("name"),
+                                                  bool(data.get("checkout", True)))
+                elif path == "/api/git/checkout":
+                    result = gitweb.checkout(self.server.wgp_root, data.get("name"))
+                else:
+                    return self._finish(action, 404, {
+                        "error": f"没有这个路由: {path}", "routes": ROUTES})
+            return self._finish(action, 200, result)
+        except gitweb.GitError as exc:
+            return self._finish(action, exc.status, {
+                "code": exc.code, "error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 —— HTTP 边界：别让 Git 异常断连
+            self.log_error("Git 写请求内部错误：%s: %s", type(exc).__name__, exc)
+            return self._finish(action, 500, {
+                "error": f"服务器内部错误（{type(exc).__name__}）"})
 
     def _same_origin(self, origin: str) -> bool:
         """写请求只认同源 Origin：netloc 与 Host 一致（scheme 只认 http/https）。

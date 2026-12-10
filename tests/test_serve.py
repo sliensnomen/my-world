@@ -563,13 +563,14 @@ def check_时间轴接口_按when_sort排序且不丢未定序():
 def check_只读界面被伺候且指向数据源():
     """web/index.html（人机交互 Phase 1）：只读界面真实存在、从 /api/world 取数。
 
-    六个视图（时间轴/台账/审计/流水/工单/记账）的关键字样都在；界面不引构建链。
+    七个视图（时间轴/台账/审计/流水/工单/版本/记账）的关键字样都在；界面不引构建链。
     """
     page = ROOT / "web" / "index.html"
     assert page.is_file(), "web/index.html 不存在"
     text = page.read_text(encoding="utf-8")
     for marker in ("/api/world", "/api/timeline", "时间轴", "renderTimeline",
-                   "台账", "审计", "流水", "派生状态", "certainty", "未定序"):
+                   "台账", "审计", "流水", "派生状态", "certainty", "未定序",
+                   "版本", "提交选中", "/api/git/status"):
         assert marker in text, f"web/index.html 少了 {marker!r}"
     fallback_match = re.search(r"const REQUIRED_FALLBACK = (\{.*\});", text)
     assert fallback_match, "web/index.html 缺少可解析的 REQUIRED_FALLBACK"
@@ -1017,6 +1018,97 @@ def check_写审计日志():
         assert "CA401" in bad[-1].get("rules", []), f"回滚日志没记规则：{bad[-1]}"
 
 
+def _git(world: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(world), *args], capture_output=True, text=True,
+                       timeout=30)
+    assert r.returncode == 0, f"git {' '.join(args)} 失败：{r.stderr}"
+    return r.stdout
+
+
+def check_网页_git_状态提交分支与安全边界():
+    """版本页的读/写接口：状态、历史、diff、按文件提交、建/切分支、拒绝越界。"""
+    if not shutil.which("git"):
+        return "没装 git"
+    with tempfile.TemporaryDirectory() as tmp:
+        world = Path(tmp) / "world"
+        shutil.copytree(WORLD, world)
+        _git(world, "init", "-q")
+        _git(world, "config", "user.name", "Test")
+        _git(world, "config", "user.email", "test@example.com")
+        _git(world, "add", "-A")
+        _git(world, "commit", "-qm", "init")
+        base = server_for(world, writable=True)
+
+        code, body, _ = get(base + "/api/git/status")
+        assert code == 200, f"git status 返回 {code}"
+        st = json.loads(body)
+        assert st["repo"] and not st["dirty"] and st["head"], f"初始状态不对：{st}"
+        branch = st["branch"]
+
+        # 重命名解析：-z 的字段顺序是 `XY 新路径\0旧路径`
+        _git(world, "mv", "entries/fremen.md", "entries/fremen-renamed.md")
+        code, body, _ = get(base + "/api/git/status")
+        change = json.loads(body)["changes"][0]
+        assert change["path"] == "entries/fremen-renamed.md", change
+        assert change["orig_path"] == "entries/fremen.md", change
+        _git(world, "mv", "entries/fremen-renamed.md", "entries/fremen.md")
+
+        code, body, _ = get(base + "/api/git/log")
+        commits = json.loads(body)["commits"]
+        assert code == 200 and len(commits) == 1 and commits[0]["subject"] == "init", commits
+        code, body, _ = get(base + "/api/git/branches")
+        br = json.loads(body)
+        assert br["current"] == branch and br["branches"][0]["name"] == branch, br
+
+        # 改两个文件，只提交一个：另一个必须留在工作区（A/A 的“可取消部分文件”）
+        one = world / "entries" / "arrakis.md"
+        two = world / "entries" / "fremen.md"
+        one.write_text(one.read_text(encoding="utf-8") + "\n<!-- one -->\n", encoding="utf-8")
+        two.write_text(two.read_text(encoding="utf-8") + "\n<!-- two -->\n", encoding="utf-8")
+        code, body, _ = get(base + "/api/git/status")
+        st = json.loads(body)
+        assert st["dirty_count"] == 2, st
+        code, body, _ = post(base + "/api/git/commit",
+                             {"message": "只提交 arrakis", "paths": ["entries/arrakis.md"]})
+        assert code == 200, f"提交失败：{code} {body[:200]}"
+        assert json.loads(body)["status"]["dirty_count"] == 1, body
+        code, body, _ = get(base + "/api/git/log")
+        assert json.loads(body)["commits"][0]["subject"] == "只提交 arrakis", body
+
+        code, body, _ = get(base + "/api/git/diff?commit=" + commits[0]["hash"][:8])
+        assert code == 200 and "arrakis.md" in json.loads(body)["diff"], body[:300]
+
+        # 脏工作区不能切分支；提交后可以建/切
+        code, body, _ = post(base + "/api/git/branch", {"name": "feat/test"})
+        assert code == 409 and json.loads(body)["code"] == "working_tree_dirty", body
+        code, body, _ = post(base + "/api/git/commit", {"message": "收尾"})
+        assert code == 200, body
+        code, body, _ = post(base + "/api/git/branch", {"name": "feat/test"})
+        assert code == 200 and json.loads(body)["status"]["branch"] == "feat/test", body
+        code, body, _ = post(base + "/api/git/checkout", {"name": branch})
+        assert code == 200 and json.loads(body)["status"]["branch"] == branch, body
+
+        # 越界与非法参数
+        code, body, _ = post(base + "/api/git/branch", {"name": "../escape"})
+        assert code == 400 and json.loads(body)["code"] == "bad_branch", body
+        code, body, _ = post(base + "/api/git/commit",
+                             {"message": "越界", "paths": ["../outside.md"]})
+        assert code == 400 and json.loads(body)["code"] == "bad_path", body
+
+        # 只读模式不开放 Git 写
+        ro = server_for(world, writable=False)
+        code, body, _ = post(ro + "/api/git/commit", {"message": "x"})
+        assert code == 405, f"只读模式应该 405，实际 {code} {body[:200]}"
+
+        # 不是 Git 仓库时状态可读、写入口说清原因
+        nope = server_for(WORLD)
+        code, body, _ = get(nope + "/api/git/status")
+        assert code == 200 and json.loads(body)["repo"] is False, body
+        code, body, _ = post(server_for(WORLD, writable=True) + "/api/git/commit",
+                             {"message": "x"})
+        assert code == 409 and json.loads(body)["code"] == "not_a_repo", body
+
+
 CHECKS = [
     ("接口给的数据 = CLI 导出的数据", check_world_同_CLI_导出),
     ("两次请求一致，且不漏绝对路径", check_两次请求一致_且没有绝对路径),
@@ -1041,6 +1133,7 @@ CHECKS = [
     ("字段说明覆盖真实导出的每个字段", check_字段说明覆盖真实导出的每个字段),
     ("导出透出事件字段与派生状态（B6）", check_导出透出事件字段与派生状态),
     ("时间轴接口按 when_sort 排序且不丢未定序", check_时间轴接口_按when_sort排序且不丢未定序),
+    ("网页 Git 状态/提交/分支与安全边界", check_网页_git_状态提交分支与安全边界),
     ("只读界面被伺候且指向数据源（Phase 1）", check_只读界面被伺候且指向数据源),
     ("可写模式的写入与审计回滚（Phase 2）", check_可写模式的写入与审计回滚),
     ("治理端点的升格降级与回滚（Phase 3）", check_治理端点的升格降级与回滚),

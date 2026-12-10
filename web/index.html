@@ -35,6 +35,24 @@
   .filters a { color: #1a5fa8; cursor: pointer; margin-right: 8px; text-decoration: none; }
   .filters a.active { font-weight: bold; }
   .muted { color: var(--gray); }
+  .git-chip { font-size: 12px; border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 2px 10px; color: var(--gray); cursor: pointer; }
+  .git-chip.dirty { border-color: #e0b4ae; background: #fbe4e2; color: var(--red); }
+  .git-box { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; margin: 12px 0; }
+  .git-box h3 { margin: 0 0 8px; font-size: 15px; }
+  .git-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .git-actions input[type=text] { flex: 1; min-width: 180px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 4px; font-size: 14px; }
+  .git-actions button { border: 1px solid var(--line); background: #fff; padding: 5px 12px; border-radius: 4px; cursor: pointer; font-size: 14px; }
+  .git-actions button.primary { background: #333; color: #fff; border-color: #333; }
+  .git-actions button:disabled { opacity: .45; cursor: not-allowed; }
+  .git-msg { font-size: 13px; min-height: 18px; margin-top: 6px; }
+  .git-msg.ok { color: var(--green); }
+  .git-msg.err { color: var(--red); }
+  .git-table td:first-child { width: 28px; }
+  .git-table code { font-size: 12px; }
+  .git-log-item { padding: 6px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .git-log-item:hover { background: #f7f7f7; }
+  .git-log-item .hash { font-family: monospace; color: var(--gray); margin-right: 8px; }
+  pre.diff { max-height: 460px; overflow: auto; }
   .empty { color: var(--gray); padding: 24px; text-align: center; }
   .timeline { position: relative; margin: 8px 0 24px 140px; padding-left: 22px; border-left: 2px solid var(--line); }
   .timeline.unsorted { border-left-style: dashed; }
@@ -56,18 +74,21 @@
 <header>
   <h1>世界仓库</h1>
   <span class="meta" id="meta">加载中…</span>
+  <button class="git-chip" id="git-chip" title="版本管理">Git 加载中…</button>
   <nav>
     <button data-view="timeline">时间轴</button>
     <button data-view="entries" class="active">台账</button>
     <button data-view="findings">审计</button>
     <button data-view="ledger">流水</button>
     <button data-view="tickets">工单</button>
+    <button data-view="git">版本</button>
     <button data-view="event" id="nav-event" hidden>记账</button>
   </nav>
 </header>
 <main id="main"></main>
 <script>
 let WORLD = null, HEALTH = null, TIMELINE = null;
+let GIT = null, GIT_LOG = null, GIT_BRANCHES = null, CURRENT_VIEW = "entries";
 const REQUIRED_FALLBACK = {"transfer":["by","to","object"],"custody":["by","to","object"],"grant":["by","to","object"],"move":["object","to"],"create":["object"],"destroy":["object"],"birth":["object"],"death":["object"],"join":["by","to"],"leave":["by","from"],"transform":["object","result"],"modify":["object"]};
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -93,12 +114,15 @@ async function postJSON(path, payload) {
 }
 
 async function boot() {
-  const [worldRes, timelineRes] = await Promise.all([
-    fetch("/api/world"), fetch("/api/timeline")]);
+  const [worldRes, timelineRes, gitRes] = await Promise.all([
+    fetch("/api/world"), fetch("/api/timeline"),
+    fetch("/api/git/status").then(r => r.ok ? r.json() : null).catch(() => null)]);
   WORLD = await worldRes.json();
   TIMELINE = timelineRes.ok ? await timelineRes.json() : {events: [], unsorted: []};
+  GIT = gitRes;
   try { HEALTH = await (await fetch("/api/health")).json(); } catch (e) { HEALTH = null; }
   if (HEALTH && HEALTH.writable) $("#nav-event").hidden = false;
+  updateGitChip();
   const c = WORLD.counts;
   $("#meta").textContent =
     `${c.entries} 条目 | ${c.errors} 错误 | ${c.warnings} 警告 | 协议 ${WORLD.protocol_version} / 契约 ${WORLD.contract_version}`;
@@ -108,8 +132,16 @@ async function boot() {
       b.classList.add("active");
       render(b.dataset.view);
     }));
+  $("#git-chip").addEventListener("click", () => {
+    document.querySelectorAll("nav button").forEach(x => x.classList.remove("active"));
+    const b = document.querySelector('nav button[data-view="git"]');
+    if (b) b.classList.add("active");
+    render("git");
+  });
   const hasTimeline = (TIMELINE.events || []).length || (TIMELINE.unsorted || []).length;
-  const initial = hasTimeline ? "timeline" : "entries";
+  const hashView = location.hash.slice(1);
+  const valid = [...document.querySelectorAll("nav button")].map(b => b.dataset.view);
+  const initial = valid.includes(hashView) ? hashView : (hasTimeline ? "timeline" : "entries");
   document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
   const first = document.querySelector(`nav button[data-view="${initial}"]`);
   if (first) first.classList.add("active");
@@ -403,12 +435,211 @@ function renderTickets() {
     }));
 }
 
+function updateGitChip() {
+  const el = $("#git-chip");
+  if (!el) return;
+  if (!GIT || !GIT.repo) {
+    el.textContent = "Git 未初始化";
+    el.classList.remove("dirty");
+    el.title = "这个世界还不是 Git 仓库";
+    return;
+  }
+  const branch = GIT.branch || (GIT.detached ? "detached" : "未知分支");
+  el.textContent = branch + (GIT.dirty ? ` · ${GIT.dirty_count} 处未提交` : " · 干净");
+  el.classList.toggle("dirty", !!GIT.dirty);
+  el.title = "点开版本页：提交、分支、历史";
+}
+
+function changeLabel(c) {
+  if (c.untracked) return "新增";
+  const m = {M: "修改", A: "新增", D: "删除", R: "重命名", C: "复制", U: "冲突"};
+  return m[(c.status || "").trim()[0]] || "改动";
+}
+
+function setGitMsg(text, ok) {
+  const el = $("#git-msg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "git-msg " + (ok ? "ok" : "err");
+}
+
+async function loadGitData() {
+  const [s, l, b] = await Promise.all([
+    fetch("/api/git/status"),
+    fetch("/api/git/log?limit=30"),
+    fetch("/api/git/branches")]);
+  if (s.ok) GIT = await s.json();
+  GIT_LOG = l.ok ? await l.json() : {repo: !!(GIT && GIT.repo), commits: []};
+  GIT_BRANCHES = b.ok ? await b.json() : {current: GIT && GIT.branch, branches: []};
+  updateGitChip();
+}
+
+async function reloadWorld() {
+  const [w, t] = await Promise.all([fetch("/api/world"), fetch("/api/timeline")]);
+  WORLD = await w.json();
+  TIMELINE = t.ok ? await t.json() : {events: [], unsorted: []};
+  const c = WORLD.counts;
+  $("#meta").textContent =
+    `${c.entries} 条目 | ${c.errors} 错误 | ${c.warnings} 警告 | 协议 ${WORLD.protocol_version} / 契约 ${WORLD.contract_version}`;
+}
+
+async function renderGit() {
+  CURRENT_VIEW = "git";
+  if (!GIT) {
+    try { GIT = await (await fetch("/api/git/status")).json(); } catch (e) { GIT = null; }
+  }
+  if (GIT && GIT.repo) await loadGitData();
+  drawGit();
+}
+
+function drawGit() {
+  const main = $("#main");
+  if (!GIT || !GIT.repo) {
+    main.innerHTML = `<h2>版本</h2>
+      <div class="empty">这个世界还不是 Git 仓库，网页没法看历史、提交或分支。<br>
+      在终端里初始化一次，再刷新：<pre>cd &lt;世界目录&gt;
+git init
+git add -A
+git commit -m "初始世界"</pre>
+      Git 管的是世界目录里的 Markdown；draft → canon 仍走 PR/CI，不在网页里伪造评审。</div>`;
+    return;
+  }
+  const writable = !!(HEALTH && HEALTH.writable);
+  const changes = GIT.changes || [];
+  const commits = (GIT_LOG && GIT_LOG.commits) || [];
+  const branches = (GIT_BRANCHES && GIT_BRANCHES.branches) || [];
+  const branch = GIT.branch || (GIT.detached ? "detached HEAD" : "（未知）");
+  let html = `<h2>版本</h2>
+    <p class="muted">当前分支 <code>${esc(branch)}</code> · HEAD <code>${esc(GIT.head || "（还没有提交）")}</code>
+    · 本地 Git，不自动 push；升格仍走 PR/CI。</p>`;
+  if (!writable) {
+    html += `<p class="muted">只读模式：启动 <code>serve.py --writable</code> 后才能提交、建分支、切分支。</p>`;
+  }
+
+  html += `<section class="git-box"><h3>未提交改动 <span class="muted">${changes.length} 处</span></h3>`;
+  if (!changes.length) {
+    html += `<p class="muted">工作区干净。</p>`;
+  } else {
+    html += `<table class="git-table"><tr><th><input type="checkbox" id="git-all" checked title="全选"></th>
+      <th>文件</th><th>状态</th></tr>`;
+    for (const c of changes) {
+      const label = changeLabel(c);
+      html += `<tr><td><input type="checkbox" class="git-file" value="${esc(c.path)}" checked></td>
+        <td><code>${esc(c.path)}</code>${c.orig_path ? `<br><span class="muted">原 ${esc(c.orig_path)}</span>` : ""}</td>
+        <td><span class="badge warning">${esc(label)}</span></td></tr>`;
+    }
+    html += `</table>
+      <div class="git-actions">
+        <input type="text" id="git-message" maxlength="500" placeholder="这次改了什么（提交说明，必填）">
+        <button class="primary" id="git-commit" ${writable ? "" : "disabled"}>提交选中</button>
+      </div>
+      <div class="git-msg" id="git-msg"></div>`;
+  }
+  html += `</section>`;
+
+  html += `<section class="git-box"><h3>分支 <span class="muted">${branches.length}</span></h3>`;
+  html += `<table class="git-table"><tr><th></th><th>分支</th><th>HEAD</th><th></th></tr>`;
+  for (const b of branches) {
+    const disabled = !writable || b.current || GIT.dirty;
+    html += `<tr><td>${b.current ? "●" : ""}</td><td><code>${esc(b.name)}</code></td>
+      <td><code>${esc(b.head || "")}</code></td>
+      <td>${b.current ? `<span class="muted">当前</span>` :
+        `<button data-branch="${esc(b.name)}" ${disabled ? "disabled" : ""}>切到</button>`}</td></tr>`;
+  }
+  html += `</table>
+    <div class="git-actions">
+      <input type="text" id="git-new-branch" placeholder="新分支名，例如 feat/chapter-2">
+      <button id="git-create" ${(!writable || GIT.dirty) ? "disabled" : ""}>建分支并切过去</button>
+    </div>
+    ${GIT.dirty ? `<p class="muted">有未提交改动时不能切分支；先提交，避免把改动带到别的分支。</p>` : ""}
+  </section>`;
+
+  html += `<section class="git-box"><h3>历史 <span class="muted">最近 ${commits.length} 次</span></h3>`;
+  if (!commits.length) {
+    html += `<p class="muted">还没有提交。</p>`;
+  } else {
+    for (const c of commits) {
+      html += `<div class="git-log-item" data-commit="${esc(c.hash)}">
+        <span class="hash">${esc(c.short)}</span><b>${esc(c.subject)}</b>
+        <div class="muted">${esc(c.author)} · ${esc(c.date)}${c.refs ? " · " + esc(c.refs) : ""}</div>
+      </div>`;
+    }
+  }
+  html += `</section>
+    <section class="git-box"><h3>Diff</h3><div id="git-diff" class="muted">点上面任意一次提交看改动。</div></section>`;
+  main.innerHTML = html;
+
+  if (changes.length) {
+    $("#git-all").addEventListener("change", e => {
+      document.querySelectorAll(".git-file").forEach(x => { x.checked = e.target.checked; });
+    });
+  }
+  const commitBtn = $("#git-commit");
+  if (commitBtn) commitBtn.addEventListener("click", async () => {
+    const paths = [...document.querySelectorAll(".git-file:checked")].map(x => x.value);
+    const message = $("#git-message").value.trim();
+    if (!paths.length) return setGitMsg("至少选一个文件。", false);
+    if (!message) return setGitMsg("提交说明不能为空。", false);
+    commitBtn.disabled = true;
+    const res = await postJSON("/api/git/commit", {message, paths});
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      await loadGitData();
+      drawGit();
+      setGitMsg(`已提交 ${data.commit ? data.commit.short : ""}`, true);
+    } else {
+      commitBtn.disabled = false;
+      setGitMsg(data.error || ("HTTP " + res.status), false);
+    }
+  });
+  document.querySelectorAll("[data-branch]").forEach(btn => btn.addEventListener("click", async () => {
+    const res = await postJSON("/api/git/checkout", {name: btn.dataset.branch});
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      await reloadWorld();
+      await loadGitData();
+      drawGit();
+      setGitMsg(`已切到 ${btn.dataset.branch}`, true);
+    } else setGitMsg(data.error || ("HTTP " + res.status), false);
+  }));
+  const createBtn = $("#git-create");
+  if (createBtn) createBtn.addEventListener("click", async () => {
+    const name = $("#git-new-branch").value.trim();
+    if (!name) return setGitMsg("分支名不能为空。", false);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) || name.includes("..")) {
+      return setGitMsg("分支名只能用字母、数字、点、下划线、斜杠和短横线。", false);
+    }
+    createBtn.disabled = true;
+    const res = await postJSON("/api/git/branch", {name});
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      await reloadWorld();
+      await loadGitData();
+      drawGit();
+      setGitMsg(`已建分支 ${name}`, true);
+    } else {
+      createBtn.disabled = false;
+      setGitMsg(data.error || ("HTTP " + res.status), false);
+    }
+  });
+  document.querySelectorAll("[data-commit]").forEach(item => item.addEventListener("click", async () => {
+    const box = $("#git-diff");
+    box.textContent = "加载中…";
+    const res = await fetch(`/api/git/diff?commit=${encodeURIComponent(item.dataset.commit)}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { box.textContent = data.error || ("HTTP " + res.status); return; }
+    box.innerHTML = `<div class="muted">${esc(data.commit || "")}</div><pre class="diff">${esc(data.diff || "")}</pre>`;
+  }));
+}
+
 function render(view) {
+  CURRENT_VIEW = view;
   if (view === "timeline") renderTimeline();
   else if (view === "entries") renderEntries(null);
   else if (view === "findings") renderFindings();
   else if (view === "ledger") renderLedger();
   else if (view === "tickets") renderTickets();
+  else if (view === "git") renderGit();
   else if (view === "event") renderEventForm();
 }
 
