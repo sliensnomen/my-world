@@ -14,7 +14,7 @@ class Rule:
     default_level: str
     levels: frozenset[str]
     order: int
-    # 双报关系只做声明与对账，不参与调度；真正“只报一条”需要另一次判定变更。
+    # 双报关系只声明“同一主体上不要两条”；由 apply_suppressions 按 subject 消费。
     suppresses: frozenset[str] = frozenset()
     suppressed_by: frozenset[str] = frozenset()
 
