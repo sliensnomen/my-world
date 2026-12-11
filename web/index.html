@@ -95,6 +95,9 @@
   main .filters button.active { color: var(--rubric); font-weight: 600; border-bottom-color: var(--rubric); }
   .search-row { margin-bottom: 12px; }
   .search-row input { width: 100%; max-width: 480px; padding: 8px 12px; }
+  .badge-link { text-decoration: none; }
+  .badge-link:hover { text-decoration: underline; }
+  tr.finding-target td { background: var(--pale); }
   .git-msg { font-size: .8125rem; min-height: 18px; margin-top: 6px; }
   .git-msg.ok { color: var(--green); }
   .git-msg.err { color: var(--red); }
@@ -221,7 +224,7 @@ let tlKind = "", tlStatus = "";
 
 function timelineCard(e, fmap) {
   const fs = fmap[e.path] || [];
-  const badges = fs.map(f => `<span class="badge ${f.level}">${f.rule}</span>`).join("");
+  const badges = fs.map(findingLink).join("");
   const when = (e.when === null || e.when === undefined || e.when === "")
     ? "（未写时间）" : e.when;
   const legs = [["by", e.by], ["from", e.from], ["to", e.to],
@@ -312,6 +315,13 @@ function entryMatches(e) {
   const hay = [e.id, e.title, e.path, e.type, e.status, e.body_excerpt, aliases]
     .filter(Boolean).join(" ").toLowerCase();
   return tokens.every(t => hay.includes(t));
+}
+
+function findingLink(f) {
+  const idx = WORLD.findings.indexOf(f);
+  return idx >= 0
+    ? `<a href="#finding/${idx}" class="badge ${f.level} badge-link" title="跳到审计里的这一条">${esc(f.rule)}</a>`
+    : `<span class="badge ${f.level}">${esc(f.rule)}</span>`;
 }
 
 function renderEntryList() {
@@ -447,7 +457,7 @@ function entryDetailHTML(data, rawText) {
     : `<p>${esc(e.body_excerpt || "（正文为空）")}</p><p class="muted">原文没取到，只有摘要。</p>`);
   const findings = fs.length
     ? `<h3>这张卡的审计（${fs.length}）</h3>` + fs.map(f =>
-        `<p><span class="badge ${f.level}">${esc(f.rule)}</span> ${esc(f.message)}</p>`).join("") : "";
+        `<p>${findingLink(f)} ${esc(f.message)}</p>`).join("") : "";
   const ledger = st ? `<h3>流水结论</h3><p>持有 ${esc(st.holder || "（无）")} · 保管 ${esc(st.custodian || "-")}
     · 位置 ${esc(st.location || "-")} · <span class="badge ${st.certainty || "unknown"}">${CERTAINTY_LABEL[st.certainty] || esc(st.certainty)}</span></p>` : "";
   const evs = events.length ? `<h3>相关流水（${events.length}）</h3>` + events.map(ev =>
@@ -498,6 +508,20 @@ function showEntry(id) {
 
 function route() {
   const h = location.hash.slice(1);
+  if (h.startsWith("finding/")) {
+    const idx = h.slice(8);
+    FINDING_PACK = ""; FINDING_LEVEL = "";
+    document.querySelectorAll("nav button").forEach(b =>
+      b.classList.toggle("active", b.dataset.view === "findings"));
+    CURRENT_VIEW = "findings";
+    renderFindings();
+    const row = document.querySelector(`[data-finding="${idx}"]`);
+    if (row) {
+      row.scrollIntoView({block: "center"});
+      row.classList.add("finding-target");
+    }
+    return;
+  }
   if (h.startsWith("entry/")) { showEntry(decodeURIComponent(h.slice(6))); return; }
   const hasTimeline = (TIMELINE.events || []).length || (TIMELINE.unsorted || []).length;
   const valid = [...document.querySelectorAll("nav button")].filter(b => !b.hidden).map(b => b.dataset.view);
@@ -548,7 +572,7 @@ function renderFindings() {
       (infos ? `<span class="badge info">${infos} 提示</span>` : "") +
       `</summary><div class="body"><table>`;
     for (const f of [...fs].sort((a, b) => (LEVEL_RANK[a.level] ?? 3) - (LEVEL_RANK[b.level] ?? 3))) {
-      html += `<tr><td class="findings-col"><span class="badge ${f.level}">${esc(f.rule)}</span></td><td>${esc(f.message)}</td></tr>`;
+      html += `<tr data-finding="${WORLD.findings.indexOf(f)}"><td class="findings-col"><span class="badge ${f.level}">${esc(f.rule)}</span></td><td>${esc(f.message)}</td></tr>`;
     }
     html += "</table></div></details>";
   }
@@ -592,7 +616,7 @@ function renderLedger() {
   }
   if (ambiguousFindings.length) {
     html += `<h3>未定序：冲突双方都在这里，不挑赢家</h3><table><tr><th>规则</th><th>卡片</th><th>冲突</th></tr>` +
-      ambiguousFindings.map(f => `<tr><td><span class="badge warning">${esc(f.rule)}</span></td><td>${String(f.entry).split(" ↔ ").map(pathLink).join(" ↔ ")}</td><td>${esc(f.message)}</td></tr>`).join("") +
+      ambiguousFindings.map(f => `<tr><td>${findingLink(f)}</td><td>${String(f.entry).split(" ↔ ").map(pathLink).join(" ↔ ")}</td><td>${esc(f.message)}</td></tr>`).join("") +
       "</table>";
   }
   html += "<h3>组织归属（join/leave 流水）</h3>";
@@ -687,7 +711,7 @@ function renderTickets() {
         if (next) actions += `<button data-act="status" data-id="${esc(id)}" data-st="${next}">升 ${next}</button> `;
         actions += `<button data-act="archive" data-id="${esc(id)}">降级…</button>`;
       }
-      html += `<tr><td><span class="badge ${f.level}">${f.rule}</span></td>
+      html += `<tr><td>${findingLink(f)}</td>
         <td><code>${esc(f.entry)}</code><br><span class="muted">${esc(st)}</span></td>
         <td>${esc(f.message)}</td><td class="findings-col">${actions}</td></tr>`;
     }
