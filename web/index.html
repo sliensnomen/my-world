@@ -4,78 +4,146 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>世界仓库</title>
+<link rel="preload" href="fonts/cormorant-garamond.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/noto-serif-sc-subset-500.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="fonts/fonts.css">
 <style>
-  :root { --red: #b3261e; --yellow: #8a6d00; --green: #1e7b34; --gray: #666; --bg: #fafafa; --line: #ddd; }
+  :root {
+    /* 风格色：大理石白 + 古金细线。功能色（审计级别、确定度）独立，不被风格色替换。 */
+    --paper: #f8f6f3; --ink: #1a1a1a; --gold: #c9a96e; --gold-deep: #7a5c2a;
+    --stone: #8a7968; --pale: #e8e0d6; --rubric: #8b1a1a;
+    --surface: #f8f6f3;
+    --line: rgba(201,169,110,.35); --line-strong: rgba(201,169,110,.6);
+    --font-display: 'Cormorant Garamond','Noto Serif SC','Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun',serif;
+    --font-label: 'Cinzel','Noto Serif SC','Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun',serif;
+    --font-body: system-ui,'PingFang SC','Microsoft YaHei',sans-serif;
+    --red: #b3261e; --yellow: #8a6d00; --green: #1e7b34; --gray: var(--stone);
+  }
   * { box-sizing: border-box; }
-  body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: var(--bg); color: #222; }
-  header { padding: 12px 16px; background: #fff; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
-  header h1 { font-size: 18px; margin: 0; }
-  header .meta { color: var(--gray); font-size: 13px; }
-  nav { display: flex; gap: 4px; margin-left: auto; }
-  nav button { border: 1px solid var(--line); background: #fff; padding: 4px 12px; cursor: pointer; border-radius: 4px; font-size: 14px; }
-  nav button.active { background: #333; color: #fff; }
-  main { padding: 16px; max-width: 960px; margin: 0 auto; }
-  .badge { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 12px; margin-right: 4px; }
+  body { font-family: var(--font-body); font-size: .9375rem; line-height: 1.7;
+    margin: 0; color: var(--ink); background-color: var(--paper);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E"); }
+  ::selection { background: rgba(201,169,110,.3); }
+  a { color: var(--ink); text-decoration-color: var(--gold); text-underline-offset: 3px; }
+  a:hover { color: var(--rubric); }
+  :where(a,button,input,select,summary):focus-visible { outline: 2px solid var(--rubric); outline-offset: 2px; }
+  header { padding: 28px 24px 8px; }
+  .masthead { max-width: 1120px; margin: 0 auto; background: var(--surface);
+    border: 1px solid var(--gold); outline: 3px solid var(--ink); outline-offset: 8px;
+    padding: 24px 32px; }
+  .title-row { display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-family: var(--font-display); font-weight: 400; font-size: 2.125rem;
+    line-height: 1.2; letter-spacing: .04em; margin: 0; }
+  header .meta { color: var(--stone); font-size: .8125rem; }
+  nav { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 20px; padding-top: 16px;
+    border-top: 1px solid var(--line); }
+  nav button { border: 1px solid rgba(26,26,26,.35); background: transparent; color: var(--ink);
+    padding: 6px 16px; cursor: pointer; border-radius: 0; font-size: .875rem; letter-spacing: .08em;
+    transition: color .2s ease-out, border-color .2s ease-out, background-color .2s ease-out; }
+  nav button:hover { border-color: var(--gold); color: var(--gold-deep); }
+  nav button.active { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  main { padding: 24px 32px 64px; max-width: 1120px; margin: 0 auto; }
+  main h2, main h3 { font-family: var(--font-display); font-weight: 500; letter-spacing: .04em; }
+  main h2 { font-size: 1.5rem; margin: 32px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  main h3 { font-size: 1.125rem; color: var(--rubric); margin: 24px 0 8px; }
+  h1, h2, h3 { font-size-adjust: from-font; }
+  @supports not (font-size-adjust: from-font) { h1, h2, h3 { line-height: 1.3; } }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 0; font-size: .75rem; margin-right: 4px; }
   .badge.error { background: #fbe4e2; color: var(--red); }
   .badge.warning { background: #fdf3d7; color: var(--yellow); }
   .badge.info { background: #e4effb; color: #1a5fa8; }
-  .badge.type { background: #eee; color: var(--gray); }
+  .badge.type { background: var(--pale); color: var(--stone); }
   .badge.known { background: #e3f4e7; color: var(--green); }
-  .badge.unknown { background: #eee; color: var(--gray); }
+  .badge.unknown { background: var(--pale); color: var(--stone); }
   .badge.ambiguous { background: #fdf3d7; color: var(--yellow); }
-  table { width: 100%; border-collapse: collapse; background: #fff; font-size: 14px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { font-size: 13px; color: var(--gray); }
+  table { width: 100%; border-collapse: collapse; background: var(--surface); font-size: .875rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-family: var(--font-label); font-weight: 400; font-size: .75rem; letter-spacing: .12em; color: var(--stone); }
+  td { font-variant-numeric: tabular-nums; }
   .findings-col { white-space: nowrap; }
-  details { background: #fff; border: 1px solid var(--line); border-radius: 4px; margin-bottom: 8px; }
-  summary { padding: 8px 12px; cursor: pointer; }
-  details .body { padding: 0 12px 12px; }
-  pre { background: #f4f4f4; padding: 8px; overflow-x: auto; font-size: 12px; border-radius: 4px; }
-  .filters { margin-bottom: 8px; font-size: 14px; color: var(--gray); }
-  .filters a { color: #1a5fa8; cursor: pointer; margin-right: 8px; text-decoration: none; }
-  .filters a.active { font-weight: bold; }
-  .muted { color: var(--gray); }
-  .git-chip { font-size: 12px; border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 2px 10px; color: var(--gray); cursor: pointer; }
+  details { background: var(--surface); border: 1px solid var(--line); border-radius: 0; margin-bottom: 12px; }
+  summary { padding: 10px 14px; cursor: pointer; }
+  details .body { padding: 0 14px 14px; }
+  pre { background: var(--pale); border: 1px solid var(--line); padding: 12px; overflow-x: auto;
+    font-size: .8125rem; border-radius: 0; }
+  .filters { margin-bottom: 8px; font-size: .875rem; color: var(--stone); }
+  .filters a { color: var(--ink); cursor: pointer; margin-right: 12px; text-decoration: none;
+    border-bottom: 1px solid transparent; }
+  .filters a:hover { color: var(--rubric); border-bottom-color: var(--gold); }
+  .filters a.active { color: var(--rubric); font-weight: 600; border-bottom-color: var(--rubric); }
+  .muted { color: var(--stone); }
+  .git-chip { margin-left: auto; font-size: .75rem; border: 1px solid var(--line-strong);
+    background: transparent; border-radius: 0; padding: 4px 12px; color: var(--stone); cursor: pointer; }
   .git-chip.dirty { border-color: #e0b4ae; background: #fbe4e2; color: var(--red); }
-  .git-box { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; margin: 12px 0; }
-  .git-box h3 { margin: 0 0 8px; font-size: 15px; }
-  .git-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
-  .git-actions input[type=text] { flex: 1; min-width: 180px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 4px; font-size: 14px; }
-  .git-actions button { border: 1px solid var(--line); background: #fff; padding: 5px 12px; border-radius: 4px; cursor: pointer; font-size: 14px; }
-  .git-actions button.primary { background: #333; color: #fff; border-color: #333; }
-  .git-actions button:disabled { opacity: .45; cursor: not-allowed; }
-  .git-msg { font-size: 13px; min-height: 18px; margin-top: 6px; }
+  .git-box { background: var(--surface); border: 1px solid var(--line); border-radius: 0;
+    padding: 24px; margin: 16px 0; }
+  .git-box h3 { color: var(--ink); font-size: 1.125rem; margin: 0 0 8px; }
+  .git-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 12px 0 8px; }
+  input, select { font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--line-strong); border-radius: 0; padding: 6px 8px; }
+  .git-actions input[type=text] { flex: 1; min-width: 180px; }
+  main button { border: 1px solid rgba(26,26,26,.35); background: transparent; color: var(--ink);
+    padding: 6px 16px; border-radius: 0; cursor: pointer; font-size: .875rem; letter-spacing: .06em;
+    transition: color .2s ease-out, border-color .2s ease-out, background-color .2s ease-out; }
+  main button:hover:not(:disabled) { border-color: var(--gold); color: var(--gold-deep); }
+  main button.primary { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  main button.primary:hover:not(:disabled) { background: var(--rubric); border-color: var(--rubric); color: var(--paper); }
+  main button:disabled { opacity: .45; cursor: not-allowed; }
+  .git-msg { font-size: .8125rem; min-height: 18px; margin-top: 6px; }
   .git-msg.ok { color: var(--green); }
   .git-msg.err { color: var(--red); }
   .git-table td:first-child { width: 28px; }
-  .git-table code { font-size: 12px; }
-  .git-log-item { padding: 6px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
-  .git-log-item:hover { background: #f7f7f7; }
-  .git-log-item .hash { font-family: monospace; color: var(--gray); margin-right: 8px; }
+  .git-table code { font-size: .75rem; }
+  .git-log-item { padding: 8px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .git-log-item:hover { background: var(--pale); }
+  .git-log-item .hash { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--stone); margin-right: 8px; }
   pre.diff { max-height: 460px; overflow: auto; }
-  .empty { color: var(--gray); padding: 24px; text-align: center; }
-  .timeline { position: relative; margin: 8px 0 24px 140px; padding-left: 22px; border-left: 2px solid var(--line); }
+  .empty { color: var(--stone); padding: 32px 24px; text-align: center; }
+  .timeline { position: relative; margin: 8px 0 24px 140px; padding-left: 22px; border-left: 1px solid var(--line-strong); }
   .timeline.unsorted { border-left-style: dashed; }
   .tl-item { position: relative; margin-bottom: 12px; }
-  .tl-item::before { content: ""; position: absolute; left: -28px; top: 14px; width: 10px; height: 10px; border-radius: 50%; background: #333; }
-  .timeline.unsorted .tl-item::before { background: var(--gray); }
-  .tl-when { position: absolute; left: -132px; top: 10px; width: 108px; text-align: right; color: var(--gray); font-size: 13px; }
+  .tl-item::before { content: ""; position: absolute; left: -27px; top: 16px; width: 9px; height: 9px;
+    background: var(--gold); transform: rotate(45deg); }
+  .timeline.unsorted .tl-item::before { background: var(--stone); }
+  .tl-when { position: absolute; left: -132px; top: 10px; width: 108px; text-align: right;
+    color: var(--stone); font-size: .8125rem; }
   .tl-card { margin: 0; }
   .tl-card summary { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
   .tl-card .body p { margin: 0 0 8px; }
+  .entries-layout { display: grid; grid-template-columns: minmax(200px, 280px) 1fr; gap: 24px; align-items: start; }
+  .entry-list { border-top: 1px solid var(--line); }
+  .entry-row { padding: 8px 0; border-bottom: 1px solid var(--line); font-size: .875rem; }
+  .entry-row.active > a { color: var(--rubric); font-weight: 600; }
+  .entry-detail { min-width: 0; }
+  .entry-detail h2.entry-title { border-top: none; padding-top: 0; margin: 0 0 8px;
+    font-family: var(--font-body); font-weight: 600; font-size: 1.25rem; letter-spacing: 0; }
+  .entry-detail .body-text p { margin: 0 0 12px; max-width: 70ch; line-height: 1.85; overflow-wrap: break-word; }
+  .entry-detail .backlink { font-size: .8125rem; }
+  .entry-detail .meta-table th { width: 11em; font-family: var(--font-body); font-weight: 400;
+    letter-spacing: 0; white-space: nowrap; }
+  .entry-detail .raw-source { margin-top: 12px; }
+  @media (max-width: 900px) { .entries-layout { grid-template-columns: 1fr; } }
   @media (max-width: 640px) {
+    header { padding: 20px 16px 4px; }
+    .masthead { padding: 16px 20px; }
+    header h1 { font-size: 1.75rem; }
+    main { padding: 16px 16px 48px; }
     .timeline { margin-left: 0; padding-left: 16px; }
     .tl-when { position: static; width: auto; text-align: left; margin-bottom: 4px; }
     .tl-item::before { left: -21px; }
   }
+  @media print { body { background-image: none; } .masthead { outline: none; } }
 </style>
 </head>
 <body>
 <header>
-  <h1>世界仓库</h1>
-  <span class="meta" id="meta">加载中…</span>
-  <button class="git-chip" id="git-chip" title="版本管理">版本库加载中…</button>
-  <nav>
+  <div class="masthead">
+  <div class="title-row">
+    <h1>世界仓库</h1>
+    <span class="meta" id="meta">加载中…</span>
+    <button class="git-chip" id="git-chip" title="版本管理">版本库加载中…</button>
+  </div>
+  <nav aria-label="视图">
     <button data-view="timeline">时间轴</button>
     <button data-view="entries" class="active">台账</button>
     <button data-view="findings">审计</button>
@@ -84,6 +152,7 @@
     <button data-view="git">版本</button>
     <button data-view="event" id="nav-event" hidden>记账</button>
   </nav>
+  </div>
 </header>
 <main id="main"></main>
 <script>
@@ -127,25 +196,10 @@ async function boot() {
   $("#meta").textContent =
     `${c.entries} 条目 | ${c.errors} 错误 | ${c.warnings} 警告 | 协议 ${WORLD.protocol_version} / 契约 ${WORLD.contract_version}`;
   document.querySelectorAll("nav button").forEach(b =>
-    b.addEventListener("click", () => {
-      document.querySelectorAll("nav button").forEach(x => x.classList.remove("active"));
-      b.classList.add("active");
-      render(b.dataset.view);
-    }));
-  $("#git-chip").addEventListener("click", () => {
-    document.querySelectorAll("nav button").forEach(x => x.classList.remove("active"));
-    const b = document.querySelector('nav button[data-view="git"]');
-    if (b) b.classList.add("active");
-    render("git");
-  });
-  const hasTimeline = (TIMELINE.events || []).length || (TIMELINE.unsorted || []).length;
-  const hashView = location.hash.slice(1);
-  const valid = [...document.querySelectorAll("nav button")].map(b => b.dataset.view);
-  const initial = valid.includes(hashView) ? hashView : (hasTimeline ? "timeline" : "entries");
-  document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
-  const first = document.querySelector(`nav button[data-view="${initial}"]`);
-  if (first) first.classList.add("active");
-  render(initial);
+    b.addEventListener("click", () => { location.hash = b.dataset.view; }));
+  $("#git-chip").addEventListener("click", () => { location.hash = "git"; });
+  window.addEventListener("hashchange", route);
+  route();
 }
 
 function findingsByEntry() {
@@ -176,14 +230,14 @@ function timelineCard(e, fmap) {
     <details class="tl-card">
       <summary>
         <span class="badge type">${esc(e.event_kind || "事件")}</span>
-        <strong>${esc(e.title || e.id)}</strong>
+        <strong><a href="#entry/${encodeURIComponent(e.id)}">${esc(e.title || e.id)}</a></strong>
         ${e.status ? `<span class="badge type">${esc(e.status)}</span>` : ""}
         ${badges}
       </summary>
       <div class="body">
         ${body}
         ${legs ? `<table>${legs}</table>` : ""}
-        <p class="muted"><code>${esc(e.id)}</code> · <a href="/api/entry/${encodeURIComponent(e.id)}">看单卡</a></p>
+        <p class="muted"><code>${esc(e.id)}</code> · <a href="#entry/${encodeURIComponent(e.id)}">读这张卡</a></p>
       </div>
     </details>
   </div>`;
@@ -224,34 +278,186 @@ function renderTimeline() {
     a.addEventListener("click", () => { tlStatus = a.dataset.ts || ""; renderTimeline(); }));
 }
 
-function renderEntries(filter) {
+let ENTRY_FILTER = null, CURRENT_ENTRY = null, DETAIL_RETURN = null, detailSeq = 0;
+const VIEW_LABEL = {timeline: "时间轴", entries: "台账", findings: "审计",
+                    ledger: "流水", tickets: "工单", git: "版本", event: "记账"};
+
+function entryIdOf(path) {
+  const e = WORLD.entries.find(x => x.path === path);
+  return e && e.id ? e.id : null;
+}
+function pathLink(path) {
+  const id = entryIdOf(path);
+  return id ? `<a href="#entry/${encodeURIComponent(id)}"><code>${esc(path)}</code></a>` : `<code>${esc(path)}</code>`;
+}
+function idLink(id) {
+  return WORLD.entries.some(e => e.id === id)
+    ? `<a href="#entry/${encodeURIComponent(id)}"><code>${esc(id)}</code></a>` : `<code>${esc(id)}</code>`;
+}
+
+function renderEntries(filter, selectedId) {
+  ENTRY_FILTER = filter;
   const fmap = findingsByEntry();
   const entries = WORLD.entries.filter(e =>
     !filter || e.type === filter || e.status === filter);
   const types = [...new Set(WORLD.entries.map(e => e.type).filter(Boolean))].sort();
   let html = `<div class="filters">筛选：<a data-f="" class="${!filter?'active':''}">全部</a>` +
     types.map(t => `<a data-f="${esc(t)}" class="${filter===t?'active':''}">${esc(t)}</a>`).join("") + `</div>`;
-  html += `<table><tr><th>id</th><th>类型/状态</th><th>标题</th><th>审计</th></tr>`;
+  html += `<div class="entries-layout"><div class="entry-list">`;
   for (const e of entries) {
-    const fs = (fmap[e.path] || []).map(f =>
-      `<span class="badge ${f.level}">${f.rule}</span>`).join("");
-    const badges = e.parse_error ? `<span class="badge error">读不出</span>` : fs;
-    const facet = (WORLD.facets || {})[e.path] || {};
-    const flow = ["line", "from", "to", "what", "amount", "unit"]
-      .filter(k => facet.meta && facet.meta[k] !== undefined)
-      .map(k => `${k}=${esc(facet.meta[k])}`).join(" ");
-    const mentions = (facet.mentions || []).map(m =>
-      `<span class="badge type">@${esc(m.alias)}</span>`).join("");
-    html += `<tr><td><code>${esc(e.id)}</code></td>
-      <td class="findings-col"><span class="badge type">${esc(e.type)}</span><span class="badge type">${esc(e.status)}</span>${e.load_bearing?'<span class="badge warning">承重</span>':''}</td>
-      <td><a href="/api/entry/${encodeURIComponent(e.id)}">${esc(e.title)}</a><br><span class="muted">${esc(e.body_excerpt||"").slice(0,60)}…</span>${flow?`<br><span class="muted">${flow}</span>`:""} ${mentions}</td>
-      <td class="findings-col">${badges}</td></tr>`;
+    const fs = fmap[e.path] || [];
+    const errs = fs.filter(f => f.level === "error").length;
+    const badges = e.parse_error ? `<span class="badge error">读不出</span>`
+      : (errs ? `<span class="badge error">${errs} 错误</span>`
+         : (fs.length ? `<span class="badge warning">${fs.length} 条</span>` : ""));
+    const title = e.id ? `<a href="#entry/${encodeURIComponent(e.id)}">${esc(e.title || e.id)}</a>` : esc(e.path);
+    html += `<div class="entry-row ${e.id && e.id === CURRENT_ENTRY ? "active" : ""}" data-id="${esc(e.id || "")}">
+      ${title} ${badges}<br><span class="muted">${esc(e.type || "")} · ${esc(e.status || "")}</span></div>`;
   }
-  html += "</table>";
+  html += `</div><div class="entry-detail" id="entry-detail"></div></div>`;
   $("#main").innerHTML = html;
-  document.querySelectorAll(".filters a").forEach(a =>
-    a.addEventListener("click", () => renderEntries(a.dataset.f || null)));
+  document.querySelectorAll(".filters a[data-f]").forEach(a =>
+    a.addEventListener("click", () => renderEntries(a.dataset.f || null, CURRENT_ENTRY)));
+  if (selectedId) loadEntryDetail(selectedId);
+  else $("#entry-detail").innerHTML =
+    `<div class="empty">从左边选一张卡读全文；审计、时间轴、流水里的卡名也都能点进来。</div>`;
 }
+
+async function loadEntryDetail(id) {
+  const box = $("#entry-detail");
+  if (!box) return;
+  const seq = ++detailSeq;
+  box.innerHTML = `<div class="empty">加载中…</div>`;
+  let data;
+  try {
+    const res = await fetch("/api/entry/" + encodeURIComponent(id));
+    data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("请求失败（" + res.status + "）"));
+  } catch (e) {
+    if (seq === detailSeq) box.innerHTML = `<div class="empty">读不出这张卡：${esc(e.message)}</div>`;
+    return;
+  }
+  let rawText = "";
+  try {
+    const rawRes = await fetch("/api/raw/" + String(data.entry.path).split("/").map(encodeURIComponent).join("/"));
+    if (rawRes.ok) rawText = await rawRes.text();
+  } catch (e) { rawText = ""; }
+  if (seq !== detailSeq) return;
+  CURRENT_ENTRY = id;
+  document.querySelectorAll(".entry-row").forEach(r =>
+    r.classList.toggle("active", r.dataset.id === id));
+  box.innerHTML = entryDetailHTML(data, rawText);
+}
+
+function entryDetailHTML(data, rawText) {
+  const e = data.entry;
+  const fs = (WORLD.findings || []).filter(f => String(f.entry).split(" ↔ ").includes(e.path));
+  const st = ((WORLD.ledger || {}).states || {})[e.id];
+  const events = relatedEvents(e.id);
+  const back = DETAIL_RETURN && DETAIL_RETURN !== "entries"
+    ? `<p class="backlink"><a href="#${esc(DETAIL_RETURN)}">← 返回${VIEW_LABEL[DETAIL_RETURN] || DETAIL_RETURN}</a></p>` : "";
+  const badges = [e.type, e.status].filter(Boolean).map(x => `<span class="badge type">${esc(x)}</span>`).join("") +
+    (e.load_bearing ? `<span class="badge warning">承重</span>` : "") +
+    (e.parse_error ? `<span class="badge error">读不出</span>` : "");
+  const rows = [];
+  const add = (label, value) => {
+    if (value === undefined || value === null || value === "") return;
+    rows.push(`<tr><th>${label}</th><td>${value}</td></tr>`);
+  };
+  const legLinks = v => (Array.isArray(v) ? v : [v]).filter(x => x !== undefined && x !== null && x !== "")
+    .map(x => WORLD.entries.some(en => en.id === x)
+      ? `<a href="#entry/${encodeURIComponent(x)}"><code>${esc(x)}</code></a>` : `<code>${esc(x)}</code>`).join("、");
+  add("id", `<code>${esc(e.id)}</code>`);
+  add("文件", `<code>${esc(e.path)}</code>`);
+  add("标题", esc(e.title));
+  add("类型", esc(e.type));
+  add("状态", esc(e.status));
+  add("层级", esc(e.layer));
+  add("作者", esc(e.author));
+  add("日期", esc(e.date));
+  if (e.load_bearing !== undefined && e.load_bearing !== null) add("承重", e.load_bearing ? "是" : "否");
+  if (e.ai_assisted !== undefined && e.ai_assisted !== null) add("AI 参与", e.ai_assisted ? "是" : "否");
+  if (e.superseded_by) add("承接卡", legLinks(e.superseded_by));
+  add("故事内时间（when）", esc(e.when));
+  if (e.when_sort !== undefined && e.when_sort !== null) add("排序号（when_sort）", esc(e.when_sort));
+  add("事件类型", esc(e.event_kind));
+  for (const [key, label] of [["by", "谁发起（by）"], ["object", "对象（object）"],
+                              ["to", "到哪（to）"], ["from", "从哪（from）"], ["result", "结果（result）"]]) {
+    const v = legLinks(e[key]);
+    if (v) add(label, v);
+  }
+  if (e.owns) add("拥有（owns）", legLinks(e.owns));
+  add("保管（custody_of）", legLinks(e.custody_of));
+  add("归属（member_of）", legLinks(e.member_of));
+  for (const [k, v] of Object.entries(e.x_fields || {})) add(`自定义 ${esc(k)}`, esc(JSON.stringify(v)));
+  add("最后改动", esc(data.last_change));
+  const metaTable = `<h3>卡片信息</h3><table class="meta-table">${rows.join("")}</table>`;
+  const body = `<h3>正文</h3>` + (rawText
+    ? `<div class="body-text">${bodyParagraphs(rawText)}</div>
+       <details class="raw-source"><summary>原文（未解析的 Markdown，含元数据）</summary><pre>${esc(rawText)}</pre></details>`
+    : `<p>${esc(e.body_excerpt || "（正文为空）")}</p><p class="muted">原文没取到，只有摘要。</p>`);
+  const findings = fs.length
+    ? `<h3>这张卡的审计（${fs.length}）</h3>` + fs.map(f =>
+        `<p><span class="badge ${f.level}">${esc(f.rule)}</span> ${esc(f.message)}</p>`).join("") : "";
+  const ledger = st ? `<h3>流水结论</h3><p>持有 ${esc(st.holder || "（无）")} · 保管 ${esc(st.custodian || "-")}
+    · 位置 ${esc(st.location || "-")} · <span class="badge ${st.certainty || "unknown"}">${CERTAINTY_LABEL[st.certainty] || esc(st.certainty)}</span></p>` : "";
+  const evs = events.length ? `<h3>相关流水（${events.length}）</h3>` + events.map(ev =>
+    `<p><span class="muted">${esc(ev.when || "（未写时间）")}</span> <a href="#entry/${encodeURIComponent(ev.id)}">${esc(ev.title || ev.id)}</a></p>`).join("") : "";
+  return `${back}<h2 class="entry-title">${esc(e.title || e.id)}</h2>
+    <p>${badges}</p>
+    ${metaTable}${body}<h3>关系</h3>${relationTable(data)}${findings}${ledger}${evs}`;
+}
+
+function relationTable(data) {
+  const id = data.entry.id;
+  const rs = data.relations || [];
+  if (!rs.length) return `<p class="muted">没有关系边。</p>`;
+  const rows = rs.map(r => {
+    const out = r.source === id;
+    const other = out ? r.target : r.source;
+    const known = WORLD.entries.some(e => e.id === other);
+    const link = known ? `<a href="#entry/${encodeURIComponent(other)}"><code>${esc(other)}</code></a>`
+      : `<code>${esc(other)}</code><span class="muted">（悬空）</span>`;
+    return `<tr><td>${out ? "出" : "入"}</td><td><code>${esc(r.type)}</code></td><td>${link}</td></tr>`;
+  }).join("");
+  return `<table><tr><th>方向</th><th>关系</th><th>对方</th></tr>${rows}</table>`;
+}
+
+function relatedEvents(id) {
+  const all = (TIMELINE.events || []).concat(TIMELINE.unsorted || []);
+  return all.filter(e => e.id !== id && ["by", "to", "object", "from", "result"].some(k => {
+    const arr = Array.isArray(e[k]) ? e[k] : (e[k] ? [e[k]] : []);
+    return arr.includes(id);
+  }));
+}
+
+function bodyParagraphs(rawText) {
+  const m = rawText.match(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  const body = (m ? rawText.slice(m[0].length) : rawText).trim();
+  if (!body) return `<p class="muted">（正文为空）</p>`;
+  return body.split(/\r?\n{2,}/).map(p =>
+    `<p>${esc(p).replace(/\r?\n/g, "<br>")}</p>`).join("");
+}
+
+function showEntry(id) {
+  if (CURRENT_VIEW && CURRENT_VIEW !== "entries") DETAIL_RETURN = CURRENT_VIEW;
+  document.querySelectorAll("nav button").forEach(b =>
+    b.classList.toggle("active", b.dataset.view === "entries"));
+  CURRENT_VIEW = "entries";
+  renderEntries(ENTRY_FILTER, id);
+}
+
+function route() {
+  const h = location.hash.slice(1);
+  if (h.startsWith("entry/")) { showEntry(decodeURIComponent(h.slice(6))); return; }
+  const hasTimeline = (TIMELINE.events || []).length || (TIMELINE.unsorted || []).length;
+  const valid = [...document.querySelectorAll("nav button")].filter(b => !b.hidden).map(b => b.dataset.view);
+  const view = valid.includes(h) ? h : (hasTimeline ? "timeline" : "entries");
+  document.querySelectorAll("nav button").forEach(b =>
+    b.classList.toggle("active", b.dataset.view === view));
+  render(view);
+}
+
 
 function renderFindings(pack) {
   const findings = WORLD.findings.filter(f =>
@@ -265,7 +471,7 @@ function renderFindings(pack) {
   for (const rule of Object.keys(groups).sort()) {
     const fs = groups[rule];
     html += `<details open><summary><span class="badge ${fs[0].level}">${rule}</span> ${fs.length} 条</summary><div class="body"><table>`;
-    for (const f of fs) html += `<tr><td><code>${esc(f.entry)}</code></td><td>${esc(f.message)}</td></tr>`;
+    for (const f of fs) html += `<tr><td>${String(f.entry).split(" ↔ ").map(pathLink).join(" ↔ ")}</td><td>${esc(f.message)}</td></tr>`;
     html += "</table></div></details>";
   }
   $("#main").innerHTML = html +
@@ -300,13 +506,13 @@ function renderLedger() {
       const cert = s.certainty || "unknown";
       const hint = cert === "unknown" ? `<span class="muted">（没有相关流水，可能是手写断言兜底）</span>`
         : cert === "ambiguous" ? `<span class="muted">（同刻未定序或断言互搏，别挑赢家）</span>` : "";
-      html += `<tr><td><code>${esc(o)}</code></td><td>${esc(s.holder || "（无）")}${src}</td><td>${esc(s.custodian || "-")}</td><td>${esc(s.location || "-")}</td><td><span class="badge ${cert}">${CERTAINTY_LABEL[cert] || esc(cert)}</span>${hint}</td></tr>`;
+      html += `<tr><td>${idLink(o)}</td><td>${esc(s.holder || "（无）")}${src}</td><td>${esc(s.custodian || "-")}</td><td>${esc(s.location || "-")}</td><td><span class="badge ${cert}">${CERTAINTY_LABEL[cert] || esc(cert)}</span>${hint}</td></tr>`;
     }
     html += "</table>";
   }
   if (ambiguousFindings.length) {
     html += `<h3>未定序：冲突双方都在这里，不挑赢家</h3><table><tr><th>规则</th><th>卡片</th><th>冲突</th></tr>` +
-      ambiguousFindings.map(f => `<tr><td><span class="badge warning">${esc(f.rule)}</span></td><td><code>${esc(f.entry)}</code></td><td>${esc(f.message)}</td></tr>`).join("") +
+      ambiguousFindings.map(f => `<tr><td><span class="badge warning">${esc(f.rule)}</span></td><td>${String(f.entry).split(" ↔ ").map(pathLink).join(" ↔ ")}</td><td>${esc(f.message)}</td></tr>`).join("") +
       "</table>";
   }
   html += "<h3>组织归属（join/leave 流水）</h3>";
@@ -640,7 +846,7 @@ git commit -m "初始世界"</pre>
 function render(view) {
   CURRENT_VIEW = view;
   if (view === "timeline") renderTimeline();
-  else if (view === "entries") renderEntries(null);
+  else if (view === "entries") renderEntries(ENTRY_FILTER, CURRENT_ENTRY);
   else if (view === "findings") renderFindings();
   else if (view === "ledger") renderLedger();
   else if (view === "tickets") renderTickets();

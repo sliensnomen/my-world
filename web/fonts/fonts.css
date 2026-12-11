@@ -1,0 +1,24 @@
+/* 自托管开源字体（SIL OFL，许可文本在本目录）。
+   Cormorant Garamond 是可变字重文件；Noto Serif SC 只含界面静态标题用字的子集，
+   动态内容（条目名等）会自然落到 Songti SC / SimSun 等系统宋体。 */
+@font-face {
+  font-family: 'Cormorant Garamond';
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url('cormorant-garamond.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Cinzel';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('cinzel-400.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Noto Serif SC';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('noto-serif-sc-subset-500.woff2') format('woff2');
+}
