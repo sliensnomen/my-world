@@ -89,6 +89,12 @@
   main button.primary { background: var(--ink); color: var(--paper); border-color: var(--ink); }
   main button.primary:hover:not(:disabled) { background: var(--rubric); border-color: var(--rubric); color: var(--paper); }
   main button:disabled { opacity: .45; cursor: not-allowed; }
+  main .filters button { background: none; border: none; padding: 0; margin-right: 12px;
+    font: inherit; color: var(--ink); cursor: pointer; border-bottom: 1px solid transparent; letter-spacing: 0; }
+  main .filters button:hover:not(:disabled) { color: var(--rubric); border-color: transparent; border-bottom-color: var(--gold); }
+  main .filters button.active { color: var(--rubric); font-weight: 600; border-bottom-color: var(--rubric); }
+  .search-row { margin-bottom: 12px; }
+  .search-row input { width: 100%; max-width: 480px; padding: 8px 12px; }
   .git-msg { font-size: .8125rem; min-height: 18px; margin-top: 6px; }
   .git-msg.ok { color: var(--green); }
   .git-msg.err { color: var(--red); }
@@ -278,7 +284,8 @@ function renderTimeline() {
     a.addEventListener("click", () => { tlStatus = a.dataset.ts || ""; renderTimeline(); }));
 }
 
-let ENTRY_FILTER = null, CURRENT_ENTRY = null, DETAIL_RETURN = null, detailSeq = 0;
+let ENTRY_FILTER = null, ENTRY_STATUS = null, ENTRY_QUERY = "";
+let CURRENT_ENTRY = null, DETAIL_RETURN = null, detailSeq = 0;
 const VIEW_LABEL = {timeline: "时间轴", entries: "台账", findings: "审计",
                     ledger: "流水", tickets: "工单", git: "版本", event: "记账"};
 
@@ -295,15 +302,22 @@ function idLink(id) {
     ? `<a href="#entry/${encodeURIComponent(id)}"><code>${esc(id)}</code></a>` : `<code>${esc(id)}</code>`;
 }
 
-function renderEntries(filter, selectedId) {
-  ENTRY_FILTER = filter;
+function entryMatches(e) {
+  if (ENTRY_FILTER && e.type !== ENTRY_FILTER) return false;
+  if (ENTRY_STATUS && e.status !== ENTRY_STATUS) return false;
+  const tokens = ENTRY_QUERY.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+  const facet = (WORLD.facets || {})[e.path] || {};
+  const aliases = (facet.mentions || []).map(m => m.alias).join(" ");
+  const hay = [e.id, e.title, e.path, e.type, e.status, e.body_excerpt, aliases]
+    .filter(Boolean).join(" ").toLowerCase();
+  return tokens.every(t => hay.includes(t));
+}
+
+function renderEntryList() {
   const fmap = findingsByEntry();
-  const entries = WORLD.entries.filter(e =>
-    !filter || e.type === filter || e.status === filter);
-  const types = [...new Set(WORLD.entries.map(e => e.type).filter(Boolean))].sort();
-  let html = `<div class="filters">筛选：<a data-f="" class="${!filter?'active':''}">全部</a>` +
-    types.map(t => `<a data-f="${esc(t)}" class="${filter===t?'active':''}">${esc(t)}</a>`).join("") + `</div>`;
-  html += `<div class="entries-layout"><div class="entry-list">`;
+  const entries = WORLD.entries.filter(entryMatches);
+  let html = "";
   for (const e of entries) {
     const fs = fmap[e.path] || [];
     const errs = fs.filter(f => f.level === "error").length;
@@ -314,10 +328,45 @@ function renderEntries(filter, selectedId) {
     html += `<div class="entry-row ${e.id && e.id === CURRENT_ENTRY ? "active" : ""}" data-id="${esc(e.id || "")}">
       ${title} ${badges}<br><span class="muted">${esc(e.type || "")} · ${esc(e.status || "")}</span></div>`;
   }
-  html += `</div><div class="entry-detail" id="entry-detail"></div></div>`;
+  $("#entry-list").innerHTML = html ||
+    `<div class="empty">没有匹配的卡。换个词，或把类型/状态筛选收回「全部」。</div>`;
+  $("#entry-count").textContent = `匹配 ${entries.length} / 共 ${WORLD.entries.length} 张`;
+}
+
+function renderEntries(filter, selectedId) {
+  ENTRY_FILTER = filter;
+  const types = [...new Set(WORLD.entries.map(e => e.type).filter(Boolean))].sort();
+  const statuses = [...new Set(WORLD.entries.map(e => e.status).filter(Boolean))].sort();
+  let html = `<div class="search-row"><input type="search" id="entry-search"
+    aria-label="搜索卡片" placeholder="搜 id / 标题 / 路径 / 别名 / 正文摘要，空格分词"
+    value="${esc(ENTRY_QUERY)}"></div>`;
+  html += `<div class="filters">类型：<button type="button" data-f="" class="${!ENTRY_FILTER?'active':''}">全部</button>` +
+    types.map(t => `<button type="button" data-f="${esc(t)}" class="${ENTRY_FILTER===t?'active':''}">${esc(t)}</button>`).join("") + `</div>`;
+  html += `<div class="filters">状态：<button type="button" data-s="" class="${!ENTRY_STATUS?'active':''}">全部</button>` +
+    statuses.map(s => `<button type="button" data-s="${esc(s)}" class="${ENTRY_STATUS===s?'active':''}">${esc(s)}</button>`).join("") + `</div>`;
+  html += `<div class="entries-layout"><div>
+    <p class="muted" id="entry-count"></p><div class="entry-list" id="entry-list"></div></div>
+    <div class="entry-detail" id="entry-detail"></div></div>`;
   $("#main").innerHTML = html;
-  document.querySelectorAll(".filters a[data-f]").forEach(a =>
-    a.addEventListener("click", () => renderEntries(a.dataset.f || null, CURRENT_ENTRY)));
+  renderEntryList();
+  $("#entry-search").addEventListener("input", (ev) => {
+    ENTRY_QUERY = ev.target.value;
+    renderEntryList();
+  });
+  document.querySelectorAll("[data-f]").forEach(b =>
+    b.addEventListener("click", () => {
+      ENTRY_FILTER = b.dataset.f || null;
+      document.querySelectorAll("[data-f]").forEach(x =>
+        x.classList.toggle("active", (x.dataset.f || null) === ENTRY_FILTER));
+      renderEntryList();
+    }));
+  document.querySelectorAll("[data-s]").forEach(b =>
+    b.addEventListener("click", () => {
+      ENTRY_STATUS = b.dataset.s || null;
+      document.querySelectorAll("[data-s]").forEach(x =>
+        x.classList.toggle("active", (x.dataset.s || null) === ENTRY_STATUS));
+      renderEntryList();
+    }));
   if (selectedId) loadEntryDetail(selectedId);
   else $("#entry-detail").innerHTML =
     `<div class="empty">从左边选一张卡读全文；审计、时间轴、流水里的卡名也都能点进来。</div>`;
