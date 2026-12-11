@@ -508,25 +508,56 @@ function route() {
 }
 
 
-function renderFindings(pack) {
-  const findings = WORLD.findings.filter(f =>
-    !pack || String(f.rule || "").startsWith(pack));
+let FINDING_PACK = "", FINDING_LEVEL = "";
+const LEVEL_RANK = {error: 0, warning: 1, info: 2};
+
+function renderFindings() {
+  const all = WORLD.findings || [];
+  const counts = {error: 0, warning: 0, info: 0};
+  for (const f of all) counts[f.level] = (counts[f.level] || 0) + 1;
+  const findings = all.filter(f =>
+    (!FINDING_PACK || String(f.rule || "").startsWith(FINDING_PACK)) &&
+    (!FINDING_LEVEL || f.level === FINDING_LEVEL));
   const groups = {};
-  for (const f of findings) (groups[f.rule] ||= []).push(f);
+  for (const f of findings) {
+    for (const path of String(f.entry).split(" ↔ ")) (groups[path] ||= []).push(f);
+  }
+  const cards = Object.entries(groups).map(([path, fs]) => ({
+    path, fs,
+    rank: Math.min(...fs.map(f => LEVEL_RANK[f.level] ?? 3)),
+    errs: fs.filter(f => f.level === "error").length,
+  })).sort((a, b) => a.rank - b.rank || b.errs - a.errs || a.path.localeCompare(b.path));
   let html = `<div class="filters">规则包：` +
     ["", "CA", "CL", "PE"].map(p =>
-      `<a data-pack="${p}" class="${(pack || "") === p ? "active" : ""}">${p || "全部"}</a>`
-    ).join("") + `</div>`;
-  for (const rule of Object.keys(groups).sort()) {
-    const fs = groups[rule];
-    html += `<details open><summary><span class="badge ${fs[0].level}">${rule}</span> ${fs.length} 条</summary><div class="body"><table>`;
-    for (const f of fs) html += `<tr><td>${String(f.entry).split(" ↔ ").map(pathLink).join(" ↔ ")}</td><td>${esc(f.message)}</td></tr>`;
+      `<button type="button" data-pack="${p}" class="${FINDING_PACK === p ? "active" : ""}">${p || "全部"}</button>`).join("") + `</div>`;
+  html += `<div class="filters">级别：` +
+    [["", "全部"], ["error", `错误 ${counts.error || 0}`], ["warning", `警告 ${counts.warning || 0}`],
+     ["info", `提示 ${counts.info || 0}`]].map(([v, label]) =>
+      `<button type="button" data-level="${v}" class="${FINDING_LEVEL === v ? "active" : ""}">${label}</button>`).join("") + `</div>`;
+  html += `<p class="muted">按卡分组、错误优先；点卡名读全文。涉及两张卡的冲突会同时列在两张卡下。</p>`;
+  for (const {path, fs, errs} of cards) {
+    const id = entryIdOf(path);
+    const entry = id ? WORLD.entries.find(e => e.id === id) : null;
+    const title = id
+      ? `<a href="#entry/${encodeURIComponent(id)}">${esc(entry.title || id)}</a>` : `<code>${esc(path)}</code>`;
+    const warns = fs.filter(f => f.level === "warning").length;
+    const infos = fs.length - errs - warns;
+    html += `<details open><summary>${title} <span class="muted">${esc(path)}</span> ` +
+      (errs ? `<span class="badge error">${errs} 错误</span>` : "") +
+      (warns ? `<span class="badge warning">${warns} 警告</span>` : "") +
+      (infos ? `<span class="badge info">${infos} 提示</span>` : "") +
+      `</summary><div class="body"><table>`;
+    for (const f of [...fs].sort((a, b) => (LEVEL_RANK[a.level] ?? 3) - (LEVEL_RANK[b.level] ?? 3))) {
+      html += `<tr><td class="findings-col"><span class="badge ${f.level}">${esc(f.rule)}</span></td><td>${esc(f.message)}</td></tr>`;
+    }
     html += "</table></div></details>";
   }
   $("#main").innerHTML = html +
-    (findings.length ? "" : `<div class="empty">这个规则包没有 findings。</div>`);
-  document.querySelectorAll(".filters a[data-pack]").forEach(a =>
-    a.addEventListener("click", () => renderFindings(a.dataset.pack || null)));
+    (cards.length ? "" : `<div class="empty">当前筛选下没有 findings。</div>`);
+  document.querySelectorAll("[data-pack]").forEach(b =>
+    b.addEventListener("click", () => { FINDING_PACK = b.dataset.pack; renderFindings(); }));
+  document.querySelectorAll("[data-level]").forEach(b =>
+    b.addEventListener("click", () => { FINDING_LEVEL = b.dataset.level; renderFindings(); }));
 }
 
 const CERTAINTY_LABEL = {known: "确定", unknown: "猜的", ambiguous: "未定"};
