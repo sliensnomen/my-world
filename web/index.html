@@ -98,6 +98,7 @@
   .badge-link { text-decoration: none; }
   .badge-link:hover { text-decoration: underline; }
   tr.finding-target td { background: var(--pale); }
+  p.finding-target { background: var(--pale); padding: 4px 8px; border-left: 2px solid var(--gold); }
   .git-msg { font-size: .8125rem; min-height: 18px; margin-top: 6px; }
   .git-msg.ok { color: var(--green); }
   .git-msg.err { color: var(--red); }
@@ -343,7 +344,7 @@ function renderEntryList() {
   $("#entry-count").textContent = `匹配 ${entries.length} / 共 ${WORLD.entries.length} 张`;
 }
 
-function renderEntries(filter, selectedId) {
+function renderEntries(filter, selectedId, findingIdx) {
   ENTRY_FILTER = filter;
   const types = [...new Set(WORLD.entries.map(e => e.type).filter(Boolean))].sort();
   const statuses = [...new Set(WORLD.entries.map(e => e.status).filter(Boolean))].sort();
@@ -377,12 +378,12 @@ function renderEntries(filter, selectedId) {
         x.classList.toggle("active", (x.dataset.s || null) === ENTRY_STATUS));
       renderEntryList();
     }));
-  if (selectedId) loadEntryDetail(selectedId);
+  if (selectedId) loadEntryDetail(selectedId, findingIdx);
   else $("#entry-detail").innerHTML =
     `<div class="empty">从左边选一张卡读全文；审计、时间轴、流水里的卡名也都能点进来。</div>`;
 }
 
-async function loadEntryDetail(id) {
+async function loadEntryDetail(id, findingIdx) {
   const box = $("#entry-detail");
   if (!box) return;
   const seq = ++detailSeq;
@@ -406,6 +407,13 @@ async function loadEntryDetail(id) {
   document.querySelectorAll(".entry-row").forEach(r =>
     r.classList.toggle("active", r.dataset.id === id));
   box.innerHTML = entryDetailHTML(data, rawText);
+  if (findingIdx !== null && findingIdx !== undefined) {
+    const row = box.querySelector(`[data-finding="${findingIdx}"]`);
+    if (row) {
+      row.scrollIntoView({block: "center"});
+      row.classList.add("finding-target");
+    }
+  }
 }
 
 function entryDetailHTML(data, rawText) {
@@ -457,7 +465,7 @@ function entryDetailHTML(data, rawText) {
     : `<p>${esc(e.body_excerpt || "（正文为空）")}</p><p class="muted">原文没取到，只有摘要。</p>`);
   const findings = fs.length
     ? `<h3>这张卡的审计（${fs.length}）</h3>` + fs.map(f =>
-        `<p>${findingLink(f)} ${esc(f.message)}</p>`).join("") : "";
+        `<p data-finding="${WORLD.findings.indexOf(f)}">${findingLink(f)} ${esc(f.message)}</p>`).join("") : "";
   const ledger = st ? `<h3>流水结论</h3><p>持有 ${esc(st.holder || "（无）")} · 保管 ${esc(st.custodian || "-")}
     · 位置 ${esc(st.location || "-")} · <span class="badge ${st.certainty || "unknown"}">${CERTAINTY_LABEL[st.certainty] || esc(st.certainty)}</span></p>` : "";
   const evs = events.length ? `<h3>相关流水（${events.length}）</h3>` + events.map(ev =>
@@ -498,12 +506,12 @@ function bodyParagraphs(rawText) {
     `<p>${esc(p).replace(/\r?\n/g, "<br>")}</p>`).join("");
 }
 
-function showEntry(id) {
+function showEntry(id, findingIdx) {
   if (CURRENT_VIEW && CURRENT_VIEW !== "entries") DETAIL_RETURN = CURRENT_VIEW;
   document.querySelectorAll("nav button").forEach(b =>
     b.classList.toggle("active", b.dataset.view === "entries"));
   CURRENT_VIEW = "entries";
-  renderEntries(ENTRY_FILTER, id);
+  renderEntries(ENTRY_FILTER, id, findingIdx);
 }
 
 function route() {
@@ -522,7 +530,13 @@ function route() {
     }
     return;
   }
-  if (h.startsWith("entry/")) { showEntry(decodeURIComponent(h.slice(6))); return; }
+  if (h.startsWith("entry/")) {
+    const rest = h.slice(6);
+    const sep = rest.indexOf("/finding-");
+    const id = decodeURIComponent(sep >= 0 ? rest.slice(0, sep) : rest);
+    showEntry(id, sep >= 0 ? rest.slice(sep + 9) : null);
+    return;
+  }
   const hasTimeline = (TIMELINE.events || []).length || (TIMELINE.unsorted || []).length;
   const valid = [...document.querySelectorAll("nav button")].filter(b => !b.hidden).map(b => b.dataset.view);
   const view = valid.includes(h) ? h : (hasTimeline ? "timeline" : "entries");
@@ -572,7 +586,11 @@ function renderFindings() {
       (infos ? `<span class="badge info">${infos} 提示</span>` : "") +
       `</summary><div class="body"><table>`;
     for (const f of [...fs].sort((a, b) => (LEVEL_RANK[a.level] ?? 3) - (LEVEL_RANK[b.level] ?? 3))) {
-      html += `<tr data-finding="${WORLD.findings.indexOf(f)}"><td class="findings-col"><span class="badge ${f.level}">${esc(f.rule)}</span></td><td>${esc(f.message)}</td></tr>`;
+      const idx = WORLD.findings.indexOf(f);
+      const msg = id
+        ? `<a class="finding-msg" href="#entry/${encodeURIComponent(id)}/finding-${idx}">${esc(f.message)}</a>`
+        : esc(f.message);
+      html += `<tr data-finding="${idx}"><td class="findings-col"><span class="badge ${f.level}">${esc(f.rule)}</span></td><td>${msg}</td></tr>`;
     }
     html += "</table></div></details>";
   }
