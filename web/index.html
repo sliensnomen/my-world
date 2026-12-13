@@ -308,8 +308,7 @@ function renderHome() {
   const errs = findings.filter(f => f.level === "error").length;
   const warns = findings.filter(f => f.level === "warning").length;
   const infos = findings.length - errs - warns;
-  const tickets = findings.filter(f =>
-    ["CA704", "CA707", "CA709", "CA710", "CA712"].includes(f.rule)).length;
+  const tickets = ticketRows().filter(r => r.status !== "archived").length;
   const events = TIMELINE.events || [];
   const unsorted = (TIMELINE.unsorted || []).length;
   const recent = events.slice(-5).reverse();
@@ -810,25 +809,30 @@ function renderEventForm() {
   });
 }
 
+function ticketRows() {
+  const RULES = ["CA704", "CA707", "CA709", "CA710", "CA712"];
+  const info = {};
+  for (const e of WORLD.entries) if (e.id) info[e.id] = e;
+  return (WORLD.findings || []).filter(f => RULES.includes(f.rule)).map(f => {
+    const entry = WORLD.entries.find(x => x.path === f.entry);
+    const e = entry && entry.id ? info[entry.id] : null;
+    return {f, id: e ? e.id : null, status: e ? (e.status || "") : "",
+            superseded_by: e ? (e.superseded_by || null) : null};
+  });
+}
+
 function renderTickets() {
   // 仲裁工单：断言互搏与「结论和流水打架」自动生成（宪章第五条的客观兜底）
-  const RULES = ["CA704", "CA707", "CA709", "CA710", "CA712"];
-  const fs = WORLD.findings.filter(f => RULES.includes(f.rule));
-  const statusOf = {};
-  for (const e of WORLD.entries) if (e.id) statusOf[e.id] = e.status;
-  const idOf = (path) => {
-    const e = WORLD.entries.find(x => x.path === path);
-    return e ? e.id : null;
-  };
+  const rows = ticketRows();
+  const open = rows.filter(r => r.status !== "archived");
+  const done = rows.filter(r => r.status === "archived");
   let html = `<h3>仲裁工单（互搏与对账不一致）</h3>`;
-  if (!fs.length) html += `<div class="empty">没有待仲裁的矛盾。</div>`;
+  if (!open.length) html += `<div class="empty">没有待仲裁的矛盾。</div>`;
   else {
     const options = WORLD.entries.filter(e => e.id).map(e => `<option value="${esc(e.id)}"></option>`).join("");
     html += `<datalist id="entry-ids">${options}</datalist>`;
     html += `<table><tr><th>规则</th><th>条目</th><th>问题</th><th>处置</th></tr>`;
-    for (const f of fs) {
-      const id = idOf(f.entry);
-      const st = statusOf[id] || "";
+    for (const {f, id, status: st} of open) {
       const next = {draft: "trial", trial: "canon"}[st];
       let actions = `<span class="muted">只读模式，不能处置。</span>`;
       if (HEALTH && HEALTH.writable && id) {
@@ -856,6 +860,18 @@ function renderTickets() {
         <td>${esc(f.message)}</td><td class="findings-col">${actions}</td></tr>`;
     }
     html += "</table>";
+  }
+  if (done.length) {
+    html += `<details class="tickets-done"><summary>已降级归档 ${done.length} 条</summary>
+      <p class="muted">归档不改卡上的断言，所以规则还会报这一条；要彻底消掉，得改卡内容或让承接者把断言接过去。</p>
+      <table><tr><th>规则</th><th>条目</th><th>问题</th><th>状态</th></tr>`;
+    for (const {f, id, superseded_by} of done) {
+      html += `<tr><td>${findingLink(f)}</td>
+        <td><code>${esc(f.entry)}</code><br><span class="muted">${esc(id || "")}</span></td>
+        <td>${esc(f.message)}</td><td><span class="badge type">archived</span>
+        <br><span class="muted">${superseded_by ? "承接 " + esc(superseded_by) : "无承接者"}</span></td></tr>`;
+    }
+    html += "</table></details>";
   }
   html += `<p class="muted">治理纪律：升格/降级与写卡同一条路——写完即审，红则回滚；
   降级必须给承接者（superseded_by），上诉窗口 72 小时按 git 最后一次提交计。</p>
@@ -903,7 +919,8 @@ function renderTickets() {
         WORLD = await (await fetch("/api/world")).json();
         // 先重绘再写提示：重绘会替换 #main（提示节点在它里面），顺序反了就只剩空节点
         renderTickets();
-        $("#f-msg").innerHTML = `<span style="color:var(--green)">已更新 ${esc(payload.id)}</span>`;
+        $("#f-msg").innerHTML = `<span style="color:var(--green)">已更新 ${esc(payload.id)}</span>` +
+          (payload.status === "archived" ? `<span class="muted">；工单已移入下方「已降级归档」。</span>` : "");
       } else {
         btn.disabled = false;
         $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("请求失败（" + res.status + "）"))}</span>` +
