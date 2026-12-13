@@ -18,8 +18,15 @@
 </script>
 <link rel="preload" href="fonts/eb-garamond.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/noto-serif-sc-subset-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="fonts/fonts.css">
 <style>
+  @font-face { font-family: 'EB Garamond'; font-style: normal; font-weight: 400 800;
+    font-display: swap; src: url('fonts/eb-garamond.woff2') format('woff2'); }
+  @font-face { font-family: 'Noto Serif SC'; font-style: normal; font-weight: 400;
+    font-display: swap; src: url('fonts/noto-serif-sc-subset-400.woff2') format('woff2'); }
+  @font-face { font-family: 'Noto Serif SC'; font-style: normal; font-weight: 500;
+    font-display: swap; src: url('fonts/noto-serif-sc-subset-500.woff2') format('woff2'); }
+  @font-face { font-family: 'Noto Serif SC'; font-style: normal; font-weight: 600;
+    font-display: swap; src: url('fonts/noto-serif-sc-subset-600.woff2') format('woff2'); }
   :root {
     /* 页面语境（浅色：大理石白）。字体、圆角与节奏全局共用；配色分深浅两套。 */
     --paper: #f8f6f3; --ink: #1a1a1a; --gold: #c9a96e; --gold-deep: #7a5c2a;
@@ -42,7 +49,7 @@
     --texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E");
     --red: #b3261e; --yellow: #8a6d00; --green: #1e7b34; --gray: var(--stone);
     --radius: 2px; --ease: 700ms ease-in-out; --ease-slow: 1000ms ease-in-out;
-    --font-serif: 'EB Garamond','Noto Serif SC','Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun',serif;
+    --font-serif: 'EB Garamond','Noto Serif SC','Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun','Georgia','Times New Roman','DejaVu Serif',serif;
     --font-mono: ui-monospace, Menlo, Consolas, monospace;
   }
   /* 深色主题（暗黑学院）：深棕皮革底、奶白纸面、暗金烫印、墨绿次级面 */
@@ -67,6 +74,7 @@
   }
   /* 纸面语境（浅色主题）：题匾、表格、卡片、代码块 */
   .masthead, table, details, .git-box, pre {
+    color: var(--ink);
     --ink: #1a1a1a; --gold: #c9a96e; --gold-deep: #7a5c2a; --stone: #8a7968;
     --pale: #e8e0d6; --rubric: #8b1a1a;
     --line: rgba(201,169,110,.35); --line-strong: rgba(201,169,110,.6);

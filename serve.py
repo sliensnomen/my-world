@@ -86,6 +86,8 @@ _CTYPES = {
     ".webp": "image/webp",
     ".txt": "text/plain; charset=utf-8",
     ".md": "text/plain; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
 }
 
 
