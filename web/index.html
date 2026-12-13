@@ -53,7 +53,8 @@
     --radius: 0; --ease: 250ms ease-out; --ease-slow: 250ms ease-out;
     --frame-ink: #3d2b1f;
     --font-display: 'UnifrakturMaguntia','Noto Serif SC','Noto Serif CJK SC','Songti SC','SimSun',serif;
-    --corner: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M8 1 L15 8 L8 15 L1 8 Z' fill='none' stroke='%23c9a74e' stroke-width='1.5'/%3E%3Ccircle cx='8' cy='8' r='1.5' fill='%23c9a74e'/%3E%3C/svg%3E");
+    --plus-dim: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M8 2 V14 M2 8 H14' stroke='%238b1a1a' stroke-width='1.5' opacity='0.6'/%3E%3C/svg%3E");
+    --plus-full: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M8 2 V14 M2 8 H14' stroke='%238b1a1a' stroke-width='1.5'/%3E%3C/svg%3E");
     --vine: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='256'%3E%3Cline x1='8' y1='0' x2='8' y2='256' stroke='%232d4a2d' stroke-width='1'/%3E%3Cellipse cx='4' cy='40' rx='4' ry='2' transform='rotate(-30 4 40)' fill='%232d4a2d'/%3E%3Cellipse cx='12' cy='104' rx='4' ry='2' transform='rotate(30 12 104)' fill='%232d4a2d'/%3E%3Cellipse cx='4' cy='168' rx='4' ry='2' transform='rotate(-30 4 168)' fill='%232d4a2d'/%3E%3Cellipse cx='12' cy='232' rx='4' ry='2' transform='rotate(30 12 232)' fill='%232d4a2d'/%3E%3Ccircle cx='8' cy='72' r='3' fill='%238b1a1a'/%3E%3Ccircle cx='8' cy='200' r='3' fill='%238b1a1a'/%3E%3C/svg%3E");
     --font-serif: 'EB Garamond','Noto Serif SC','Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun','Georgia','Times New Roman','DejaVu Serif',serif;
     --font-mono: ui-monospace, Menlo, Consolas, monospace;
@@ -301,21 +302,27 @@
   }
   [data-theme="light"] body { font-size: 1.125rem; }
   /* 双线框：内 1px 金、外 3px 深棕，两层之间隔 8px；四角各一枚 16px 角饰 */
-  [data-theme="light"] .masthead, [data-theme="light"] main {
-    position: relative; border: 1px solid var(--gold); outline: 3px solid var(--frame-ink);
-    outline-offset: 8px; box-shadow: none;
-    background-image: var(--corner), var(--corner), var(--corner), var(--corner);
+  /* 卡片：4px 双线边框、硬阴影、四角「+」角饰，hover 边框转深红 */
+  [data-theme="light"] .masthead, [data-theme="light"] details, [data-theme="light"] .git-box,
+  [data-theme="light"] table {
+    position: relative; border: 4px double var(--frame-ink); outline: none; border-radius: 0;
+    box-shadow: 6px 6px 0 rgba(61,43,31,.8);
+    background-image: var(--plus-dim), var(--plus-dim), var(--plus-dim), var(--plus-dim);
+    background-repeat: no-repeat;
+    background-position: 8px 8px, calc(100% - 8px) 8px, 8px calc(100% - 8px), calc(100% - 8px) calc(100% - 8px);
+    transition: border-color 700ms ease-in-out, box-shadow 700ms ease-in-out; }
+  [data-theme="light"] .masthead:hover, [data-theme="light"] details:hover, [data-theme="light"] .git-box:hover,
+  [data-theme="light"] table:hover {
+    border-color: var(--rubric); box-shadow: 6px 6px 0 rgba(61,43,31,.8);
+    background-image: var(--plus-full), var(--plus-full), var(--plus-full), var(--plus-full); }
+  [data-theme="light"] .masthead { background-color: var(--surface); }
+  /* 正文区仍是一页抄本的双线框：内金外棕，中间隔 8px */
+  [data-theme="light"] main {
+    position: relative; max-width: 960px; padding: 40px; margin-top: 24px; background-color: var(--paper);
+    border: 1px solid var(--gold); outline: 3px solid var(--frame-ink); outline-offset: 8px; box-shadow: none;
+    background-image: var(--plus-dim), var(--plus-dim), var(--plus-dim), var(--plus-dim);
     background-repeat: no-repeat;
     background-position: 10px 10px, calc(100% - 10px) 10px, 10px calc(100% - 10px), calc(100% - 10px) calc(100% - 10px); }
-  [data-theme="light"] .masthead { background-color: var(--surface); }
-  [data-theme="light"] main { max-width: 960px; padding: 40px; margin-top: 24px; background-color: var(--paper); }
-  [data-theme="light"] details, [data-theme="light"] .git-box, [data-theme="light"] table {
-    border: 1px solid var(--gold); outline: 3px solid var(--frame-ink); outline-offset: 8px;
-    border-radius: 0; box-shadow: none; }
-  [data-theme="light"] .masthead:hover { border-color: var(--gold); box-shadow: none;
-    background-image: var(--corner), var(--corner), var(--corner), var(--corner); }
-  [data-theme="light"] details:hover, [data-theme="light"] .git-box:hover, [data-theme="light"] table:hover {
-    border-color: var(--gold); box-shadow: none; background-image: none; }
   /* 页边藤蔓：1px 墨绿线，小叶与朱红小花，单屏两条（题匾与正文各一） */
   [data-theme="light"] .masthead::before, [data-theme="light"] main::before {
     content: ""; position: absolute; left: 12px; top: 28px; bottom: 28px; width: 16px;
@@ -332,9 +339,11 @@
   [data-theme="light"] .entry-detail .body-text p { max-width: 60ch; }
   /* 泥金首字：正文首段首字放大四倍、金 18% 底、深红描边 */
   [data-theme="light"] .entry-detail .body-text > p:first-child::first-letter {
-    float: left; font-family: var(--font-display); font-size: 4em; line-height: .95;
-    padding: 6px 12px; margin: 4px 14px 0 0; color: var(--ink);
-    background: rgba(201,167,78,.18); border: 2px solid var(--rubric); }
+    float: left; font-family: var(--font-display); font-size: 3.75rem; line-height: .8;
+    margin: 4px 8px 0 0; color: var(--gold); background: none; border: none; padding: 0;
+    text-shadow: 0 1px 1px rgba(61,43,31,.25); }
+  [data-theme="light"] .entry-detail .body-text > p:first-child:hover::first-letter {
+    text-shadow: 0 0 8px rgba(201,167,78,.6); }
   /* 羊皮纸按钮：3px 深棕描边 + 内层 1px 金线，hover 转金底红边，按下位移 */
   [data-theme="light"] nav button, [data-theme="light"] main button, [data-theme="light"] #token-bar button {
     background: var(--paper); color: var(--ink); border: 3px solid var(--frame-ink); border-radius: 0;
@@ -356,7 +365,27 @@
     font-weight: 400; letter-spacing: 0; color: var(--ink); }
   [data-theme="light"] main .filters button:hover:not(:disabled) { color: var(--rubric); border-bottom: 1px solid var(--gold); }
   [data-theme="light"] main .filters button.active { color: var(--rubric); font-weight: 600; border-bottom: 1px solid var(--rubric); }
-  [data-theme="light"] input, [data-theme="light"] select { border: 1px solid var(--frame-ink); border-radius: 0; background: var(--paper); }
+  /* 印章主按钮：深红底、羊皮纸字、4px 金色双线、硬阴影，按下去阴影收到 1px */
+  [data-theme="light"] main button.primary, [data-theme="light"] #token-bar button.primary {
+    background: #8b1a1a; color: #f0e6d0; border: 4px double #c9a74e; outline: none;
+    box-shadow: 4px 4px 0 #3d2b1f; padding: 16px 40px; font-weight: 700; letter-spacing: .16em;
+    text-transform: uppercase;
+    transition: background-color 300ms, border-color 300ms, box-shadow 300ms, transform 300ms; }
+  [data-theme="light"] main button.primary:hover:not(:disabled), [data-theme="light"] #token-bar button.primary:hover:not(:disabled) {
+    background: #721515; color: #f0e6d0; border-color: #dfbf66; box-shadow: 5px 5px 0 #3d2b1f; }
+  [data-theme="light"] main button.primary:active:not(:disabled), [data-theme="light"] #token-bar button.primary:active:not(:disabled) {
+    transform: translate(3px, 3px); box-shadow: 1px 1px 0 #3d2b1f; }
+  [data-theme="light"] main button.primary:focus-visible, [data-theme="light"] #token-bar button.primary:focus-visible {
+    outline: 2px solid var(--rubric); outline-offset: 3px; }
+  [data-theme="light"] input, [data-theme="light"] select {
+    background: rgba(240,230,208,.8); border: 2px solid rgba(61,43,31,.3); border-radius: 2px; }
+  [data-theme="light"] input::placeholder { color: rgba(61,43,31,.3); }
+  [data-theme="light"] input:focus-visible, [data-theme="light"] select:focus-visible {
+    border-color: var(--gold); box-shadow: 0 0 8px rgba(201,167,78,.2);
+    outline: 1px solid rgba(139,26,26,.6); outline-offset: 1px; }
+  [data-theme="light"] .field-label, [data-theme="light"] .ticket-panel label[for] {
+    display: block; font-size: .875rem; font-weight: 700; color: var(--rubric);
+    letter-spacing: .16em; text-transform: uppercase; margin-bottom: 8px; }
   @media (max-width: 640px) {
     [data-theme="light"] main { padding: 20px; }
     [data-theme="light"] header h1 { font-size: 2.5rem; }
@@ -681,8 +710,8 @@ function renderEntries(filter, selectedId, findingIdx) {
   ENTRY_FILTER = filter;
   const types = [...new Set(WORLD.entries.map(e => e.type).filter(Boolean))].sort();
   const statuses = [...new Set(WORLD.entries.map(e => e.status).filter(Boolean))].sort();
-  let html = `<div class="search-row"><input type="search" id="entry-search"
-    aria-label="搜索卡片" placeholder="搜 id / 标题 / 路径 / 别名 / 正文摘要，空格分词"
+  let html = `<div class="search-row"><label class="field-label" for="entry-search">搜索卡片</label>
+    <input type="search" id="entry-search" placeholder="搜 id / 标题 / 路径 / 别名 / 正文摘要，空格分词"
     value="${esc(ENTRY_QUERY)}"></div>`;
   html += `<div class="filters">类型：<button type="button" data-f="" class="${!ENTRY_FILTER?'active':''}">全部</button>` +
     types.map(t => `<button type="button" data-f="${esc(t)}" class="${ENTRY_FILTER===t?'active':''}">${esc(t)}</button>`).join("") + `</div>`;
