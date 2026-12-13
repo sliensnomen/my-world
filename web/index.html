@@ -19,6 +19,8 @@
 <link rel="preload" href="fonts/eb-garamond.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/noto-serif-sc-subset-400.woff2" as="font" type="font/woff2" crossorigin>
 <style>
+  @font-face { font-family: 'UnifrakturMaguntia'; font-style: normal; font-weight: 400;
+    font-display: swap; src: url('fonts/unifrakturmaguntia.woff2') format('woff2'); }
   @font-face { font-family: 'EB Garamond'; font-style: normal; font-weight: 400 800;
     font-display: swap; src: url('fonts/eb-garamond.woff2') format('woff2'); }
   @font-face { font-family: 'Noto Serif SC'; font-style: normal; font-weight: 400;
@@ -48,12 +50,17 @@
     --selection: rgba(201,169,110,.3);
     --texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E");
     --red: #b3261e; --yellow: #8a6d00; --green: #1e7b34; --gray: var(--stone);
-    --radius: 2px; --ease: 700ms ease-in-out; --ease-slow: 1000ms ease-in-out;
+    --radius: 0; --ease: 250ms ease-out; --ease-slow: 250ms ease-out;
+    --frame-ink: #3d2b1f;
+    --font-display: 'UnifrakturMaguntia','Noto Serif SC','Noto Serif CJK SC','Songti SC','SimSun',serif;
+    --corner: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M8 1 L15 8 L8 15 L1 8 Z' fill='none' stroke='%23c9a74e' stroke-width='1.5'/%3E%3Ccircle cx='8' cy='8' r='1.5' fill='%23c9a74e'/%3E%3C/svg%3E");
+    --vine: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='256'%3E%3Cline x1='8' y1='0' x2='8' y2='256' stroke='%232d4a2d' stroke-width='1'/%3E%3Cellipse cx='4' cy='40' rx='4' ry='2' transform='rotate(-30 4 40)' fill='%232d4a2d'/%3E%3Cellipse cx='12' cy='104' rx='4' ry='2' transform='rotate(30 12 104)' fill='%232d4a2d'/%3E%3Cellipse cx='4' cy='168' rx='4' ry='2' transform='rotate(-30 4 168)' fill='%232d4a2d'/%3E%3Cellipse cx='12' cy='232' rx='4' ry='2' transform='rotate(30 12 232)' fill='%232d4a2d'/%3E%3Ccircle cx='8' cy='72' r='3' fill='%238b1a1a'/%3E%3Ccircle cx='8' cy='200' r='3' fill='%238b1a1a'/%3E%3C/svg%3E");
     --font-serif: 'EB Garamond','Noto Serif SC','Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun','Georgia','Times New Roman','DejaVu Serif',serif;
     --font-mono: ui-monospace, Menlo, Consolas, monospace;
   }
   /* 深色主题（暗黑学院）：深棕皮革底、奶白纸面、暗金烫印、墨绿次级面 */
   [data-theme="dark"] {
+    --radius: 2px; --ease: 700ms ease-in-out; --ease-slow: 1000ms ease-in-out;
     --paper: #3d2b1f; --ink: #f5f0e1; --gold: #8b7355; --gold-deep: #e3cfa6;
     --stone: #b7a48f; --pale: #5c4033; --rubric: #f0a79a;
     --surface: #f5f0e1; --block-secondary: #2d4a3e;
@@ -263,6 +270,98 @@
   .entry-detail .backlink { font-size: .875rem; }
   .entry-detail .meta-table th { width: 11em; font-weight: 500; letter-spacing: 0; white-space: nowrap; }
   .entry-detail .raw-source { margin-top: 12px; }
+
+  /* 亮色主题（中世纪手抄本）：羊皮纸、金红装饰、双线框、零圆角、无阴影 */
+  [data-theme="light"] {
+    --paper: #f0e6d0; --ink: #3d2b1f; --gold: #c9a74e; --gold-deep: #8b1a1a;
+    --stone: #6f5d4a; --pale: #e6dabb; --rubric: #8b1a1a;
+    --surface: #f0e6d0; --block-secondary: transparent;
+    --line: rgba(61,43,31,.2); --line-strong: rgba(61,43,31,.45);
+    --rule: rgba(61,43,31,.3);
+    --btn-border: #3d2b1f;
+    --btn-primary-bg: #f0e6d0; --btn-primary-fg: #3d2b1f; --btn-primary-border: #8b1a1a;
+    --btn-primary-hover-bg: rgba(201,167,78,.18); --btn-primary-hover-border: #8b1a1a;
+    --input-bg: #f0e6d0; --input-border: rgba(61,43,31,.6);
+    --input-focus-border: #8b1a1a; --input-ring: rgba(139,26,26,.15);
+    --placeholder: rgba(61,43,31,.5);
+    --selection: rgba(201,167,78,.3);
+  }
+  [data-theme="light"] .masthead, [data-theme="light"] table, [data-theme="light"] details,
+  [data-theme="light"] .git-box, [data-theme="light"] pre {
+    --ink: #3d2b1f; --gold: #c9a74e; --gold-deep: #8b1a1a; --stone: #6f5d4a;
+    --pale: #e6dabb; --rubric: #8b1a1a;
+    --line: rgba(61,43,31,.2); --line-strong: rgba(61,43,31,.45);
+    --card-border: #c9a74e; --card-border-hover: #c9a74e;
+    --btn-border: #3d2b1f;
+    --btn-primary-bg: #f0e6d0; --btn-primary-fg: #3d2b1f; --btn-primary-border: #8b1a1a;
+    --btn-primary-hover-bg: rgba(201,167,78,.18); --btn-primary-hover-border: #8b1a1a;
+    --input-bg: #f0e6d0; --input-border: rgba(61,43,31,.6);
+    --input-focus-border: #8b1a1a; --input-ring: rgba(139,26,26,.15);
+    --placeholder: rgba(61,43,31,.5);
+  }
+  [data-theme="light"] body { font-size: 1.125rem; }
+  /* 双线框：内 1px 金、外 3px 深棕，两层之间隔 8px；四角各一枚 16px 角饰 */
+  [data-theme="light"] .masthead, [data-theme="light"] main {
+    position: relative; border: 1px solid var(--gold); outline: 3px solid var(--frame-ink);
+    outline-offset: 8px; box-shadow: none;
+    background-image: var(--corner), var(--corner), var(--corner), var(--corner);
+    background-repeat: no-repeat;
+    background-position: 10px 10px, calc(100% - 10px) 10px, 10px calc(100% - 10px), calc(100% - 10px) calc(100% - 10px); }
+  [data-theme="light"] .masthead { background-color: var(--surface); }
+  [data-theme="light"] main { max-width: 960px; padding: 40px; margin-top: 24px; background-color: var(--paper); }
+  [data-theme="light"] details, [data-theme="light"] .git-box, [data-theme="light"] table {
+    border: 1px solid var(--gold); outline: 3px solid var(--frame-ink); outline-offset: 8px;
+    border-radius: 0; box-shadow: none; }
+  [data-theme="light"] .masthead:hover { border-color: var(--gold); box-shadow: none;
+    background-image: var(--corner), var(--corner), var(--corner), var(--corner); }
+  [data-theme="light"] details:hover, [data-theme="light"] .git-box:hover, [data-theme="light"] table:hover {
+    border-color: var(--gold); box-shadow: none; background-image: none; }
+  /* 页边藤蔓：1px 墨绿线，小叶与朱红小花，单屏两条（题匾与正文各一） */
+  [data-theme="light"] .masthead::before, [data-theme="light"] main::before {
+    content: ""; position: absolute; left: 12px; top: 28px; bottom: 28px; width: 16px;
+    background: var(--vine) repeat-y; pointer-events: none; }
+  [data-theme="light"] header h1 { font-family: var(--font-display); font-size: 3.625rem;
+    color: var(--rubric); letter-spacing: .02em; }
+  [data-theme="light"] main h2 { font-size: 2.75rem; color: var(--rubric); }
+  [data-theme="light"] main h2::before { background: var(--rule); }
+  [data-theme="light"] main h2::after { display: none; }
+  [data-theme="light"] main h3, [data-theme="light"] .git-box h3 {
+    font-size: 1rem; font-weight: 600; letter-spacing: .16em; color: var(--rubric); }
+  [data-theme="light"] main .entry-detail h2.entry-title { font-size: 1.5rem; }
+  [data-theme="light"] th { font-size: .875rem; font-weight: 600; letter-spacing: .16em; }
+  [data-theme="light"] .entry-detail .body-text p { max-width: 60ch; }
+  /* 泥金首字：正文首段首字放大四倍、金 18% 底、深红描边 */
+  [data-theme="light"] .entry-detail .body-text > p:first-child::first-letter {
+    float: left; font-family: var(--font-display); font-size: 4em; line-height: .95;
+    padding: 6px 12px; margin: 4px 14px 0 0; color: var(--ink);
+    background: rgba(201,167,78,.18); border: 2px solid var(--rubric); }
+  /* 羊皮纸按钮：3px 深棕描边 + 内层 1px 金线，hover 转金底红边，按下位移 */
+  [data-theme="light"] nav button, [data-theme="light"] main button, [data-theme="light"] #token-bar button {
+    background: var(--paper); color: var(--ink); border: 3px solid var(--frame-ink); border-radius: 0;
+    outline: 1px solid var(--gold); outline-offset: -5px; box-shadow: none;
+    padding: 14px 32px; font-size: 1rem; font-weight: 600; letter-spacing: .16em;
+    transition: background-color 250ms ease-out, border-color 250ms ease-out, transform 250ms ease-out; }
+  [data-theme="light"] nav button:hover, [data-theme="light"] main button:hover:not(:disabled),
+  [data-theme="light"] #token-bar button:hover:not(:disabled),
+  [data-theme="light"] nav button.active, [data-theme="light"] nav button.active:hover,
+  [data-theme="light"] main button.primary, [data-theme="light"] main button.primary:hover:not(:disabled),
+  [data-theme="light"] #token-bar button.primary, [data-theme="light"] #token-bar button.primary:hover:not(:disabled) {
+    background: rgba(201,167,78,.18); color: var(--rubric); border-color: var(--rubric); box-shadow: none; }
+  [data-theme="light"] nav button:active, [data-theme="light"] main button:active:not(:disabled) { transform: translate(1px, 2px); }
+  [data-theme="light"] nav button:focus-visible, [data-theme="light"] main button:focus-visible,
+  [data-theme="light"] #token-bar button:focus-visible { outline: 2px solid var(--rubric); outline-offset: 2px; }
+  [data-theme="light"] main .filters button, [data-theme="light"] main .filters button:hover:not(:disabled),
+  [data-theme="light"] main .filters button.active {
+    background: none; border: none; outline: none; padding: 0; transform: none;
+    font-weight: 400; letter-spacing: 0; color: var(--ink); }
+  [data-theme="light"] main .filters button:hover:not(:disabled) { color: var(--rubric); border-bottom: 1px solid var(--gold); }
+  [data-theme="light"] main .filters button.active { color: var(--rubric); font-weight: 600; border-bottom: 1px solid var(--rubric); }
+  [data-theme="light"] input, [data-theme="light"] select { border: 1px solid var(--frame-ink); border-radius: 0; background: var(--paper); }
+  @media (max-width: 640px) {
+    [data-theme="light"] main { padding: 20px; }
+    [data-theme="light"] header h1 { font-size: 2.5rem; }
+    [data-theme="light"] nav button, [data-theme="light"] main button { padding: 10px 18px; }
+  }
   @media (max-width: 900px) { .entries-layout { grid-template-columns: 1fr; } }
   @media (max-width: 640px) {
     header { padding: 16px; }
