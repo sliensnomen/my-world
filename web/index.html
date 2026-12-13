@@ -103,8 +103,9 @@
   .home-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
   .home-card { margin: 0; }
   .home-num { font-family: var(--font-display); font-size: 2.125rem; line-height: 1.2; margin: 0 0 8px; }
-  #token-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
-    margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); font-size: .875rem; }
+  #token-bar { position: fixed; top: 0; left: 0; right: 0; z-index: 10; background: var(--surface);
+    border-bottom: 1px solid var(--gold); padding: 12px 24px; display: flex; gap: 8px;
+    align-items: center; flex-wrap: wrap; font-size: .875rem; }
   #token-bar button { border: 1px solid rgba(26,26,26,.35); background: transparent; color: var(--ink);
     padding: 6px 16px; border-radius: 0; cursor: pointer; font-size: .875rem; }
   #token-bar button.primary { background: var(--ink); color: var(--paper); border-color: var(--ink); }
@@ -217,7 +218,9 @@ function askToken() {
   if (tokenWaiter) tokenWaiter(false);
   bar.hidden = false;
   $("#token-input").value = "";
-  $("#token-msg").textContent = "";
+  $("#token-msg").textContent = "填好点「保存并重试」，这次写操作会接着发；不想写就点「取消」。";
+  const near = $("#f-msg") || $("#git-msg");
+  if (near) near.innerHTML = `<span class="muted">这个写操作需要凭据：屏幕顶部已打开凭据输入条。</span>`;
   $("#token-input").focus();
   return new Promise(resolve => { tokenWaiter = resolve; });
 }
@@ -879,12 +882,13 @@ function renderTickets() {
     btn.addEventListener("click", async () => {
       const payload = {id: btn.dataset.id};
       const panel = btn.closest("[data-panel]");
+      const err = panel.querySelector("[data-err]");
+      if (err) err.textContent = "";
       if (btn.dataset.do === "promote") {
         payload.status = btn.dataset.st;
       } else {
         const succ = panel.querySelector("input[list]").value.trim();
         const none = panel.querySelector("[data-none]").checked;
-        const err = panel.querySelector("[data-err]");
         if (none && succ) { err.textContent = "填了承接者就取消勾选「显式无承接者」，二选一。"; return; }
         if (!none && succ && !WORLD.entries.some(e => e.id === succ)) {
           err.textContent = `没有 id 为 ${succ} 的条目；选候选里的，或勾「显式无承接者」。`; return; }
