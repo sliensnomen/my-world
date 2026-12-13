@@ -20,6 +20,7 @@
     --red: #b3261e; --yellow: #8a6d00; --green: #1e7b34; --gray: var(--stone);
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { font-family: var(--font-body); font-size: .9375rem; line-height: 1.7;
     margin: 0; color: var(--ink); background-color: var(--paper);
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E"); }
@@ -102,6 +103,16 @@
   .home-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
   .home-card { margin: 0; }
   .home-num { font-family: var(--font-display); font-size: 2.125rem; line-height: 1.2; margin: 0 0 8px; }
+  #token-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); font-size: .875rem; }
+  #token-bar button { border: 1px solid rgba(26,26,26,.35); background: transparent; color: var(--ink);
+    padding: 6px 16px; border-radius: 0; cursor: pointer; font-size: .875rem; }
+  #token-bar button.primary { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .ticket-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .ticket-panel { margin-top: 8px; padding: 12px; border: 1px solid var(--line-strong);
+    display: flex; flex-direction: column; gap: 6px; min-width: 16em; white-space: normal; }
+  .ticket-panel p { margin: 0; }
+  .ticket-panel [data-err] { color: var(--red); font-size: .8125rem; }
   .git-msg { font-size: .8125rem; min-height: 18px; margin-top: 6px; }
   .git-msg.ok { color: var(--green); }
   .git-msg.err { color: var(--red); }
@@ -166,6 +177,13 @@
     <button data-view="git">版本</button>
     <button data-view="event" id="nav-event" hidden>记账</button>
   </nav>
+  <div id="token-bar" hidden>
+    <label for="token-input">写接口要凭据（服务端 <code>--token</code> 设的那个）</label>
+    <input type="password" id="token-input" autocomplete="off">
+    <button type="button" id="token-save" class="primary">保存并重试</button>
+    <button type="button" id="token-cancel">取消</button>
+    <span class="muted" id="token-msg"></span>
+  </div>
   </div>
 </header>
 <main id="main"></main>
@@ -187,13 +205,21 @@ async function postJSON(path, payload) {
     body: JSON.stringify(payload)});
   let res = await send();
   if (res.status === 401) {
-    const t = prompt("这个写接口要 token（服务端 --token 设置的那个）：");
-    if (t && t.trim()) {
-      sessionStorage.setItem("wgp-token", t.trim());
-      res = await send();
-    }
+    const ok = await askToken();
+    if (ok) res = await send();
   }
   return res;
+}
+
+let tokenWaiter = null;
+function askToken() {
+  const bar = $("#token-bar");
+  if (tokenWaiter) tokenWaiter(false);
+  bar.hidden = false;
+  $("#token-input").value = "";
+  $("#token-msg").textContent = "";
+  $("#token-input").focus();
+  return new Promise(resolve => { tokenWaiter = resolve; });
 }
 
 async function boot() {
@@ -211,6 +237,17 @@ async function boot() {
     `${c.entries} 条目 | ${c.errors} 错误 | ${c.warnings} 警告 | 协议 ${WORLD.protocol_version} / 契约 ${WORLD.contract_version}`;
   document.querySelectorAll("nav button").forEach(b =>
     b.addEventListener("click", () => { location.hash = b.dataset.view; }));
+  $("#token-save").addEventListener("click", () => {
+    const v = $("#token-input").value.trim();
+    if (!v) { $("#token-msg").textContent = "凭据不能为空。"; return; }
+    sessionStorage.setItem("wgp-token", v);
+    $("#token-bar").hidden = true;
+    if (tokenWaiter) { tokenWaiter(true); tokenWaiter = null; }
+  });
+  $("#token-cancel").addEventListener("click", () => {
+    $("#token-bar").hidden = true;
+    if (tokenWaiter) { tokenWaiter(false); tokenWaiter = null; }
+  });
   $("#git-chip").addEventListener("click", () => { location.hash = "git"; });
   window.addEventListener("hashchange", route);
   route();
@@ -783,15 +820,33 @@ function renderTickets() {
   let html = `<h3>仲裁工单（互搏与对账不一致）</h3>`;
   if (!fs.length) html += `<div class="empty">没有待仲裁的矛盾。</div>`;
   else {
+    const options = WORLD.entries.filter(e => e.id).map(e => `<option value="${esc(e.id)}"></option>`).join("");
+    html += `<datalist id="entry-ids">${options}</datalist>`;
     html += `<table><tr><th>规则</th><th>条目</th><th>问题</th><th>处置</th></tr>`;
     for (const f of fs) {
       const id = idOf(f.entry);
       const st = statusOf[id] || "";
       const next = {draft: "trial", trial: "canon"}[st];
-      let actions = "";
+      let actions = `<span class="muted">只读模式，不能处置。</span>`;
       if (HEALTH && HEALTH.writable && id) {
-        if (next) actions += `<button data-act="status" data-id="${esc(id)}" data-st="${next}">升 ${next}</button> `;
-        actions += `<button data-act="archive" data-id="${esc(id)}">降级…</button>`;
+        actions = `<div class="ticket-actions">`;
+        if (next) actions += `<button type="button" data-open="promote" data-id="${esc(id)}">升 ${next}</button>`;
+        actions += `<button type="button" data-open="archive" data-id="${esc(id)}">降级…</button></div>`;
+        if (next) actions += `<div class="ticket-panel" data-panel="promote" data-id="${esc(id)}" hidden>
+          <p>把 <code>${esc(id)}</code> 从 <b>${esc(st)}</b> 升到 <b>${esc(next)}</b>？写完即审，红则回滚。</p>
+          <div class="ticket-actions">
+            <button type="button" class="primary" data-do="promote" data-id="${esc(id)}" data-st="${next}">确认升格</button>
+            <button type="button" data-cancel>取消</button>
+          </div></div>`;
+        actions += `<div class="ticket-panel" data-panel="archive" data-id="${esc(id)}" hidden>
+          <label for="arch-${esc(id)}">承接条目 id</label>
+          <input list="entry-ids" id="arch-${esc(id)}" placeholder="从候选里选一个">
+          <label><input type="checkbox" data-none> 显式无承接者</label>
+          <p class="muted" data-err></p>
+          <div class="ticket-actions">
+            <button type="button" class="primary" data-do="archive" data-id="${esc(id)}">确认降级</button>
+            <button type="button" data-cancel>取消</button>
+          </div></div>`;
       }
       html += `<tr><td>${findingLink(f)}</td>
         <td><code>${esc(f.entry)}</code><br><span class="muted">${esc(st)}</span></td>
@@ -803,16 +858,41 @@ function renderTickets() {
   降级必须给承接者（superseded_by），上诉窗口 72 小时按 git 最后一次提交计。</p>
   <div id="f-msg"></div>`;
   $("#main").innerHTML = html;
-  document.querySelectorAll("[data-act]").forEach(btn =>
+  document.querySelectorAll("[data-open]").forEach(btn =>
+    btn.addEventListener("click", () => {
+      const row = btn.closest("tr");
+      row.querySelectorAll("[data-panel]").forEach(p => p.hidden = true);
+      const panel = row.querySelector(`[data-panel="${btn.dataset.open}"]`);
+      if (!panel) return;
+      panel.hidden = false;
+      const first = panel.querySelector("input:not([type=checkbox]), button");
+      if (first) first.focus();
+    }));
+  document.querySelectorAll("[data-cancel]").forEach(btn =>
+    btn.addEventListener("click", () => {
+      const panel = btn.closest("[data-panel]");
+      panel.hidden = true;
+      const trigger = btn.closest("tr").querySelector(`[data-open="${panel.dataset.panel}"]`);
+      if (trigger) trigger.focus();
+    }));
+  document.querySelectorAll("[data-do]").forEach(btn =>
     btn.addEventListener("click", async () => {
       const payload = {id: btn.dataset.id};
-      if (btn.dataset.act === "status") payload.status = btn.dataset.st;
-      else {
-        const succ = prompt(`降级 ${btn.dataset.id}：承接条目 id（留空 = 显式无承接者，superseded_by: null）`);
-        if (succ === null) return;
+      const panel = btn.closest("[data-panel]");
+      if (btn.dataset.do === "promote") {
+        payload.status = btn.dataset.st;
+      } else {
+        const succ = panel.querySelector("input[list]").value.trim();
+        const none = panel.querySelector("[data-none]").checked;
+        const err = panel.querySelector("[data-err]");
+        if (none && succ) { err.textContent = "填了承接者就取消勾选「显式无承接者」，二选一。"; return; }
+        if (!none && succ && !WORLD.entries.some(e => e.id === succ)) {
+          err.textContent = `没有 id 为 ${succ} 的条目；选候选里的，或勾「显式无承接者」。`; return; }
+        if (!none && !succ) { err.textContent = "降级必须给承接者；确实没有就勾「显式无承接者」。"; return; }
         payload.status = "archived";
-        payload.superseded_by = succ.trim() || null;
+        payload.superseded_by = none ? null : succ;
       }
+      btn.disabled = true;
       const res = await postJSON("/api/status", payload);
       const data = await res.json().catch(() => ({}));
       if (res.status === 200) {
@@ -821,6 +901,7 @@ function renderTickets() {
         renderTickets();
         $("#f-msg").innerHTML = `<span style="color:var(--green)">已更新 ${esc(payload.id)}</span>`;
       } else {
+        btn.disabled = false;
         $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("请求失败（" + res.status + "）"))}</span>` +
           (data.findings || []).map(f => `<p><span class="badge ${f.level}">${f.rule}</span> ${esc(f.message)}</p>`).join("");
       }
