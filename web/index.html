@@ -99,6 +99,9 @@
   .badge-link:hover { text-decoration: underline; }
   tr.finding-target td { background: var(--pale); }
   p.finding-target { background: var(--pale); padding: 4px 8px; border-left: 2px solid var(--gold); }
+  .home-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  .home-card { margin: 0; }
+  .home-num { font-family: var(--font-display); font-size: 2.125rem; line-height: 1.2; margin: 0 0 8px; }
   .git-msg { font-size: .8125rem; min-height: 18px; margin-top: 6px; }
   .git-msg.ok { color: var(--green); }
   .git-msg.err { color: var(--red); }
@@ -154,6 +157,7 @@
     <button class="git-chip" id="git-chip" title="版本管理">版本库加载中…</button>
   </div>
   <nav aria-label="视图">
+    <button data-view="home">总览</button>
     <button data-view="timeline">时间轴</button>
     <button data-view="entries" class="active">台账</button>
     <button data-view="findings">审计</button>
@@ -253,6 +257,67 @@ function timelineCard(e, fmap) {
   </div>`;
 }
 
+function renderHome() {
+  const entries = WORLD.entries || [];
+  const findings = WORLD.findings || [];
+  const byStatus = {};
+  for (const e of entries) {
+    const s = e.status || "（无状态）";
+    byStatus[s] = (byStatus[s] || 0) + 1;
+  }
+  const errs = findings.filter(f => f.level === "error").length;
+  const warns = findings.filter(f => f.level === "warning").length;
+  const infos = findings.length - errs - warns;
+  const tickets = findings.filter(f =>
+    ["CA704", "CA707", "CA709", "CA710", "CA712"].includes(f.rule)).length;
+  const events = TIMELINE.events || [];
+  const unsorted = (TIMELINE.unsorted || []).length;
+  const recent = events.slice(-5).reverse();
+  const dirty = GIT && GIT.repo ? (GIT.dirty_count || 0) : null;
+
+  const statusLinks = Object.keys(byStatus).sort().map(s =>
+    `<a href="#entries" data-home-status="${esc(s)}">${esc(s)} ${byStatus[s]}</a>`).join(" · ");
+  const levelLink = (level, label, n) =>
+    `<a href="#findings" data-home-level="${level}">${label} ${n}</a>`;
+
+  let html = `<h2>总览</h2><p class="muted">打开世界先看这里：有多少卡、哪里有问题、先修什么。每块都能点进去。</p>`;
+  html += `<div class="home-grid">`;
+  html += `<section class="git-box home-card"><h3>条目</h3><p class="home-num">${entries.length}</p>
+    <p>${statusLinks || '<span class="muted">还没有条目。</span>'}</p>
+    <p><a href="#entries">去台账找卡 →</a></p></section>`;
+  html += `<section class="git-box home-card"><h3>审计</h3>
+    <p class="home-num">${findings.length ? errs + warns + infos : 0}</p>
+    <p>${levelLink("error", "错误", errs)} · ${levelLink("warning", "警告", warns)} · ${levelLink("info", "提示", infos)}</p>
+    <p>${findings.length ? '<a href="#findings">按卡去修 →</a>' : '<span class="muted">目前没有 findings，不代表历史永远干净。</span>'}</p></section>`;
+  html += `<section class="git-box home-card"><h3>待办</h3>
+    <p>${tickets ? `<a href="#tickets">待仲裁 ${tickets} 条 →</a>` : '<span class="muted">没有待仲裁的矛盾。</span>'}</p>
+    <p>${unsorted ? `<a href="#timeline">未定序事件 ${unsorted} 个 →</a>` : '<span class="muted">没有未定序事件。</span>'}</p>
+    <p>${dirty === null ? '<span class="muted">尚未初始化版本库。</span>'
+      : (dirty ? `<a href="#git">未提交改动 ${dirty} 处 →</a>` : '<span class="muted">版本库工作区干净。</span>')}</p></section>`;
+  html += `</div>`;
+  html += `<h3>最近流水</h3>`;
+  if (recent.length) {
+    html += recent.map(e =>
+      `<p><span class="muted">${esc(e.when || "（未写时间）")}</span>
+       <a href="#entry/${encodeURIComponent(e.id)}">${esc(e.title || e.id)}</a>
+       <span class="badge type">${esc(e.event_kind || "事件")}</span></p>`).join("");
+    html += `<p><a href="#timeline">看完整时间轴 →</a></p>`;
+  } else {
+    html += `<p class="muted">还没有事件卡。可写模式下到「记账」记第一笔，或直接写一张 type: event 的卡。</p>`;
+  }
+  $("#main").innerHTML = html;
+  document.querySelectorAll("[data-home-status]").forEach(a =>
+    a.addEventListener("click", () => {
+      ENTRY_STATUS = a.dataset.homeStatus === "（无状态）" ? null : a.dataset.homeStatus;
+      ENTRY_FILTER = null; ENTRY_QUERY = "";
+    }));
+  document.querySelectorAll("[data-home-level]").forEach(a =>
+    a.addEventListener("click", () => {
+      FINDING_LEVEL = a.dataset.homeLevel || "";
+      FINDING_PACK = "";
+    }));
+}
+
 function renderTimeline() {
   const T = TIMELINE || {events: [], unsorted: []};
   const all = (T.events || []).concat(T.unsorted || []);
@@ -290,7 +355,7 @@ function renderTimeline() {
 
 let ENTRY_FILTER = null, ENTRY_STATUS = null, ENTRY_QUERY = "";
 let CURRENT_ENTRY = null, DETAIL_RETURN = null, detailSeq = 0;
-const VIEW_LABEL = {timeline: "时间轴", entries: "台账", findings: "审计",
+const VIEW_LABEL = {home: "总览", timeline: "时间轴", entries: "台账", findings: "审计",
                     ledger: "流水", tickets: "工单", git: "版本", event: "记账"};
 
 function entryIdOf(path) {
@@ -537,9 +602,8 @@ function route() {
     showEntry(id, sep >= 0 ? rest.slice(sep + 9) : null);
     return;
   }
-  const hasTimeline = (TIMELINE.events || []).length || (TIMELINE.unsorted || []).length;
   const valid = [...document.querySelectorAll("nav button")].filter(b => !b.hidden).map(b => b.dataset.view);
-  const view = valid.includes(h) ? h : (hasTimeline ? "timeline" : "entries");
+  const view = valid.includes(h) ? h : "home";
   document.querySelectorAll("nav button").forEach(b =>
     b.classList.toggle("active", b.dataset.view === view));
   render(view);
@@ -967,7 +1031,8 @@ git commit -m "初始世界"</pre>
 
 function render(view) {
   CURRENT_VIEW = view;
-  if (view === "timeline") renderTimeline();
+  if (view === "home") renderHome();
+  else if (view === "timeline") renderTimeline();
   else if (view === "entries") renderEntries(ENTRY_FILTER, CURRENT_ENTRY);
   else if (view === "findings") renderFindings();
   else if (view === "ledger") renderLedger();
