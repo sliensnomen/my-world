@@ -241,7 +241,6 @@
   .git-msg.ok { color: var(--green); }
   .git-msg.err { color: var(--red); }
   .git-table td:first-child { width: 28px; }
-  .git-table code { font-size: .75rem; }
   .git-log-item { padding: 8px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
   .git-log-item:hover { background: var(--pale); }
   .git-log-item .hash { color: var(--stone); margin-right: 8px; }
@@ -550,7 +549,7 @@ function timelineCard(e, fmap) {
       <div class="body">
         ${body}
         ${legs ? `<table>${legs}</table>` : ""}
-        <p class="muted"><code>${esc(e.id)}</code> · <a href="#entry/${encodeURIComponent(e.id)}">读这张卡</a></p>
+        <p class="muted">${esc(e.id)} · <a href="#entry/${encodeURIComponent(e.id)}">读这张卡</a></p>
       </div>
     </details>
   </div>`;
@@ -662,11 +661,11 @@ function entryIdOf(path) {
 }
 function pathLink(path) {
   const id = entryIdOf(path);
-  return id ? `<a href="#entry/${encodeURIComponent(id)}"><code>${esc(path)}</code></a>` : `<code>${esc(path)}</code>`;
+  return id ? `<a href="#entry/${encodeURIComponent(id)}">${esc(path)}</a>` : `${esc(path)}`;
 }
 function idLink(id) {
   return WORLD.entries.some(e => e.id === id)
-    ? `<a href="#entry/${encodeURIComponent(id)}"><code>${esc(id)}</code></a>` : `<code>${esc(id)}</code>`;
+    ? `<a href="#entry/${encodeURIComponent(id)}">${esc(id)}</a>` : `${esc(id)}`;
 }
 
 function entryMatches(e) {
@@ -796,9 +795,9 @@ function entryDetailHTML(data, rawText) {
   };
   const legLinks = v => (Array.isArray(v) ? v : [v]).filter(x => x !== undefined && x !== null && x !== "")
     .map(x => WORLD.entries.some(en => en.id === x)
-      ? `<a href="#entry/${encodeURIComponent(x)}"><code>${esc(x)}</code></a>` : `<code>${esc(x)}</code>`).join("、");
-  add("id", `<code>${esc(e.id)}</code>`);
-  add("文件", `<code>${esc(e.path)}</code>`);
+      ? `<a href="#entry/${encodeURIComponent(x)}">${esc(x)}</a>` : `${esc(x)}`).join("、");
+  add("id", `${esc(e.id)}`);
+  add("文件", `${esc(e.path)}`);
   add("标题", esc(e.title));
   add("类型", esc(e.type));
   add("状态", esc(e.status));
@@ -846,9 +845,9 @@ function relationTable(data) {
     const out = r.source === id;
     const other = out ? r.target : r.source;
     const known = WORLD.entries.some(e => e.id === other);
-    const link = known ? `<a href="#entry/${encodeURIComponent(other)}"><code>${esc(other)}</code></a>`
-      : `<code>${esc(other)}</code><span class="muted">（悬空）</span>`;
-    return `<tr><td>${out ? "出" : "入"}</td><td><code>${esc(r.type)}</code></td><td>${link}</td></tr>`;
+    const link = known ? `<a href="#entry/${encodeURIComponent(other)}">${esc(other)}</a>`
+      : `${esc(other)}<span class="muted">（悬空）</span>`;
+    return `<tr><td>${out ? "出" : "入"}</td><td>${esc(r.type)}</td><td>${link}</td></tr>`;
   }).join("");
   return `<table><tr><th>方向</th><th>关系</th><th>对方</th></tr>${rows}</table>`;
 }
@@ -939,7 +938,7 @@ function renderFindings() {
     const id = entryIdOf(path);
     const entry = id ? WORLD.entries.find(e => e.id === id) : null;
     const title = id
-      ? `<a href="#entry/${encodeURIComponent(id)}">${esc(entry.title || id)}</a>` : `<code>${esc(path)}</code>`;
+      ? `<a href="#entry/${encodeURIComponent(id)}">${esc(entry.title || id)}</a>` : `${esc(path)}`;
     const warns = fs.filter(f => f.level === "warning").length;
     const infos = fs.length - errs - warns;
     html += `<details open><summary>${title} <span class="muted">${esc(path)}</span> ` +
@@ -1006,7 +1005,7 @@ function renderLedger() {
     for (const p of persons) {
       const acts = L.membership[p];
       const txt = Object.entries(acts).map(([o, a]) => `${a === "join" ? "在" : "已离开"} ${o}`).join("；");
-      html += `<tr><td><code>${esc(p)}</code></td><td>${esc(txt)}</td></tr>`;
+      html += `<tr><td>${esc(p)}</td><td>${esc(txt)}</td></tr>`;
     }
     html += "</table>";
   }
@@ -1099,7 +1098,7 @@ function renderTickets() {
         if (next) actions += `<button type="button" data-open="promote" data-id="${esc(id)}">升 ${next}</button>`;
         actions += `<button type="button" data-open="archive" data-id="${esc(id)}">降级…</button></div>`;
         if (next) actions += `<div class="ticket-panel" data-panel="promote" data-id="${esc(id)}" hidden>
-          <p>把 <code>${esc(id)}</code> 从 <b>${esc(st)}</b> 升到 <b>${esc(next)}</b>？写完即审，红则回滚。</p>
+          <p>把 ${esc(id)} 从 <b>${esc(st)}</b> 升到 <b>${esc(next)}</b>？写完即审，红则回滚。</p>
           <div class="ticket-actions">
             <button type="button" class="primary" data-do="promote" data-id="${esc(id)}" data-st="${next}">确认升格</button>
             <button type="button" data-cancel>取消</button>
@@ -1115,7 +1114,7 @@ function renderTickets() {
           </div></div>`;
       }
       html += `<tr><td>${findingLink(f)}</td>
-        <td><code>${esc(f.entry)}</code><br><span class="muted">${esc(st)}</span></td>
+        <td>${esc(f.entry)}<br><span class="muted">${esc(st)}</span></td>
         <td>${esc(f.message)}</td><td class="findings-col">${actions}</td></tr>`;
     }
     html += "</table>";
@@ -1126,7 +1125,7 @@ function renderTickets() {
       <table><tr><th>规则</th><th>条目</th><th>问题</th><th>状态</th></tr>`;
     for (const {f, id, superseded_by} of done) {
       html += `<tr><td>${findingLink(f)}</td>
-        <td><code>${esc(f.entry)}</code><br><span class="muted">${esc(id || "")}</span></td>
+        <td>${esc(f.entry)}<br><span class="muted">${esc(id || "")}</span></td>
         <td>${esc(f.message)}</td><td><span class="badge type">archived</span>
         <br><span class="muted">${superseded_by ? "承接 " + esc(superseded_by) : "无承接者"}</span></td></tr>`;
     }
@@ -1263,10 +1262,10 @@ git commit -m "初始世界"</pre>
   const branches = (GIT_BRANCHES && GIT_BRANCHES.branches) || [];
   const branch = GIT.branch || (GIT.detached ? "未在分支上" : "（未知）");
   let html = `<h2>版本</h2>
-    <p class="muted">当前分支 <code>${esc(branch)}</code> · 最新提交 <code>${esc(GIT.head || "（还没有提交）")}</code>
+    <p class="muted">当前分支 ${esc(branch)} · 最新提交 ${esc(GIT.head || "（还没有提交）")}
     · 只写本地版本库，不自动推送；升格仍走合并请求和持续集成。</p>`;
   if (!writable) {
-    html += `<p class="muted">只读模式：启动 <code>serve.py --writable</code> 后才能提交、建分支、切分支。</p>`;
+    html += `<p class="muted">只读模式：启动 serve.py --writable 后才能提交、建分支、切分支。</p>`;
   }
 
   html += `<section class="git-box"><h3>未提交改动 <span class="muted">${changes.length} 处</span></h3>`;
@@ -1278,7 +1277,7 @@ git commit -m "初始世界"</pre>
     for (const c of changes) {
       const label = changeLabel(c);
       html += `<tr><td><input type="checkbox" class="git-file" value="${esc(c.path)}" checked></td>
-        <td><code>${esc(c.path)}</code>${c.orig_path ? `<br><span class="muted">原 ${esc(c.orig_path)}</span>` : ""}</td>
+        <td>${esc(c.path)}${c.orig_path ? `<br><span class="muted">原 ${esc(c.orig_path)}</span>` : ""}</td>
         <td><span class="badge warning">${esc(label)}</span></td></tr>`;
     }
     html += `</table>
@@ -1294,8 +1293,8 @@ git commit -m "初始世界"</pre>
   html += `<table class="git-table"><tr><th></th><th>分支</th><th>最新提交</th><th></th></tr>`;
   for (const b of branches) {
     const disabled = !writable || b.current || GIT.dirty;
-    html += `<tr><td>${b.current ? "●" : ""}</td><td><code>${esc(b.name)}</code></td>
-      <td><code>${esc(b.head || "")}</code></td>
+    html += `<tr><td>${b.current ? "●" : ""}</td><td>${esc(b.name)}</td>
+      <td>${esc(b.head || "")}</td>
       <td>${b.current ? `<span class="muted">当前</span>` :
         `<button data-branch="${esc(b.name)}" ${disabled ? "disabled" : ""}>切到</button>`}</td></tr>`;
   }
