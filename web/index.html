@@ -391,6 +391,17 @@
     [data-theme="light"] header h1 { font-size: 2.5rem; }
     [data-theme="light"] nav button, [data-theme="light"] main button { padding: 10px 18px; }
   }
+  /* 主题切换：从按钮处展开的圆形扩散（View Transitions）；减少动态时不播，直接切换 */
+  ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+  ::view-transition-old(root) { z-index: 1; }
+  ::view-transition-new(root) { z-index: 2; }
+  @media (prefers-reduced-motion: no-preference) {
+    ::view-transition-new(root) { animation: theme-reveal 700ms ease-in-out; }
+  }
+  @keyframes theme-reveal {
+    from { clip-path: circle(0 at var(--vt-x, 50%) var(--vt-y, 0)); }
+    to { clip-path: circle(var(--vt-r, 150vmax) at var(--vt-x, 50%) var(--vt-y, 0)); }
+  }
   @media (max-width: 900px) { .entries-layout { grid-template-columns: 1fr; } }
   @media (max-width: 640px) {
     header { padding: 16px; }
@@ -504,10 +515,22 @@ async function boot() {
     themeBtn.textContent = document.documentElement.dataset.theme === "dark" ? "切到浅色" : "切到深色";
   };
   themeBtn.addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    try { localStorage.setItem("wgp-theme", next); } catch (e) { /* 存不了就只在本次生效 */ }
-    syncThemeLabel();
+    const root = document.documentElement;
+    const next = root.dataset.theme === "dark" ? "light" : "dark";
+    const apply = () => {
+      root.dataset.theme = next;
+      try { localStorage.setItem("wgp-theme", next); } catch (e) { /* 存不了就只在本次生效 */ }
+      syncThemeLabel();
+    };
+    const reduced = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced || !document.startViewTransition) { apply(); return; }
+    const rect = themeBtn.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    const r = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
+    root.style.setProperty("--vt-x", x + "px");
+    root.style.setProperty("--vt-y", y + "px");
+    root.style.setProperty("--vt-r", r + "px");
+    document.startViewTransition(apply);
   });
   syncThemeLabel();
   window.addEventListener("hashchange", route);
