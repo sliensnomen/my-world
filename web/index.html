@@ -243,6 +243,13 @@
   .ticket-panel p { margin: 0; }
   .ticket-panel [data-err] { color: var(--red); font-size: .875rem; }
   .leg-err { color: var(--red); font-size: .8125rem; margin-left: 6px; }
+  .tl-slot { margin: 0 0 12px -35px; opacity: .35; transition: opacity .2s; }
+  .tl-slot:hover, .tl-slot:focus-within { opacity: 1; }
+  .tl-slot button { width: 24px; height: 24px; padding: 0; line-height: 1; cursor: pointer;
+    border: 1px solid var(--line-strong); border-radius: var(--radius);
+    background: var(--surface); color: var(--ink); font-size: .875rem; }
+  #f-slot-clear { margin-left: 8px; background: none; border: none; padding: 0; cursor: pointer;
+    color: var(--rubric); text-decoration: underline; font: inherit; }
   .tl-item.flash .tl-card { background: var(--pale); }
   .git-msg { font-size: .875rem; min-height: 18px; margin-top: 6px; }
   .git-msg.ok { color: var(--green); }
@@ -702,20 +709,51 @@ function renderTimeline() {
     `</div>`;
   html += `<p class="muted">按 when_sort（作者给的先后序号）排；同序号按 id 稳定排序。` +
     `${unsorted.length ? `另有 ${unsorted.length} 个事件没写 when_sort，放在下方「未定序」，不替它们猜先后。` : ""}</p>`;
-  html += events.length
-    ? `<div class="timeline">${events.map(e => timelineCard(e, fmap)).join("")}</div>`
-    : `<div class="empty">当前筛选下没有已定序的事件。</div>`;
+  const canWrite = !!(HEALTH && HEALTH.writable);
+  const slot = (sort, glyph, label) => canWrite
+    ? `<div class="tl-slot"><button type="button" data-sort="${fmtSort(sort)}" data-label="${esc(label)}"
+        title="${esc(label)}">${glyph}</button></div>` : "";
+  const name = e => e.title || e.id;
+  if (!events.length) {
+    html += `<div class="empty">当前筛选下没有已定序的事件。</div>`;
+  } else {
+    const first = events[0];
+    html += `<div class="timeline">` +
+      slot(first.when_sort - 1, "＋", `排在最前（早于「${name(first)}」）`);
+    events.forEach((e, i) => {
+      html += timelineCard(e, fmap);
+      const nxt = events[i + 1];
+      if (nxt) {
+        if (nxt.when_sort - e.when_sort > 1e-6) {
+          html += slot((e.when_sort + nxt.when_sort) / 2, "＋",
+            `在「${name(e)}」之后、「${name(nxt)}」之前`);
+        }
+        html += slot(e.when_sort, "＝", `与「${name(e)}」同刻`);
+      } else {
+        html += slot(e.when_sort + 1, "＋", `排在最后（晚于「${name(e)}」）`);
+        html += slot(e.when_sort, "＝", `与「${name(e)}」同刻`);
+      }
+    });
+    html += `</div>`;
+  }
   if (unsorted.length) {
     html += `<h3>未定序</h3><p class="muted">这些事件没有 when_sort；想给它们排先后，去卡片里补一个序号。</p>`;
     html += `<div class="timeline unsorted">${unsorted.map(e => timelineCard(e, fmap)).join("")}</div>`;
   }
   $("#main").innerHTML = html;
+  document.querySelectorAll(".tl-slot button").forEach(b =>
+    b.addEventListener("click", () => {
+      EVENT_PREFILL = {sort: Number(b.dataset.sort), label: b.dataset.label};
+      location.hash = "event";
+    }));
   document.querySelectorAll(".filters a[data-tk]").forEach(a =>
     a.addEventListener("click", () => { tlKind = a.dataset.tk || ""; renderTimeline(); }));
   document.querySelectorAll(".filters a[data-ts]").forEach(a =>
     a.addEventListener("click", () => { tlStatus = a.dataset.ts || ""; renderTimeline(); }));
 }
 
+let EVENT_PREFILL = null;
+const fmtSort = n => String(Number(Number(n).toFixed(6)));
 let ENTRY_FILTER = null, ENTRY_STATUS = null, ENTRY_QUERY = "";
 let CURRENT_ENTRY = null, DETAIL_RETURN = null, detailSeq = 0;
 const VIEW_LABEL = {home: "总览", timeline: "时间轴", entries: "台账", findings: "审计",
@@ -1094,10 +1132,15 @@ function renderLedger() {
 function renderEventForm() {
   const legs = (HEALTH && HEALTH.required_legs) || REQUIRED_FALLBACK;
   const kinds = Object.keys(legs).sort();
+  const prefill = EVENT_PREFILL;
+  EVENT_PREFILL = null;
   const candidates = WORLD.entries.filter(e => e.id)
     .map(e => `<option value="${esc(e.id)}">${esc(e.title || e.id)}</option>`).join("");
   const html = `<h3>记一笔流水</h3>
-  <p class="muted">腿（by / to / object…）可以从已有条目里选，也可以手敲；必填腿没填会先拦下来。</p>
+  <p class="muted" id="f-slot">${prefill
+    ? `插入位置：${esc(prefill.label)}（when_sort = ${fmtSort(prefill.sort)}）
+       <button type="button" id="f-slot-clear">取消插入，改手填</button>`
+    : "腿（by / to / object…）可以从已有条目里选，也可以手敲；必填腿没填会先拦下来。也可以从时间轴的「＋」插进来。"}</p>
   <datalist id="leg-ids">${candidates}</datalist>
   <table style="max-width:640px">
     <tr><td>种类</td><td><select id="f-kind">${kinds.map(k=>`<option>${k}</option>`).join("")}</select></td></tr>
@@ -1129,6 +1172,13 @@ function renderEventForm() {
   };
   $("#f-kind").addEventListener("change", drawLegs);
   drawLegs();
+  if (prefill) {
+    $("#f-when-sort").value = fmtSort(prefill.sort);
+    $("#f-slot-clear").addEventListener("click", () => {
+      $("#f-when-sort").value = "";
+      $("#f-slot").textContent = "已取消插入，排序键可以手填。";
+    });
+  }
   $("#f-submit").addEventListener("click", async () => {
     const kind = $("#f-kind").value;
     const req = legs[kind] || [];
