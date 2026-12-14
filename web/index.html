@@ -421,6 +421,8 @@
   [data-theme="dark"] .git-box:hover h3::before { width: 6rem; background: #8b7355; }
   [data-theme="dark"] .entry-row.active { border-left: 4px solid var(--gold); padding-left: 12px; }
   [data-theme="dark"] main h2::before { background: linear-gradient(to right, transparent, var(--gold), transparent); }
+  /* 输入框底色恒为奶白，文字固定深棕——放在皮革页面上的搜索框也要读得清 */
+  [data-theme="dark"] input, [data-theme="dark"] select { color: #3d2b1f; }
   [data-theme="dark"] input:focus-visible, [data-theme="dark"] select:focus-visible {
     border-color: #8b7355; outline: none;
     box-shadow: 0 0 0 2px #f5f0e1, 0 0 0 4px rgba(139,115,85,.3); }
