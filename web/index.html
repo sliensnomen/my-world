@@ -398,9 +398,8 @@
   }
   /* 深色细节（按仓库主组件）：纸卡纸纹、暖光遮罩淡入、金线、书脊、皮革顶影、聚焦环 */
   [data-theme="dark"] {
-    --paper-grain: url("data:image/svg+xml,%3Csvg width='100' height='100' viewBox='0 0 100 100' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100' height='100' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
+    --paper-grain: url("data:image/svg+xml,%3Csvg width='100' height='100' viewBox='0 0 100 100' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100' height='100' filter='url(%23n)' opacity='0.055'/%3E%3C/svg%3E");
   }
-  [data-theme="dark"] body { min-height: 100vh; box-shadow: inset 0 2px 4px rgba(0,0,0,.3); }
   [data-theme="dark"] .masthead, [data-theme="dark"] details, [data-theme="dark"] .git-box,
   [data-theme="dark"] table, [data-theme="dark"] pre { background-image: var(--paper-grain); }
   [data-theme="dark"] details, [data-theme="dark"] .git-box, [data-theme="dark"] .masthead { position: relative; }
