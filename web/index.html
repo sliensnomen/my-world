@@ -41,6 +41,7 @@
     --btn-border: rgba(26,26,26,.35);
     --btn-primary-bg: #1a1a1a; --btn-primary-fg: #f8f6f3; --btn-primary-border: #1a1a1a;
     --btn-primary-hover-bg: #8b1a1a; --btn-primary-hover-border: #8b1a1a;
+    --btn-primary-hover-fg: var(--btn-primary-fg); --btn-primary-active-bg: var(--btn-primary-hover-bg);
     --btn-primary-shadow: none; --btn-primary-shadow-hover: none;
     --input-bg: #f8f6f3; --input-border: rgba(201,169,110,.6);
     --input-focus-border: #c9a96e; --input-ring: rgba(201,169,110,.15);
@@ -69,11 +70,12 @@
     --rule: rgba(139,115,85,.4);
     --btn-border: rgba(245,240,225,.4);
     --btn-primary-bg: #3d2b1f; --btn-primary-fg: rgba(245,240,225,.85); --btn-primary-border: rgba(139,115,85,.45);
-    --btn-primary-hover-bg: #5c4033; --btn-primary-hover-border: rgba(139,115,85,.8);
-    --btn-primary-shadow: 0 4px 10px rgba(61,43,31,.2); --btn-primary-shadow-hover: 0 4px 18px rgba(61,43,31,.2);
+    --btn-primary-hover-bg: #322317; --btn-primary-hover-border: rgba(139,115,85,.8);
+    --btn-primary-hover-fg: #f5f0e1; --btn-primary-active-bg: #24190f;
+    --btn-primary-shadow: 0 4px 10px rgba(61,43,31,.2); --btn-primary-shadow-hover: 0 8px 18px rgba(61,43,31,.35);
     --input-bg: rgba(245,240,225,.9); --input-border: rgba(139,115,85,.3);
     --input-focus-border: rgba(139,115,85,.8); --input-ring: rgba(139,115,85,.15);
-    --placeholder: rgba(92,64,51,.5);
+    --placeholder: rgba(139,115,85,.5);
     --badge-error-bg: #5a2a26; --badge-warning-bg: #5a4a22; --badge-info-bg: #25384f;
     --badge-info-fg: #a9c8ec; --badge-known-bg: #2d4a3e;
     --selection: rgba(139,115,85,.45);
@@ -180,8 +182,9 @@
     box-shadow: var(--card-shadow); margin-bottom: 16px;
     transition: box-shadow var(--ease-slow), border-color var(--ease-slow); }
   .git-box { padding: 40px; margin: 16px 0; }
-  details:hover, .git-box:hover, table:hover, .masthead:hover {
-    border-color: var(--card-border-hover); box-shadow: var(--card-shadow-hover); background-image: var(--card-glow); }
+  table:hover { border-color: var(--card-border-hover); box-shadow: var(--card-shadow-hover); }
+  details:hover, .git-box:hover, .masthead:hover {
+    border-color: var(--card-border-hover); box-shadow: var(--card-shadow-hover); }
   summary { padding: 16px 20px; cursor: pointer; }
   details .body { padding: 0 20px 20px; }
   pre { background: var(--pale); border: 1px solid var(--line); padding: 16px; overflow-x: auto;
@@ -211,8 +214,10 @@
   main button.primary, #token-bar button.primary { background: var(--btn-primary-bg); color: var(--btn-primary-fg);
     border-color: var(--btn-primary-border); box-shadow: var(--btn-primary-shadow); padding: 16px 40px; }
   main button.primary:hover:not(:disabled), #token-bar button.primary:hover:not(:disabled) {
-    background: var(--btn-primary-hover-bg); border-color: var(--btn-primary-hover-border);
-    box-shadow: var(--btn-primary-shadow-hover); }
+    background: var(--btn-primary-hover-bg); color: var(--btn-primary-hover-fg);
+    border-color: var(--btn-primary-hover-border); box-shadow: var(--btn-primary-shadow-hover); }
+  main button.primary:active:not(:disabled), #token-bar button.primary:active:not(:disabled),
+  nav button.active:active { background: var(--btn-primary-active-bg); }
   main button:active:not(:disabled) { filter: brightness(.9); }
   main button:disabled { opacity: .45; cursor: not-allowed; }
   main .filters button { background: none; border: none; padding: 0; margin-right: 12px;
@@ -391,6 +396,41 @@
     [data-theme="light"] header h1 { font-size: 2.5rem; }
     [data-theme="light"] nav button, [data-theme="light"] main button { padding: 10px 18px; }
   }
+  /* 深色细节（按仓库主组件）：纸卡纸纹、暖光遮罩淡入、金线、书脊、皮革顶影、聚焦环 */
+  [data-theme="dark"] {
+    --paper-grain: url("data:image/svg+xml,%3Csvg width='100' height='100' viewBox='0 0 100 100' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100' height='100' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
+  }
+  [data-theme="dark"] body { min-height: 100vh; box-shadow: inset 0 2px 4px rgba(0,0,0,.3); }
+  [data-theme="dark"] .masthead, [data-theme="dark"] details, [data-theme="dark"] .git-box,
+  [data-theme="dark"] table, [data-theme="dark"] pre { background-image: var(--paper-grain); }
+  [data-theme="dark"] details, [data-theme="dark"] .git-box, [data-theme="dark"] .masthead { position: relative; }
+  [data-theme="dark"] details::after, [data-theme="dark"] .git-box::after, [data-theme="dark"] .masthead::after {
+    content: ""; position: absolute; inset: 0; opacity: 0; pointer-events: none;
+    background: radial-gradient(circle at top right, rgba(245,230,180,.2), transparent 55%);
+    transition: opacity 1000ms ease-in-out; }
+  [data-theme="dark"] details:hover::after, [data-theme="dark"] .git-box:hover::after,
+  [data-theme="dark"] .masthead:hover::after { opacity: 1; }
+  [data-theme="dark"] .git-box p, [data-theme="dark"] details .body p {
+    color: rgba(61,43,31,.75); transition: color 700ms ease-in-out; }
+  [data-theme="dark"] .git-box:hover p, [data-theme="dark"] details:hover .body p { color: rgba(61,43,31,.95); }
+  [data-theme="dark"] .git-box h3 { transition: color 700ms ease-in-out; }
+  [data-theme="dark"] .git-box:hover h3 { color: #2d2016; }
+  [data-theme="dark"] .git-box h3::before { content: ""; display: block; width: 3rem; height: 1px;
+    background: rgba(139,115,85,.4); margin-bottom: 1.5rem;
+    transition: width 1000ms ease-in-out, background-color 1000ms ease-in-out; }
+  [data-theme="dark"] .git-box:hover h3::before { width: 6rem; background: #8b7355; }
+  [data-theme="dark"] .entry-row.active { border-left: 4px solid var(--gold); padding-left: 12px; }
+  [data-theme="dark"] main h2::before { background: linear-gradient(to right, transparent, var(--gold), transparent); }
+  [data-theme="dark"] input:focus-visible, [data-theme="dark"] select:focus-visible {
+    border-color: #8b7355; outline: none;
+    box-shadow: 0 0 0 2px #f5f0e1, 0 0 0 4px rgba(139,115,85,.3); }
+  /* 入场与呼吸：只在切换视图时整页播一次；减少动态时不播 */
+  @media (prefers-reduced-motion: no-preference) {
+    [data-theme="dark"] #main.view-enter { animation: da-fade-in .5s ease-out both; }
+    [data-theme="dark"] .loading { animation: da-pulse 1.4s ease-in-out infinite; }
+  }
+  @keyframes da-fade-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes da-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .7; } }
   /* 主题切换：从按钮处展开的圆形扩散（View Transitions）；减少动态时不播，直接切换 */
   ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
   ::view-transition-old(root) { z-index: 1; }
@@ -772,7 +812,7 @@ async function loadEntryDetail(id, findingIdx) {
   const box = $("#entry-detail");
   if (!box) return;
   const seq = ++detailSeq;
-  box.innerHTML = `<div class="empty">加载中…</div>`;
+  box.innerHTML = `<div class="empty loading">加载中…</div>`;
   let data;
   try {
     const res = await fetch("/api/entry/" + encodeURIComponent(id));
@@ -897,6 +937,15 @@ function showEntry(id, findingIdx) {
     b.classList.toggle("active", b.dataset.view === "entries"));
   CURRENT_VIEW = "entries";
   renderEntries(ENTRY_FILTER, id, findingIdx);
+  enterView();
+}
+
+function enterView() {
+  const main = $("#main");
+  if (!main) return;
+  main.classList.remove("view-enter");
+  void main.offsetWidth;
+  main.classList.add("view-enter");
 }
 
 function route() {
@@ -908,6 +957,7 @@ function route() {
       b.classList.toggle("active", b.dataset.view === "findings"));
     CURRENT_VIEW = "findings";
     renderFindings();
+    enterView();
     const row = document.querySelector(`[data-finding="${idx}"]`);
     if (row) {
       row.scrollIntoView({block: "center"});
@@ -927,6 +977,7 @@ function route() {
   document.querySelectorAll("nav button").forEach(b =>
     b.classList.toggle("active", b.dataset.view === view));
   render(view);
+  enterView();
 }
 
 
@@ -1404,7 +1455,7 @@ git commit -m "初始世界"</pre>
   });
   document.querySelectorAll("[data-commit]").forEach(item => item.addEventListener("click", async () => {
     const box = $("#git-diff");
-    box.textContent = "加载中…";
+    box.innerHTML = `<span class="loading">加载中…</span>`;
     const res = await fetch(`/api/git/diff?commit=${encodeURIComponent(item.dataset.commit)}`);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) { box.textContent = data.error || ("请求失败（" + res.status + "）"); return; }
