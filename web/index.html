@@ -244,6 +244,23 @@
   .ticket-panel p { margin: 0; }
   .ticket-panel [data-err] { color: var(--red); font-size: .875rem; }
   .leg-err { color: var(--red); font-size: .8125rem; margin-left: 6px; }
+  .event-layout { display: grid; grid-template-columns: minmax(0, 640px) 1fr; gap: 24px; align-items: start; }
+  .event-side { margin: 0; max-height: 70vh; overflow-y: auto; }
+  .side-row { display: flex; gap: 8px; align-items: baseline; padding: 6px 0;
+    border-bottom: 1px solid var(--line); font-size: .875rem; }
+  .side-row .muted { margin-left: auto; }
+  .side-when { color: var(--stone); min-width: 7em; }
+  .side-gap { padding: 4px 0; }
+  .side-marker { color: var(--rubric); font-weight: 600; padding: 6px 0; }
+  .side-same, .side-slot { border: 1px solid var(--line-strong); background: transparent;
+    color: var(--ink); border-radius: var(--radius); cursor: pointer; font: inherit;
+    letter-spacing: 0; box-shadow: none; }
+  .side-same { padding: 0 6px; }
+  .side-slot { padding: 2px 10px; font-size: .8125rem; }
+  [data-theme="light"] main .side-same, [data-theme="light"] main .side-slot {
+    border: 1px solid var(--line-strong); outline: none; box-shadow: none; background: transparent;
+    color: var(--ink); padding: 2px 10px; font-weight: 400; letter-spacing: 0; transform: none; }
+  @media (max-width: 900px) { .event-layout { grid-template-columns: 1fr; } }
   .tl-slot { margin: 0 0 12px -35px; opacity: .35; transition: opacity .2s; }
   .tl-slot:hover, .tl-slot:focus-within { opacity: 1; }
   .tl-slot button { width: 24px; height: 24px; padding: 0; line-height: 1; cursor: pointer;
@@ -1130,6 +1147,54 @@ function renderLedger() {
     a.addEventListener("click", () => { ledgerView = a.dataset.lv; renderLedger(); }));
 }
 
+function renderEventSide() {
+  const box = $("#event-side");
+  if (!box) return;
+  const events = (TIMELINE && TIMELINE.events) || [];
+  const unsorted = (TIMELINE && TIMELINE.unsorted) || [];
+  const raw = $("#f-when-sort").value;
+  const sort = raw === "" ? null : Number(raw);
+  const valid = sort !== null && Number.isFinite(sort);
+  const name = e => e.title || e.id;
+  let html = `<h3>时间轴位置</h3><p class="muted">共 ${events.length} 条已定序` +
+    (unsorted.length ? `，${unsorted.length} 条未定序` : "") +
+    `。点「＋」插到两张之间，点「＝」与它同刻。</p>`;
+  const idx = valid ? events.findIndex(e => e.when_sort >= sort) : events.length;
+  const same = valid && idx >= 0 && idx < events.length && events[idx].when_sort === sort;
+  const lo = Math.max(0, idx - 4), hi = Math.min(events.length, idx + 4);
+  const row = e => `<div class="side-row"><span class="side-when">${esc(e.when || "（未写时间）")}</span>
+    <a href="#entry/${encodeURIComponent(e.id)}">${esc(name(e))}</a>
+    <span class="muted">${fmtSort(e.when_sort)}</span>
+    <button type="button" class="side-same" data-sort="${fmtSort(e.when_sort)}" title="与它同刻">＝</button></div>`;
+  const gap = (a, b, label) => b - a > 1e-6
+    ? `<div class="side-gap"><button type="button" class="side-slot" data-sort="${fmtSort((a + b) / 2)}">${label}</button></div>` : "";
+  if (lo > 0) html += `<p class="muted">… 上面还有 ${lo} 条</p>`;
+  else if (events.length) html += `<div class="side-gap"><button type="button" class="side-slot"
+    data-sort="${fmtSort(events[0].when_sort - 1)}">＋ 排在最前</button></div>`;
+  for (let i = lo; i < hi; i++) {
+    if (valid && i === idx) {
+      html += same ? `<div class="side-marker">与「${esc(name(events[i]))}」同刻</div>`
+        : `<div class="side-marker">新事件插在这里（when_sort = ${fmtSort(sort)}）</div>`;
+    }
+    html += row(events[i]);
+    if (i + 1 < hi) html += gap(events[i].when_sort, events[i + 1].when_sort, "＋ 插这里");
+    else if (i + 1 === events.length) html += `<div class="side-gap"><button type="button" class="side-slot"
+      data-sort="${fmtSort(events[i].when_sort + 1)}">＋ 排在最后</button></div>`;
+  }
+  if (valid && idx === events.length) html += `<div class="side-marker">新事件排在最后（when_sort = ${fmtSort(sort)}）</div>`;
+  if (!valid) html += `<div class="side-marker">没填排序键：记完会进「未定序」</div>`;
+  if (hi < events.length) html += `<p class="muted">… 下面还有 ${events.length - hi} 条</p>`;
+  if (unsorted.length) html += `<p class="muted">未定序：${unsorted.slice(0, 6).map(e => esc(name(e))).join("、")}` +
+    `${unsorted.length > 6 ? " …" : ""}</p>`;
+  box.innerHTML = html;
+  box.querySelectorAll(".side-slot, .side-same").forEach(b =>
+    b.addEventListener("click", () => {
+      $("#f-when-sort").value = b.dataset.sort;
+      $("#f-slot").textContent = `插入位置：已在右侧时间轴选定（when_sort = ${b.dataset.sort}）`;
+      renderEventSide();
+    }));
+}
+
 function renderEventForm() {
   const legs = (HEALTH && HEALTH.required_legs) || REQUIRED_FALLBACK;
   const kinds = Object.keys(legs).sort();
@@ -1137,7 +1202,7 @@ function renderEventForm() {
   EVENT_PREFILL = null;
   const candidates = WORLD.entries.filter(e => e.id)
     .map(e => `<option value="${esc(e.id)}">${esc(e.title || e.id)}</option>`).join("");
-  const html = `<h3>记一笔流水</h3>
+  const html = `<div class="event-layout"><div class="event-form"><h3>记一笔流水</h3>
   <p class="muted" id="f-slot">${prefill
     ? `插入位置：${esc(prefill.label)}（when_sort = ${fmtSort(prefill.sort)}）
        <button type="button" id="f-slot-clear">取消插入，改手填</button>`
@@ -1155,7 +1220,8 @@ function renderEventForm() {
   <div id="f-legs"></div>
   <p><button id="f-submit" class="primary">提交</button>
   <span id="f-msg" style="margin-left:8px"></span></p>
-  <div id="f-findings"></div>`;
+  <div id="f-findings"></div></div>
+  <aside class="git-box event-side" id="event-side"></aside></div>`;
   $("#main").innerHTML = html;
   const LEG_LABEL = {by: "谁发起", to: "到哪", object: "对象", from: "从哪", result: "结果"};
   const drawLegs = () => {
@@ -1175,13 +1241,16 @@ function renderEventForm() {
   };
   $("#f-kind").addEventListener("change", drawLegs);
   drawLegs();
+  $("#f-when-sort").addEventListener("input", renderEventSide);
   if (prefill) {
     $("#f-when-sort").value = fmtSort(prefill.sort);
     $("#f-slot-clear").addEventListener("click", () => {
       $("#f-when-sort").value = "";
       $("#f-slot").textContent = "已取消插入，排序键可以手填。";
+      renderEventSide();
     });
   }
+  renderEventSide();
   $("#f-submit").addEventListener("click", async () => {
     const kind = $("#f-kind").value;
     const req = legs[kind] || [];
