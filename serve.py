@@ -532,6 +532,9 @@ class Handler(BaseHTTPRequestHandler):
         author = data.get("author")
         if author is not None and not isinstance(author, str):
             return self._finish(action, 400, {"error": "author 必须是字符串"})
+        card_body = data.get("body")
+        if card_body is not None and not isinstance(card_body, str):
+            return self._finish(action, 400, {"error": "body 必须是字符串"})
         if event:
             kind = data.get("event_kind")
             experimental = isinstance(kind, str) and kind.startswith("x-") and len(kind) > 2
@@ -559,7 +562,7 @@ class Handler(BaseHTTPRequestHandler):
         with contextlib.redirect_stdout(io.StringIO()):
             rc = canonlint.store.cmd_new(
                 root, type_, title, entry_id,
-                author=author, fields=fields,
+                author=author, fields=fields, body=card_body,
                 layer_choices=canonlint.LAYERS,
             # 一次 HTTP 请求没有「问用户」这回事：stdin 可能是终端，但这里必须不问，
             # 否则服务器终端挂着 `承重墙条目？[y/N]:`，浏览器那头超时。
@@ -635,7 +638,10 @@ class Handler(BaseHTTPRequestHandler):
         if author is not None and not isinstance(author, str):
             return self._finish(action, 400, {"error": "author 必须是字符串"})
         layer = data.get("layer") if isinstance(data.get("layer"), str) else None
-        reserved = {"id", "title", "type", "author", "load_bearing", "layer"}
+        card_body = data.get("body")
+        if card_body is not None and not isinstance(card_body, str):
+            return self._finish(action, 400, {"error": "body 必须是字符串"})
+        reserved = {"id", "title", "type", "author", "load_bearing", "layer", "body"}
         fields = {key: value for key, value in data.items() if key not in reserved}
 
         if event:
@@ -663,7 +669,8 @@ class Handler(BaseHTTPRequestHandler):
         result = create_entry(
             self.server.wgp_root, type_, title, entry_id,
             fields=fields or None, author=author,
-            load_bearing=data.get("load_bearing") is True, layer=layer)
+            load_bearing=data.get("load_bearing") is True, layer=layer,
+            body=card_body)
         return self._write_http_result(action, result, 201)
 
     def _unified_update(self, entry_id: str, data: dict, action: str):

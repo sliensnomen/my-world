@@ -43,7 +43,7 @@ def _errors(findings) -> list:
 def create_entry(root: Path, type_: str | None, title: str | None,
                  entry_id: str | None, *, fields: dict | None = None,
                  author: str | None = None, load_bearing: bool = False,
-                 layer: str | None = None) -> WriteResult:
+                 layer: str | None = None, body: str | None = None) -> WriteResult:
     """建卡：任意合法 type；CA 五类默认治理字段，其余类型只写 id/title/type。"""
     root = Path(root)
     if not isinstance(type_, str) or not ID_RE.match(type_):
@@ -85,6 +85,8 @@ def create_entry(root: Path, type_: str | None, title: str | None,
         text = ("---\n"
                 + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
                 + "---\n")
+        if isinstance(body, str) and body.strip():
+            text += "\n" + body.strip() + "\n"
 
         written = text.encode("utf-8")
         created = False

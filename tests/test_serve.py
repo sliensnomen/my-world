@@ -640,6 +640,42 @@ def check_可写模式的写入与审计回滚():
             f"自动起名后响应里的 id 不对：{got!r}"
 
 
+def check_写入口的正文落盘():
+    """POST /api/event 带 body：正文写进卡里，/api/entry 的 body_excerpt 读得到；
+    不带 body 仍是占位提示；body 不是字符串给 400。"""
+    with tempfile.TemporaryDirectory() as td:
+        world = Path(td) / "w"
+        (world / "entries").mkdir(parents=True)
+        base = server_for(world, writable=True)
+        code, body, _ = post(f"{base}/api/entry",
+                             {"type": "item", "title": "潮汐灯", "id": "tide-lamp"})
+        assert code == 201, f"先建客体失败：{code} {body[:300]}"
+        text = "灰港的第七盏潮汐灯在这一夜铸成。\n\n灯芯取自鲸油。"
+        code, body, _ = post(f"{base}/api/event", {
+            "event_kind": "create", "id": "ev-lamp", "title": "铸灯",
+            "object": ["tide-lamp"], "when": "元年", "when_sort": 1,
+            "body": text})
+        assert code == 201, f"带正文记账应 201，实际 {code}：{body[:300]}"
+        lamp = next(world.glob("entries/*/ev-lamp.md"), None)
+        assert lamp is not None, "事件卡没落盘"
+        raw = lamp.read_text(encoding="utf-8")
+        assert "灯芯取自鲸油。" in raw, f"正文没落盘：{raw[:300]}"
+        code, body, _ = get(f"{base}/api/entry/ev-lamp")
+        entry = json.loads(body)["entry"]
+        assert entry["body_excerpt"].startswith("灰港的第七盏潮汐灯"), entry["body_excerpt"]
+        code, body, _ = post(f"{base}/api/event", {
+            "event_kind": "create", "id": "ev-nobody", "object": ["tide-lamp"]})
+        assert code == 201, f"不带正文记账应 201，实际 {code}：{body[:300]}"
+        nobody = next(world.glob("entries/*/ev-nobody.md"), None)
+        assert nobody is not None, "不带正文的事件卡没落盘"
+        raw2 = nobody.read_text(encoding="utf-8")
+        assert "（正文 200 字起步）" in raw2, f"不带正文应留占位提示：{raw2[:300]}"
+        code, body, _ = post(f"{base}/api/event", {
+            "event_kind": "create", "id": "ev-bad-body", "object": ["tide-lamp"],
+            "body": 123})
+        assert code == 400, f"body 不是字符串应 400，实际 {code}：{body[:200]}"
+
+
 def check_已有错误不阻塞无关写入():
     """#11：回滚只拒绝本次写入新增的 error——世界已有坏卡时，好的写入照样落盘。"""
     with tempfile.TemporaryDirectory() as td:
@@ -1137,6 +1173,7 @@ CHECKS = [
     ("只读界面被伺候且指向数据源（Phase 1）", check_只读界面被伺候且指向数据源),
     ("可写模式的写入与审计回滚（Phase 2）", check_可写模式的写入与审计回滚),
     ("治理端点的升格降级与回滚（Phase 3）", check_治理端点的升格降级与回滚),
+    ("写入口的正文落盘", check_写入口的正文落盘),
     ("回滚只拒绝本次新增错误（#11）", check_已有错误不阻塞无关写入),
     ("--pack econ 的读/写同一口径（Phase 2）", check_写路径与读路径同口径),
     ("跨源写被挡、同源放行、预检列 POST", check_跨源写被挡_同源放行),

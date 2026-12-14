@@ -864,6 +864,7 @@ def check_unified_write_transactions():
     assert ok.code == 0, (ok.code, ok.error, ok.findings)
     assert (root / "entries/flow/flow-grain.md").is_file()
 
+
     before = (root / "entries/a.md").read_bytes()
     loop = link_entry(root, "a", "a", "fiscal")
     assert loop.code == 1 and loop.findings
@@ -1376,7 +1377,23 @@ def check_disabled_rules():
         raise AssertionError("非法规则值应报 ConfigError")
 
 
+def check_unified_create_entry_body():
+    """create_entry 带 body：正文写在 frontmatter 之后；不带 body 则只有 frontmatter。"""
+    from unified.write import create_entry
+
+    root = make_unified_root()
+    with_body = create_entry(root, "faction", "带正文", "with-body", body="第一段。\n\n第二段。")
+    assert with_body.code == 0, (with_body.code, with_body.error, with_body.findings)
+    text = (root / "entries/faction/with-body.md").read_text(encoding="utf-8")
+    assert text.rstrip().endswith("第二段。"), text[-200:]
+    plain = create_entry(root, "faction", "无正文", "no-body")
+    assert plain.code == 0, (plain.code, plain.error, plain.findings)
+    plain_text = (root / "entries/faction/no-body.md").read_text(encoding="utf-8")
+    assert plain_text.rstrip().endswith("---"), plain_text[-200:]
+
+
 CHECKS = (
+    ("统一建卡正文落盘", check_unified_create_entry_body),
     ("manifest 解析与 profile 识别", check_manifest_and_profiles),
     ("无 manifest 时的 legacy 识别", check_legacy_detection_without_manifest),
     ("codex/ 单独存在时报配置错误", check_codex_without_classlint_yaml_raises),

@@ -200,7 +200,7 @@
   .git-chip.dirty { border-color: var(--red); background: var(--badge-error-bg); color: var(--red); }
   .git-box h3 { color: var(--ink); font-size: 1.1875rem; margin: 0 0 8px; }
   .git-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 16px 0 8px; }
-  input, select { font: inherit; color: var(--ink); background: var(--input-bg);
+  input, select, textarea { font: inherit; color: var(--ink); background: var(--input-bg);
     border: 1px solid var(--input-border); border-radius: var(--radius); padding: 14px 18px; font-size: 1rem; }
   input::placeholder { color: var(--placeholder); }
   input:focus-visible, select:focus-visible { border-color: var(--input-focus-border);
@@ -227,6 +227,7 @@
   main .filters button.active { color: var(--rubric); font-weight: 600; border-bottom-color: var(--rubric); }
   .search-row { margin-bottom: 16px; }
   .search-row input { width: 100%; max-width: 520px; }
+  textarea { width: 100%; min-height: 8rem; resize: vertical; line-height: 1.7; }
   .badge-link { text-decoration: none; }
   .badge-link:hover { text-decoration: underline; }
   tr.finding-target td { background: var(--pale); }
@@ -391,7 +392,7 @@
     transform: translate(3px, 3px); box-shadow: 1px 1px 0 #3d2b1f; }
   [data-theme="light"] main button.primary:focus-visible, [data-theme="light"] #token-bar button.primary:focus-visible {
     outline: 2px solid var(--rubric); outline-offset: 3px; }
-  [data-theme="light"] input, [data-theme="light"] select {
+  [data-theme="light"] input, [data-theme="light"] select, [data-theme="light"] textarea {
     background: rgba(240,230,208,.8); border: 2px solid rgba(61,43,31,.3); border-radius: 2px; }
   [data-theme="light"] input::placeholder { color: rgba(61,43,31,.3); }
   [data-theme="light"] input:focus-visible, [data-theme="light"] select:focus-visible {
@@ -430,7 +431,7 @@
   [data-theme="dark"] .entry-row.active { border-left: 4px solid var(--gold); padding-left: 12px; }
   [data-theme="dark"] main h2::before { background: linear-gradient(to right, transparent, var(--gold), transparent); }
   /* 输入框底色恒为奶白，文字固定深棕——放在皮革页面上的搜索框也要读得清 */
-  [data-theme="dark"] input, [data-theme="dark"] select { color: #3d2b1f; }
+  [data-theme="dark"] input, [data-theme="dark"] select, [data-theme="dark"] textarea { color: #3d2b1f; }
   [data-theme="dark"] input:focus-visible, [data-theme="dark"] select:focus-visible {
     border-color: #8b7355; outline: none;
     box-shadow: 0 0 0 2px #f5f0e1, 0 0 0 4px rgba(139,115,85,.3); }
@@ -1148,6 +1149,8 @@ function renderEventForm() {
     <tr><td>标题（可空）</td><td><input id="f-title"></td></tr>
     <tr><td>时间（故事内，自由文本）</td><td><input id="f-when" placeholder="例：第三纪 245 年"></td></tr>
     <tr><td>排序键（数字，可空）</td><td><input id="f-when-sort" type="number"></td></tr>
+    <tr><td>正文（可空）</td><td><textarea id="f-body" rows="5"
+      placeholder="卡片的正文；不填就留占位提示（正文 200 字起步）"></textarea></td></tr>
   </table>
   <div id="f-legs"></div>
   <p><button id="f-submit" class="primary">提交</button>
@@ -1198,6 +1201,7 @@ function renderEventForm() {
     if ($("#f-title").value.trim()) payload.title = $("#f-title").value.trim();
     if ($("#f-when").value.trim()) payload.when = $("#f-when").value.trim();
     if ($("#f-when-sort").value !== "") payload.when_sort = Number($("#f-when-sort").value);
+    if ($("#f-body").value.trim()) payload.body = $("#f-body").value;
     const unknown = [];
     document.querySelectorAll("[data-leg]").forEach(inp => {
       const ids = inp.value.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
