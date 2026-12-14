@@ -242,6 +242,8 @@
     display: flex; flex-direction: column; gap: 6px; min-width: 18em; white-space: normal; }
   .ticket-panel p { margin: 0; }
   .ticket-panel [data-err] { color: var(--red); font-size: .875rem; }
+  .leg-err { color: var(--red); font-size: .8125rem; margin-left: 6px; }
+  .tl-item.flash .tl-card { background: var(--pale); }
   .git-msg { font-size: .875rem; min-height: 18px; margin-top: 6px; }
   .git-msg.ok { color: var(--green); }
   .git-msg.err { color: var(--red); }
@@ -601,7 +603,7 @@ function timelineCard(e, fmap) {
       return vals.length ? `<tr><td>${name}</td><td>${vals.map(esc).join("、")}</td></tr>` : "";
     }).join("");
   const body = e.body_excerpt ? `<p>${esc(e.body_excerpt)}…</p>` : "";
-  return `<div class="tl-item">
+  return `<div class="tl-item" data-id="${esc(e.id)}">
     <div class="tl-when">${esc(when)}</div>
     <details class="tl-card">
       <summary>
@@ -1092,7 +1094,11 @@ function renderLedger() {
 function renderEventForm() {
   const legs = (HEALTH && HEALTH.required_legs) || REQUIRED_FALLBACK;
   const kinds = Object.keys(legs).sort();
-  let html = `<h3>记一笔流水</h3>
+  const candidates = WORLD.entries.filter(e => e.id)
+    .map(e => `<option value="${esc(e.id)}">${esc(e.title || e.id)}</option>`).join("");
+  const html = `<h3>记一笔流水</h3>
+  <p class="muted">腿（by / to / object…）可以从已有条目里选，也可以手敲；必填腿没填会先拦下来。</p>
+  <datalist id="leg-ids">${candidates}</datalist>
   <table style="max-width:640px">
     <tr><td>种类</td><td><select id="f-kind">${kinds.map(k=>`<option>${k}</option>`).join("")}</select></td></tr>
     <tr><td>id（可空，自动起名）</td><td><input id="f-id" placeholder="ev-例：ev-sword-01"></td></tr>
@@ -1101,43 +1107,70 @@ function renderEventForm() {
     <tr><td>排序键（数字，可空）</td><td><input id="f-when-sort" type="number"></td></tr>
   </table>
   <div id="f-legs"></div>
-  <p><button id="f-submit" style="padding:6px 20px">提交</button>
+  <p><button id="f-submit" class="primary">提交</button>
   <span id="f-msg" style="margin-left:8px"></span></p>
   <div id="f-findings"></div>`;
   $("#main").innerHTML = html;
+  const LEG_LABEL = {by: "谁发起", to: "到哪", object: "对象", from: "从哪", result: "结果"};
   const drawLegs = () => {
+    const carried = {};
+    document.querySelectorAll("[data-leg]").forEach(inp => { carried[inp.dataset.leg] = inp.value; });
     const kind = $("#f-kind").value;
     const req = legs[kind] || [];
     const opt = ["by","to","object","from","result"].filter(l => !req.includes(l));
-    $("#f-legs").innerHTML = `<table style="max-width:640px">` +
-      req.map(l => `<tr><td><b>${l}</b>（必填）</td><td><input data-leg="${l}" placeholder="id，多个用逗号隔开"></td></tr>`).join("") +
-      opt.map(l => `<tr><td>${l}（可选）</td><td><input data-leg="${l}" placeholder="id，多个用逗号隔开"></td></tr>`).join("") +
-      `</table>`;
+    const row = (l, required) => `<tr><td>${LEG_LABEL[l]}（${l}）${required ? "<br><b>必填</b>" : ""}</td>
+      <td><input data-leg="${l}" list="leg-ids" value="${esc(carried[l] || "")}"
+        placeholder="选一个，或手敲 id；多个用逗号隔开">
+      <span class="leg-err" data-legerr="${l}"></span></td></tr>`;
+    $("#f-legs").innerHTML = `<p class="muted">这个种类的必填腿：` +
+      req.map(l => `${LEG_LABEL[l]}（${l}）`).join("、") +
+      `</p><table style="max-width:640px">` +
+      req.map(l => row(l, true)).join("") + opt.map(l => row(l, false)).join("") + `</table>`;
   };
   $("#f-kind").addEventListener("change", drawLegs);
   drawLegs();
   $("#f-submit").addEventListener("click", async () => {
-    const payload = {event_kind: $("#f-kind").value};
+    const kind = $("#f-kind").value;
+    const req = legs[kind] || [];
+    let bad = false;
+    document.querySelectorAll("[data-legerr]").forEach(e => { e.textContent = ""; });
+    document.querySelectorAll("[data-leg]").forEach(inp => {
+      const ids = inp.value.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
+      if (req.includes(inp.dataset.leg) && !ids.length) {
+        const err = document.querySelector(`[data-legerr="${inp.dataset.leg}"]`);
+        if (err) err.textContent = "必填";
+        bad = true;
+      }
+    });
+    if (bad) { $("#f-msg").innerHTML = `<span style="color:var(--red)">必填腿没填全，先补上。</span>`; return; }
+    const payload = {event_kind: kind};
     if ($("#f-id").value.trim()) payload.id = $("#f-id").value.trim();
     if ($("#f-title").value.trim()) payload.title = $("#f-title").value.trim();
     if ($("#f-when").value.trim()) payload.when = $("#f-when").value.trim();
     if ($("#f-when-sort").value !== "") payload.when_sort = Number($("#f-when-sort").value);
+    const unknown = [];
     document.querySelectorAll("[data-leg]").forEach(inp => {
-      const ids = inp.value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+      const ids = inp.value.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
       if (ids.length) payload[inp.dataset.leg] = ids;
+      ids.forEach(id => { if (!WORLD.entries.some(e => e.id === id)) unknown.push(id); });
     });
+    $("#f-msg").innerHTML = unknown.length
+      ? `<span style="color:var(--yellow)">世界里还没有这些 id：${unknown.map(esc).join("、")}；会照写，审计可能报悬空。</span>`
+      : "";
     const res = await postJSON("/api/event", payload);
     const data = await res.json().catch(() => ({}));
     if (res.status === 201) {
-      $("#f-msg").innerHTML = `<span style="color:var(--green)">记上了：${esc(data.id)}（审计通过）</span>`;
       $("#f-findings").innerHTML = "";
-      WORLD = await (await fetch("/api/world")).json();
-      const c = WORLD.counts;
-      $("#meta").textContent = `${c.entries} 条目 | ${c.errors} 错误 | ${c.warnings} 警告 | 协议 ${WORLD.protocol_version} / 契约 ${WORLD.contract_version}`;
+      await reloadWorld();
+      location.hash = "timeline";
+      setTimeout(() => {
+        const el = [...document.querySelectorAll(".tl-item")].find(x => x.dataset.id === data.id);
+        if (el) { el.scrollIntoView({block: "center"}); el.classList.add("flash"); }
+      }, 60);
     } else {
       $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("请求失败（" + res.status + "）"))}</span>`;
       $("#f-findings").innerHTML = (data.findings || []).map(f =>
-        `<p><span class="badge ${f.level}">${f.rule}</span> ${esc(f.message)}</p>`).join("");
+        `<p><span class="badge ${f.level}">${esc(f.rule)}</span> ${esc(f.message)}</p>`).join("");
     }
   });
 }
