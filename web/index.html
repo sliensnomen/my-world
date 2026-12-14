@@ -502,6 +502,7 @@
     <button data-view="ledger">流水</button>
     <button data-view="tickets">工单</button>
     <button data-view="git">版本</button>
+    <button data-view="card" id="nav-card" hidden>建卡</button>
     <button data-view="event" id="nav-event" hidden>记账</button>
   </nav>
   <div id="token-bar" hidden>
@@ -559,7 +560,10 @@ async function boot() {
   TIMELINE = timelineRes.ok ? await timelineRes.json() : {events: [], unsorted: []};
   GIT = gitRes;
   try { HEALTH = await (await fetch("/api/health")).json(); } catch (e) { HEALTH = null; }
-  if (HEALTH && HEALTH.writable) $("#nav-event").hidden = false;
+  if (HEALTH && HEALTH.writable) {
+    $("#nav-event").hidden = false;
+    $("#nav-card").hidden = false;
+  }
   updateGitChip();
   const c = WORLD.counts;
   $("#meta").textContent =
@@ -775,7 +779,7 @@ const fmtSort = n => String(Number(Number(n).toFixed(6)));
 let ENTRY_FILTER = null, ENTRY_STATUS = null, ENTRY_QUERY = "";
 let CURRENT_ENTRY = null, DETAIL_RETURN = null, detailSeq = 0;
 const VIEW_LABEL = {home: "总览", timeline: "时间轴", entries: "台账", findings: "审计",
-                    ledger: "流水", tickets: "工单", git: "版本", event: "记账"};
+                    ledger: "流水", tickets: "工单", git: "版本", event: "记账", card: "建卡"};
 
 function entryIdOf(path) {
   const e = WORLD.entries.find(x => x.path === path);
@@ -1193,6 +1197,77 @@ function renderEventSide() {
       $("#f-slot").textContent = `插入位置：已在右侧时间轴选定（when_sort = ${b.dataset.sort}）`;
       renderEventSide();
     }));
+}
+
+function renderCardForm() {
+  const candidates = WORLD.entries.filter(e => e.id)
+    .map(e => `<option value="${esc(e.id)}">${esc(e.title || e.id)}</option>`).join("");
+  const TYPES = [["character", "character（角色）"], ["faction", "faction（势力）"],
+                 ["item", "item（物件）"], ["location", "location（地点）"]];
+  // 与 canonlint.LAYERS 一致；后端加了层级这里要跟着加
+  const LAYERS = ["geo", "resource", "production", "economy", "fiscal", "military", "political", "ideology"];
+  $("#main").innerHTML = `<h3>新建卡片</h3>
+  <p class="muted">事件卡走「记账」；这里建角色、势力、物件、地点等非事件卡。带「必填」的两项不能空。</p>
+  <datalist id="card-ids">${candidates}</datalist>
+  <table style="max-width:640px">
+    <tr><td>类型 <b>必填</b></td><td><select id="c-type">
+      ${TYPES.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}
+      <option value="__other__">其他（手填）</option></select>
+      <input id="c-type-other" placeholder="小写字母/数字/连字符" hidden></td></tr>
+    <tr><td>标题 <b>必填</b></td><td><input id="c-title" placeholder="例：潮汐灯"></td></tr>
+    <tr><td>id（可空，自动起名）</td><td><input id="c-id" placeholder="例：tide-lamp"></td></tr>
+    <tr><td>作者（可空）</td><td><input id="c-author" placeholder="anonymous"></td></tr>
+    <tr><td>承重</td><td><label><input type="checkbox" id="c-load"> 这是承重墙条目</label></td></tr>
+    <tr><td>层级（承重时必填）</td><td><select id="c-layer" disabled><option value="">—</option>
+      ${LAYERS.map(l => `<option>${l}</option>`).join("")}</select></td></tr>
+    <tr><td>拥有 owns（可空）</td><td><input id="c-owns" list="card-ids" placeholder="id，多个用逗号隔开"></td></tr>
+    <tr><td>保管 custody_of（可空）</td><td><input id="c-custody" list="card-ids" placeholder="id，多个用逗号隔开"></td></tr>
+    <tr><td>归属 member_of（可空）</td><td><input id="c-member" list="card-ids" placeholder="id，多个用逗号隔开"></td></tr>
+    <tr><td>正文（可空）</td><td><textarea id="c-body" rows="5"
+      placeholder="卡片的正文；不填就留占位提示（正文 200 字起步）"></textarea></td></tr>
+  </table>
+  <p><button id="c-submit" class="primary">建卡</button> <span id="c-msg" style="margin-left:8px"></span></p>
+  <div id="c-findings"></div>`;
+  $("#c-type").addEventListener("change", () => {
+    $("#c-type-other").hidden = $("#c-type").value !== "__other__";
+  });
+  $("#c-load").addEventListener("change", () => { $("#c-layer").disabled = !$("#c-load").checked; });
+  $("#c-submit").addEventListener("click", async () => {
+    const picked = $("#c-type").value;
+    const type_ = picked === "__other__" ? $("#c-type-other").value.trim() : picked;
+    const title = $("#c-title").value.trim();
+    const load = $("#c-load").checked;
+    const layer = $("#c-layer").value;
+    const fail = text => { $("#c-msg").innerHTML = `<span style="color:var(--red)">${esc(text)}</span>`; };
+    if (!/^[a-z0-9-]+$/.test(type_)) return fail("类型只能是小写字母、数字和连字符。");
+    if (!title) return fail("标题不能空。");
+    if (load && !layer) return fail("承重墙条目必须选层级。");
+    const payload = {type: type_, title};
+    if ($("#c-id").value.trim()) payload.id = $("#c-id").value.trim();
+    if ($("#c-author").value.trim()) payload.author = $("#c-author").value.trim();
+    if (load) { payload.load_bearing = true; payload.layer = layer; }
+    const unknown = [];
+    for (const [key, sel] of [["owns", "#c-owns"], ["custody_of", "#c-custody"], ["member_of", "#c-member"]]) {
+      const ids = $(sel).value.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
+      if (ids.length) payload[key] = ids;
+      ids.forEach(id => { if (!WORLD.entries.some(e => e.id === id)) unknown.push(id); });
+    }
+    if ($("#c-body").value.trim()) payload.body = $("#c-body").value;
+    $("#c-msg").innerHTML = unknown.length
+      ? `<span style="color:var(--yellow)">世界里还没有这些 id：${unknown.map(esc).join("、")}；会照写，审计可能报悬空。</span>`
+      : "";
+    const res = await postJSON("/api/entry", payload);
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 201) {
+      $("#c-findings").innerHTML = "";
+      await reloadWorld();
+      location.hash = "entry/" + encodeURIComponent(data.id);
+    } else {
+      $("#c-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("请求失败（" + res.status + "）"))}</span>`;
+      $("#c-findings").innerHTML = (data.findings || []).map(f =>
+        `<p><span class="badge ${f.level}">${esc(f.rule)}</span> ${esc(f.message)}</p>`).join("");
+    }
+  });
 }
 
 function renderEventForm() {
@@ -1630,6 +1705,7 @@ function render(view) {
   else if (view === "tickets") renderTickets();
   else if (view === "git") renderGit();
   else if (view === "event") renderEventForm();
+  else if (view === "card") renderCardForm();
 }
 
 boot().catch(e => { $("#main").innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; });
