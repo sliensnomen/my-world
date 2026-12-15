@@ -481,6 +481,16 @@
     body.nav-open::after { content: ""; position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 15; }
     #menu-toggle { display: inline-block; }
   }
+  /* 主从结构：左列表 + 右侧面板（审计 / 流水 / 工单共用） */
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 24px; align-items: start; }
+  .split-side { margin: 0; position: sticky; top: 72px; max-height: calc(100vh - 96px); overflow-y: auto; }
+  .split-side .side-open { font-size: .875rem; margin: 0 0 8px; }
+  tr[data-side-entry], tr[data-side-ticket] { cursor: pointer; }
+  tr.is-selected td { background: var(--pale); }
+  @media (max-width: 1100px) {
+    .split { grid-template-columns: 1fr; }
+    .split-side { position: static; max-height: none; }
+  }
   /* 主题切换：从按钮处展开的圆形扩散（View Transitions）；减少动态时不播，直接切换 */
   ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
   ::view-transition-old(root) { z-index: 1; }
@@ -1089,6 +1099,112 @@ function route() {
 }
 
 
+let SIDE_SEQ = 0;
+function sideBox() { return $("#side-detail"); }
+function pickRow(tr) {
+  document.querySelectorAll("tr.is-selected").forEach(x => x.classList.remove("is-selected"));
+  tr.classList.add("is-selected");
+}
+function bindSidePicks(attr, loader) {
+  document.querySelectorAll(`tr[${attr}]`).forEach(tr =>
+    tr.addEventListener("click", (ev) => {
+      const id = tr.getAttribute(attr);
+      if (!id || ev.target.closest("a")) return;
+      pickRow(tr);
+      loader(id);
+    }));
+}
+async function loadSideEntry(id) {
+  const box = sideBox();
+  if (!box) return;
+  const seq = ++SIDE_SEQ;
+  box.innerHTML = `<div class="empty loading">加载中…</div>`;
+  try {
+    const res = await fetch("/api/entry/" + encodeURIComponent(id));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("请求失败（" + res.status + "）"));
+    let rawText = "";
+    try {
+      const rawRes = await fetch("/api/raw/" + String(data.entry.path).split("/").map(encodeURIComponent).join("/"));
+      if (rawRes.ok) rawText = await rawRes.text();
+    } catch (e) { rawText = ""; }
+    if (seq !== SIDE_SEQ) return;
+    DETAIL_RETURN = null;
+    box.innerHTML = `<p class="side-open"><a href="#entry/${encodeURIComponent(id)}">打开完整卡片 →</a></p>` +
+      entryDetailHTML(data, rawText);
+  } catch (e) {
+    if (seq === SIDE_SEQ) box.innerHTML = `<div class="empty">读不出这张卡：${esc(e.message)}</div>`;
+  }
+}
+function loadSideChain(obj) {
+  const box = sideBox();
+  if (!box) return;
+  const entry = WORLD.entries.find(e => e.id === obj);
+  const evs = relatedEvents(obj).sort((a, b) => (a.when_sort ?? 0) - (b.when_sort ?? 0));
+  let html = `<h3>${esc(entry ? (entry.title || obj) : obj)}</h3>`;
+  if (entry) html += `<p class="side-open"><a href="#entry/${encodeURIComponent(obj)}">打开完整卡片 →</a></p>`;
+  html += `<p class="muted">事件链（${evs.length} 笔，按时间）</p>`;
+  html += evs.length
+    ? evs.map(e => `<div class="side-row"><span class="side-when">${esc(e.when || "（未写时间）")}</span>
+        <a href="#entry/${encodeURIComponent(e.id)}">${esc(e.title || e.id)}</a>
+        <span class="badge type">${esc(e.event_kind || "事件")}</span></div>`).join("")
+    : `<div class="empty">没有事件提到它。</div>`;
+  box.innerHTML = html;
+}
+function renderTicketSide(id) {
+  const box = sideBox();
+  if (!box) return;
+  const row = ticketRows().find(r => r.id === id);
+  if (!row) { box.innerHTML = `<div class="empty">点一条工单，在右边处置。</div>`; return; }
+  const writable = !!(HEALTH && HEALTH.writable);
+  const next = {draft: "trial", trial: "canon"}[row.status];
+  let html = `<h3>处置 ${esc(id)}</h3>
+    <p><span class="badge ${row.f.level}">${esc(row.f.rule)}</span> ${esc(row.f.message)}</p>
+    <p class="muted">当前状态：${esc(row.status || "（未知）")}</p>`;
+  if (!writable) {
+    html += `<p class="muted">只读模式，不能处置。</p>`;
+  } else {
+    if (next) html += `<p><button type="button" class="primary" data-do="promote" data-id="${esc(id)}" data-st="${next}">升到 ${next}</button></p>`;
+    html += `<div class="ticket-panel"><label for="arch-side">承接条目 id</label>
+      <input list="entry-ids" id="arch-side" placeholder="从候选里选一个">
+      <label><input type="checkbox" data-none> 显式无承接者</label>
+      <p class="muted" data-err></p>
+      <button type="button" class="primary" data-do="archive" data-id="${esc(id)}">确认降级</button></div>`;
+  }
+  box.innerHTML = html;
+  box.querySelectorAll("[data-do]").forEach(btn =>
+    btn.addEventListener("click", async () => {
+      const payload = {id};
+      const panel = btn.closest(".ticket-panel");
+      if (btn.dataset.do === "promote") {
+        payload.status = btn.dataset.st;
+      } else {
+        const succ = panel.querySelector("input[list]").value.trim();
+        const none = panel.querySelector("[data-none]").checked;
+        const err = panel.querySelector("[data-err]");
+        if (none && succ) { err.textContent = "填了承接者就取消勾选「显式无承接者」，二选一。"; return; }
+        if (!none && succ && !WORLD.entries.some(e => e.id === succ)) {
+          err.textContent = `没有 id 为 ${succ} 的条目；选候选里的，或勾「显式无承接者」。`; return; }
+        if (!none && !succ) { err.textContent = "降级必须给承接者；确实没有就勾「显式无承接者」。"; return; }
+        payload.status = "archived";
+        payload.superseded_by = none ? null : succ;
+      }
+      btn.disabled = true;
+      const res = await postJSON("/api/status", payload);
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 200) {
+        WORLD = await (await fetch("/api/world")).json();
+        renderTickets();
+        $("#f-msg").innerHTML = `<span style="color:var(--green)">已更新 ${esc(payload.id)}</span>` +
+          (payload.status === "archived" ? `<span class="muted">；工单已移入下方「已降级归档」。</span>` : "");
+      } else {
+        btn.disabled = false;
+        $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("请求失败（" + res.status + "）"))}</span>` +
+          (data.findings || []).map(f => `<p><span class="badge ${f.level}">${esc(f.rule)}</span> ${esc(f.message)}</p>`).join("");
+      }
+    }));
+}
+
 let FINDING_PACK = "", FINDING_LEVEL = "";
 const LEVEL_RANK = {error: 0, warning: 1, info: 2};
 
@@ -1115,12 +1231,14 @@ function renderFindings() {
     [["", "全部"], ["error", `错误 ${counts.error || 0}`], ["warning", `警告 ${counts.warning || 0}`],
      ["info", `提示 ${counts.info || 0}`]].map(([v, label]) =>
       `<button type="button" data-level="${v}" class="${FINDING_LEVEL === v ? "active" : ""}">${label}</button>`).join("") + `</div>`;
-  html += `<p class="muted">按卡分组、错误优先；点卡名读全文。涉及两张卡的冲突会同时列在两张卡下。</p>`;
+  html += `<p class="muted">按卡分组、错误优先；点一条问题在右边看卡，点卡名或问题文字进完整卡片。涉及两张卡的冲突会同时列在两张卡下。</p>`;
+  html += `<div class="split"><div>`;
+  if (!cards.length) html += `<div class="empty">当前筛选下没有 findings。</div>`;
   for (const {path, fs, errs} of cards) {
     const id = entryIdOf(path);
     const entry = id ? WORLD.entries.find(e => e.id === id) : null;
     const title = id
-      ? `<a href="#entry/${encodeURIComponent(id)}">${esc(entry.title || id)}</a>` : `${esc(path)}`;
+      ? `<a href="#entry/${encodeURIComponent(id)}">${esc(entry.title || id)}</a>` : esc(path);
     const warns = fs.filter(f => f.level === "warning").length;
     const infos = fs.length - errs - warns;
     html += `<details open><summary>${title} <span class="muted">${esc(path)}</span> ` +
@@ -1133,19 +1251,20 @@ function renderFindings() {
       const msg = id
         ? `<a class="finding-msg" href="#entry/${encodeURIComponent(id)}/finding-${idx}">${esc(f.message)}</a>`
         : esc(f.message);
-      html += `<tr data-finding="${idx}"><td class="findings-col"><span class="badge ${f.level}">${esc(f.rule)}</span></td><td>${msg}</td></tr>`;
+      html += `<tr data-finding="${idx}" data-side-entry="${id ? esc(id) : ""}"><td class="findings-col"><span class="badge ${f.level}">${esc(f.rule)}</span></td><td>${msg}</td></tr>`;
     }
     html += "</table></div></details>";
   }
-  $("#main").innerHTML = html +
-    (cards.length ? "" : `<div class="empty">当前筛选下没有 findings。</div>`);
+  html += `</div><aside class="git-box split-side" id="side-detail">
+    <div class="empty">点一条问题，在右边看这张卡。</div></aside></div>`;
+  $("#main").innerHTML = html;
   document.querySelectorAll("[data-pack]").forEach(b =>
     b.addEventListener("click", () => { FINDING_PACK = b.dataset.pack; renderFindings(); }));
   document.querySelectorAll("[data-level]").forEach(b =>
     b.addEventListener("click", () => { FINDING_LEVEL = b.dataset.level; renderFindings(); }));
+  bindSidePicks("data-side-entry", loadSideEntry);
 }
 
-const CERTAINTY_LABEL = {known: "确定", unknown: "猜的", ambiguous: "未定"};
 let ledgerView = "all";
 
 function renderLedger() {
@@ -1160,7 +1279,8 @@ function renderLedger() {
                 ["ambiguous", `未定序（${count("ambiguous")}）`]];
   let html = "<h3>派生状态（结论断言 + 流水）</h3>";
   html += `<div class="filters">视图：` + tabs.map(([k, label]) =>
-    `<a data-lv="${k}" class="${ledgerView === k ? "active" : ""}">${label}</a>`).join("") + `</div>`;
+    `<button type="button" data-lv="${k}" class="${ledgerView === k ? "active" : ""}">${label}</button>`).join("") + `</div>`;
+  html += `<div class="split"><div>`;
   const shown = ledgerView === "all" ? objs : objs.filter(o => (L.states[o].certainty || "unknown") === ledgerView);
   if (!shown.length) html += `<div class="empty">这个视图没有客体。</div>`;
   else {
@@ -1171,7 +1291,7 @@ function renderLedger() {
       const cert = s.certainty || "unknown";
       const hint = cert === "unknown" ? `<span class="muted">（没有相关流水，可能是手写断言兜底）</span>`
         : cert === "ambiguous" ? `<span class="muted">（同刻未定序或断言互搏，别挑赢家）</span>` : "";
-      html += `<tr><td>${idLink(o)}</td><td>${esc(s.holder || "（无）")}${src}</td><td>${esc(s.custodian || "-")}</td><td>${esc(s.location || "-")}</td><td><span class="badge ${cert}">${CERTAINTY_LABEL[cert] || esc(cert)}</span>${hint}</td></tr>`;
+      html += `<tr data-side-entry="${esc(o)}"><td>${idLink(o)}</td><td>${esc(s.holder || "（无）")}${src}</td><td>${esc(s.custodian || "-")}</td><td>${esc(s.location || "-")}</td><td><span class="badge ${cert}">${CERTAINTY_LABEL[cert] || esc(cert)}</span>${hint}</td></tr>`;
     }
     html += "</table>";
   }
@@ -1180,20 +1300,23 @@ function renderLedger() {
       ambiguousFindings.map(f => `<tr><td>${findingLink(f)}</td><td>${String(f.entry).split(" ↔ ").map(pathLink).join(" ↔ ")}</td><td>${esc(f.message)}</td></tr>`).join("") +
       "</table>";
   }
-  html += "<h3>组织归属（join/leave 流水）</h3>";
+  html += `<h3>组织归属（join/leave 流水）</h3>`;
   if (!persons.length) html += `<div class="empty">没有 join/leave 流水。</div>`;
   else {
     html += "<table><tr><th>人</th><th>归属</th></tr>";
     for (const p of persons) {
       const acts = L.membership[p];
       const txt = Object.entries(acts).map(([o, a]) => `${a === "join" ? "在" : "已离开"} ${o}`).join("；");
-      html += `<tr><td>${esc(p)}</td><td>${esc(txt)}</td></tr>`;
+      html += `<tr><td>${idLink(p)}</td><td>${esc(txt)}</td></tr>`;
     }
     html += "</table>";
   }
+  html += `</div><aside class="git-box split-side" id="side-detail">
+    <div class="empty">点一个客体，在右边看它的事件链。</div></aside></div>`;
   $("#main").innerHTML = html;
-  document.querySelectorAll("[data-lv]").forEach(a =>
-    a.addEventListener("click", () => { ledgerView = a.dataset.lv; renderLedger(); }));
+  document.querySelectorAll("[data-lv]").forEach(b =>
+    b.addEventListener("click", () => { ledgerView = b.dataset.lv; renderLedger(); }));
+  bindSidePicks("data-side-entry", loadSideChain);
 }
 
 function renderEventSide() {
@@ -1435,38 +1558,17 @@ function renderTickets() {
   const rows = ticketRows();
   const open = rows.filter(r => r.status !== "archived");
   const done = rows.filter(r => r.status === "archived");
+  const options = WORLD.entries.filter(e => e.id).map(e => `<option value="${esc(e.id)}"></option>`).join("");
   let html = `<h3>仲裁工单（互搏与对账不一致）</h3>`;
+  html += `<datalist id="entry-ids">${options}</datalist>`;
+  html += `<div class="split"><div>`;
   if (!open.length) html += `<div class="empty">没有待仲裁的矛盾。</div>`;
   else {
-    const options = WORLD.entries.filter(e => e.id).map(e => `<option value="${esc(e.id)}"></option>`).join("");
-    html += `<datalist id="entry-ids">${options}</datalist>`;
-    html += `<table><tr><th>规则</th><th>条目</th><th>问题</th><th>处置</th></tr>`;
-    for (const {f, id, status: st} of open) {
-      const next = {draft: "trial", trial: "canon"}[st];
-      let actions = `<span class="muted">只读模式，不能处置。</span>`;
-      if (HEALTH && HEALTH.writable && id) {
-        actions = `<div class="ticket-actions">`;
-        if (next) actions += `<button type="button" data-open="promote" data-id="${esc(id)}">升 ${next}</button>`;
-        actions += `<button type="button" data-open="archive" data-id="${esc(id)}">降级…</button></div>`;
-        if (next) actions += `<div class="ticket-panel" data-panel="promote" data-id="${esc(id)}" hidden>
-          <p>把 ${esc(id)} 从 <b>${esc(st)}</b> 升到 <b>${esc(next)}</b>？写完即审，红则回滚。</p>
-          <div class="ticket-actions">
-            <button type="button" class="primary" data-do="promote" data-id="${esc(id)}" data-st="${next}">确认升格</button>
-            <button type="button" data-cancel>取消</button>
-          </div></div>`;
-        actions += `<div class="ticket-panel" data-panel="archive" data-id="${esc(id)}" hidden>
-          <label for="arch-${esc(id)}">承接条目 id</label>
-          <input list="entry-ids" id="arch-${esc(id)}" placeholder="从候选里选一个">
-          <label><input type="checkbox" data-none> 显式无承接者</label>
-          <p class="muted" data-err></p>
-          <div class="ticket-actions">
-            <button type="button" class="primary" data-do="archive" data-id="${esc(id)}">确认降级</button>
-            <button type="button" data-cancel>取消</button>
-          </div></div>`;
-      }
-      html += `<tr><td>${findingLink(f)}</td>
-        <td>${esc(f.entry)}<br><span class="muted">${esc(st)}</span></td>
-        <td>${esc(f.message)}</td><td class="findings-col">${actions}</td></tr>`;
+    html += `<table><tr><th>规则</th><th>条目</th><th>问题</th></tr>`;
+    for (const r of open) {
+      html += `<tr data-side-ticket="${esc(r.id || "")}"><td>${findingLink(r.f)}</td>
+        <td>${esc(r.f.entry)}<br><span class="muted">${esc(r.status)}</span></td>
+        <td>${esc(r.f.message)}</td></tr>`;
     }
     html += "</table>";
   }
@@ -1484,58 +1586,11 @@ function renderTickets() {
   }
   html += `<p class="muted">治理纪律：升格/降级与写卡同一条路——写完即审，红则回滚；
   降级必须给承接者（superseded_by），上诉窗口 72 小时按 git 最后一次提交计。</p>
-  <div id="f-msg"></div>`;
+  <div id="f-msg"></div></div>
+  <aside class="git-box split-side" id="side-detail">
+    <div class="empty">点一条工单，在右边处置。</div></aside></div>`;
   $("#main").innerHTML = html;
-  document.querySelectorAll("[data-open]").forEach(btn =>
-    btn.addEventListener("click", () => {
-      const row = btn.closest("tr");
-      row.querySelectorAll("[data-panel]").forEach(p => p.hidden = true);
-      const panel = row.querySelector(`[data-panel="${btn.dataset.open}"]`);
-      if (!panel) return;
-      panel.hidden = false;
-      const first = panel.querySelector("input:not([type=checkbox]), button");
-      if (first) first.focus();
-    }));
-  document.querySelectorAll("[data-cancel]").forEach(btn =>
-    btn.addEventListener("click", () => {
-      const panel = btn.closest("[data-panel]");
-      panel.hidden = true;
-      const trigger = btn.closest("tr").querySelector(`[data-open="${panel.dataset.panel}"]`);
-      if (trigger) trigger.focus();
-    }));
-  document.querySelectorAll("[data-do]").forEach(btn =>
-    btn.addEventListener("click", async () => {
-      const payload = {id: btn.dataset.id};
-      const panel = btn.closest("[data-panel]");
-      const err = panel.querySelector("[data-err]");
-      if (err) err.textContent = "";
-      if (btn.dataset.do === "promote") {
-        payload.status = btn.dataset.st;
-      } else {
-        const succ = panel.querySelector("input[list]").value.trim();
-        const none = panel.querySelector("[data-none]").checked;
-        if (none && succ) { err.textContent = "填了承接者就取消勾选「显式无承接者」，二选一。"; return; }
-        if (!none && succ && !WORLD.entries.some(e => e.id === succ)) {
-          err.textContent = `没有 id 为 ${succ} 的条目；选候选里的，或勾「显式无承接者」。`; return; }
-        if (!none && !succ) { err.textContent = "降级必须给承接者；确实没有就勾「显式无承接者」。"; return; }
-        payload.status = "archived";
-        payload.superseded_by = none ? null : succ;
-      }
-      btn.disabled = true;
-      const res = await postJSON("/api/status", payload);
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 200) {
-        WORLD = await (await fetch("/api/world")).json();
-        // 先重绘再写提示：重绘会替换 #main（提示节点在它里面），顺序反了就只剩空节点
-        renderTickets();
-        $("#f-msg").innerHTML = `<span style="color:var(--green)">已更新 ${esc(payload.id)}</span>` +
-          (payload.status === "archived" ? `<span class="muted">；工单已移入下方「已降级归档」。</span>` : "");
-      } else {
-        btn.disabled = false;
-        $("#f-msg").innerHTML = `<span style="color:var(--red)">${esc(data.error || ("请求失败（" + res.status + "）"))}</span>` +
-          (data.findings || []).map(f => `<p><span class="badge ${f.level}">${f.rule}</span> ${esc(f.message)}</p>`).join("");
-      }
-    }));
+  bindSidePicks("data-side-ticket", renderTicketSide);
 }
 
 function updateGitChip() {
