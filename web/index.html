@@ -158,7 +158,8 @@
   table { width: 100%; border-collapse: collapse; background: var(--surface); font-size: 1rem;
     border: 1px solid var(--card-border); border-radius: var(--radius); box-shadow: var(--card-shadow);
     transition: box-shadow var(--ease-slow), border-color var(--ease-slow); }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line);
+    vertical-align: top; overflow-wrap: anywhere; }
   th { font-weight: 500; font-size: .875rem; letter-spacing: .15em; color: var(--stone); }
   td { font-variant-numeric: tabular-nums; }
   .findings-col { white-space: nowrap; }
@@ -277,6 +278,8 @@
   .entries-layout { display: grid; grid-template-columns: minmax(240px, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
   .entries-layout > div:first-child { position: sticky; top: 72px;
     max-height: calc(100vh - 96px); overflow-y: auto; padding-right: 4px; }
+  .entry-detail table { table-layout: fixed; }
+  .entry-detail .meta-table th { width: 11em; }
   .entry-list { border-top: 1px solid var(--line); background: var(--block-secondary); border-radius: var(--radius); }
   .entry-row { padding: 6px 16px; border-bottom: 1px solid var(--line); font-size: .9375rem; }
   .entry-row.active > a { color: var(--rubric); font-weight: 600; }
@@ -484,7 +487,8 @@
     #menu-toggle { display: inline-block; }
   }
   /* 主从结构：左列表 + 右侧面板（审计 / 流水 / 工单共用） */
-  .split { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 24px; align-items: start; }
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 24px; align-items: start; }
+  .split > *, .entries-layout > *, .event-layout > * { min-width: 0; }
   .split-side { margin: 0; position: sticky; top: 72px; max-height: calc(100vh - 96px); overflow-y: auto; }
   .split-side .side-open { font-size: .875rem; margin: 0 0 8px; }
   tr[data-side-entry], tr[data-side-ticket] { cursor: pointer; }
