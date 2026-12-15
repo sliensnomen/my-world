@@ -229,10 +229,18 @@
   .ticket-panel p { margin: 0; }
   .ticket-panel [data-err] { color: var(--red); font-size: .875rem; }
   .leg-err { color: var(--red); font-size: .8125rem; margin-left: 6px; }
-  .event-layout { display: grid; grid-template-columns: minmax(0, 640px) minmax(0, 1fr);
+  .event-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr);
     gap: 24px; align-items: start; }
-  .event-side { margin: 0; position: sticky; top: 72px;
-    max-height: calc(100vh - 96px); overflow-y: auto; }
+  .event-side { margin: 0; position: sticky; top: 72px; max-height: calc(100vh - 96px);
+    overflow: hidden; display: flex; flex-direction: column; padding: 16px 20px; }
+  .side-tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+    padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .side-tools .muted { margin-left: auto; font-size: .8125rem; }
+  .side-tools button { font: inherit; font-size: .8125rem; padding: 2px 10px; cursor: pointer;
+    border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent;
+    color: var(--ink); letter-spacing: 0; box-shadow: none; }
+  .side-scroll { position: relative; overflow-y: auto; flex: 1; min-height: 0;
+    overscroll-behavior: contain; padding-right: 4px; }
   .side-row { display: flex; gap: 8px; align-items: baseline; padding: 6px 0;
     border-bottom: 1px solid var(--line); font-size: .875rem; }
   .side-row .muted { margin-left: auto; }
@@ -244,12 +252,13 @@
     letter-spacing: 0; box-shadow: none; }
   .side-same { padding: 0 6px; }
   .side-slot { padding: 2px 10px; font-size: .8125rem; }
-  [data-theme="light"] main .side-same, [data-theme="light"] main .side-slot {
+  [data-theme="light"] main .side-same, [data-theme="light"] main .side-slot,
+  [data-theme="light"] main .side-tools button {
     border: 1px solid var(--line-strong); outline: none; box-shadow: none; background: transparent;
     color: var(--ink); padding: 2px 10px; font-weight: 400; letter-spacing: 0; transform: none; }
   @media (max-width: 900px) {
     .event-layout { grid-template-columns: 1fr; }
-    .event-side { position: static; max-height: none; }
+    .event-side { position: static; max-height: 60vh; }
   }
   .tl-slot { margin: 0 0 12px -35px; opacity: .35; transition: opacity .2s; }
   .tl-slot:hover, .tl-slot:focus-within { opacity: 1; }
@@ -446,7 +455,7 @@
     box-shadow: 0 0 0 2px #f5f0e1, 0 0 0 4px rgba(139,115,85,.3); }
   /* 入场与呼吸：只在切换视图时整页播一次；减少动态时不播 */
   @media (prefers-reduced-motion: no-preference) {
-    [data-theme="dark"] #main.view-enter { animation: da-fade-in .5s ease-out both; }
+    [data-theme="dark"] #main.view-enter { animation: da-fade-in .5s ease-out; }
     [data-theme="dark"] .loading { animation: da-pulse 1.4s ease-in-out infinite; }
   }
   @keyframes da-fade-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
@@ -1343,43 +1352,69 @@ function renderEventSide() {
   const sort = raw === "" ? null : Number(raw);
   const valid = sort !== null && Number.isFinite(sort);
   const name = e => e.title || e.id;
-  let html = `<h3>时间轴位置</h3><p class="muted">共 ${events.length} 条已定序` +
-    (unsorted.length ? `，${unsorted.length} 条未定序` : "") +
-    `。点「＋」插到两张之间，点「＝」与它同刻。</p>`;
   const idx = valid ? events.findIndex(e => e.when_sort >= sort) : events.length;
   const same = valid && idx >= 0 && idx < events.length && events[idx].when_sort === sort;
-  const lo = Math.max(0, idx - 4), hi = Math.min(events.length, idx + 4);
   const row = e => `<div class="side-row"><span class="side-when">${esc(e.when || "（未写时间）")}</span>
     <a href="#entry/${encodeURIComponent(e.id)}">${esc(name(e))}</a>
     <span class="muted">${fmtSort(e.when_sort)}</span>
     <button type="button" class="side-same" data-sort="${fmtSort(e.when_sort)}" title="与它同刻">＝</button></div>`;
   const gap = (a, b, label) => b - a > 1e-6
     ? `<div class="side-gap"><button type="button" class="side-slot" data-sort="${fmtSort((a + b) / 2)}">${label}</button></div>` : "";
-  if (lo > 0) html += `<p class="muted">… 上面还有 ${lo} 条</p>`;
-  else if (events.length) html += `<div class="side-gap"><button type="button" class="side-slot"
-    data-sort="${fmtSort(events[0].when_sort - 1)}">＋ 排在最前</button></div>`;
-  for (let i = lo; i < hi; i++) {
-    if (valid && i === idx) {
-      html += same ? `<div class="side-marker">与「${esc(name(events[i]))}」同刻</div>`
-        : `<div class="side-marker">新事件插在这里（when_sort = ${fmtSort(sort)}）</div>`;
-    }
-    html += row(events[i]);
-    if (i + 1 < hi) html += gap(events[i].when_sort, events[i + 1].when_sort, "＋ 插这里");
-    else if (i + 1 === events.length) html += `<div class="side-gap"><button type="button" class="side-slot"
-      data-sort="${fmtSort(events[i].when_sort + 1)}">＋ 排在最后</button></div>`;
+  const marker = () => same
+    ? `<div class="side-marker">与「${esc(name(events[idx]))}」同刻</div>`
+    : `<div class="side-marker">新事件插在这里（when_sort = ${fmtSort(sort)}）</div>`;
+  let rows = "";
+  if (events.length) {
+    rows += `<div class="side-gap"><button type="button" class="side-slot"
+      data-sort="${fmtSort(events[0].when_sort - 1)}">＋ 排在最前</button></div>`;
   }
-  if (valid && idx === events.length) html += `<div class="side-marker">新事件排在最后（when_sort = ${fmtSort(sort)}）</div>`;
-  if (!valid) html += `<div class="side-marker">没填排序键：记完会进「未定序」</div>`;
-  if (hi < events.length) html += `<p class="muted">… 下面还有 ${events.length - hi} 条</p>`;
-  if (unsorted.length) html += `<p class="muted">未定序：${unsorted.slice(0, 6).map(e => esc(name(e))).join("、")}` +
-    `${unsorted.length > 6 ? " …" : ""}</p>`;
-  box.innerHTML = html;
+  events.forEach((e, i) => {
+    if (valid && i === idx) rows += marker();
+    rows += row(e);
+    if (i + 1 < events.length) {
+      rows += gap(e.when_sort, events[i + 1].when_sort, "＋ 插这里");
+    } else {
+      rows += `<div class="side-gap"><button type="button" class="side-slot"
+        data-sort="${fmtSort(e.when_sort + 1)}">＋ 排在最后</button></div>`;
+    }
+    rows += `<div class="side-gap"><button type="button" class="side-slot"
+      data-sort="${fmtSort(e.when_sort)}">＝ 与这条同刻</button></div>`;
+  });
+  if (valid && idx === events.length) {
+    rows += `<div class="side-marker">新事件排在最后（when_sort = ${fmtSort(sort)}）</div>`;
+  }
+  if (!valid) rows += `<div class="side-marker">没填排序键：记完会进「未定序」</div>`;
+  if (unsorted.length) {
+    rows += `<p class="muted">未定序：${unsorted.slice(0, 8).map(e => esc(name(e))).join("、")}` +
+      `${unsorted.length > 8 ? " …" : ""}</p>`;
+  }
+  box.innerHTML = `<div class="side-tools">
+      <button type="button" class="side-jump" title="滚到新事件的位置">◎ 定位</button>
+      <button type="button" class="side-up" title="往上翻">▲</button>
+      <button type="button" class="side-down" title="往下翻">▼</button>
+      <span class="muted">${events.length} 条已定序${unsorted.length ? ` · ${unsorted.length} 未定序` : ""}</span>
+    </div>
+    <div class="side-scroll" id="side-scroll">
+      <h3>时间轴位置</h3>
+      <p class="muted">点「＋」插到两张之间，点「＝」与它同刻。</p>${rows}
+    </div>`;
+  const scroller = box.querySelector(".side-scroll");
+  const jumpToMarker = () => {
+    const m = scroller.querySelector(".side-marker");
+    if (m) scroller.scrollTop = Math.max(0, m.offsetTop - scroller.clientHeight / 2);
+  };
   box.querySelectorAll(".side-slot, .side-same").forEach(b =>
     b.addEventListener("click", () => {
       $("#f-when-sort").value = b.dataset.sort;
       $("#f-slot").textContent = `插入位置：已在右侧时间轴选定（when_sort = ${b.dataset.sort}）`;
       renderEventSide();
     }));
+  box.querySelector(".side-up").addEventListener("click", () =>
+    scroller.scrollBy({top: -scroller.clientHeight * 0.8, behavior: "smooth"}));
+  box.querySelector(".side-down").addEventListener("click", () =>
+    scroller.scrollBy({top: scroller.clientHeight * 0.8, behavior: "smooth"}));
+  box.querySelector(".side-jump").addEventListener("click", jumpToMarker);
+  jumpToMarker();
 }
 
 function renderCardForm() {
