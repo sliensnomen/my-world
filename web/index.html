@@ -224,6 +224,14 @@
   .seal-known { background: #2d4a3e; }
   .seal-unknown { background: #5c4033; }
   .seal-ambiguous { background: #8b1a1a; }
+  .linklike { background: none; border: none; padding: 0; font: inherit; color: var(--ink);
+    text-decoration: underline; text-decoration-color: var(--gold); text-underline-offset: 3px;
+    cursor: pointer; letter-spacing: 0; }
+  main button.linklike:hover:not(:disabled) { border-color: transparent; color: var(--rubric); }
+  [data-theme="light"] main .linklike, [data-theme="light"] main .linklike:hover:not(:disabled) {
+    background: none; border: none; outline: none; box-shadow: none; padding: 0; transform: none;
+    font-weight: 400; letter-spacing: 0; color: var(--ink); border-bottom: none; }
+  [data-theme="light"] main .linklike:hover:not(:disabled) { color: var(--rubric); }
   .badge-link { text-decoration: none; }
   .badge-link:hover { text-decoration: underline; }
   tr.finding-target td { background: var(--pale); }
@@ -650,6 +658,14 @@ async function boot() {
   menuBtn.addEventListener("click", () => setNavOpen(!document.body.classList.contains("nav-open")));
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") setNavOpen(false); });
   document.addEventListener("click", (ev) => { if (ev.target === document.body) setNavOpen(false); });
+  document.addEventListener("click", (ev) => {
+    const el = ev.target.closest("[data-tl-filter]");
+    if (!el) return;
+    ev.preventDefault();
+    tlEntity = el.dataset.tlFilter;
+    if (location.hash === "#timeline") renderTimeline();
+    else location.hash = "timeline";
+  });
   document.querySelectorAll("nav button").forEach(b =>
     b.addEventListener("click", () => { location.hash = b.dataset.view; setNavOpen(false); }));
   const gsearch = $("#global-search");
@@ -707,7 +723,7 @@ function findingsByEntry() {
   return map;
 }
 
-let tlKind = "", tlStatus = "";
+let tlKind = "", tlStatus = "", tlEntity = "";
 
 function timelineCard(e, fmap) {
   const fs = fmap[e.path] || [];
@@ -718,7 +734,9 @@ function timelineCard(e, fmap) {
                 ["object", e.object], ["result", e.result]]
     .map(([name, value]) => {
       const vals = Array.isArray(value) ? value : (value ? [value] : []);
-      return vals.length ? `<tr><td>${name}</td><td>${vals.map(esc).join("、")}</td></tr>` : "";
+      return vals.length
+        ? `<tr><td>${name}</td><td>${vals.map(v => `<button type="button" class="linklike" data-tl-filter="${esc(v)}">${esc(v)}</button>`).join("、")}</td></tr>`
+        : "";
     }).join("");
   const body = e.body_excerpt ? `<p>${esc(e.body_excerpt)}…</p>` : "";
   return `<div class="tl-item" data-id="${esc(e.id)}">
@@ -808,8 +826,13 @@ function renderTimeline() {
   }
   const kinds = [...new Set(all.map(e => e.event_kind).filter(Boolean))].sort();
   const statuses = [...new Set(all.map(e => e.status).filter(Boolean))].sort();
+  const legsOf = e => ["by", "to", "object", "from", "result"].flatMap(k => {
+    const v = e[k];
+    return Array.isArray(v) ? v : (v ? [v] : []);
+  });
   const match = e => (!tlKind || e.event_kind === tlKind) &&
-                     (!tlStatus || e.status === tlStatus);
+                     (!tlStatus || e.status === tlStatus) &&
+                     (!tlEntity || legsOf(e).includes(tlEntity));
   const events = (T.events || []).filter(match);
   const unsorted = (T.unsorted || []).filter(match);
   const fmap = findingsByEntry();
@@ -818,6 +841,11 @@ function renderTimeline() {
     `</div><div class="filters">状态：<a data-ts="" class="${!tlStatus?'active':''}">全部</a>` +
     statuses.map(s => `<a data-ts="${esc(s)}" class="${tlStatus===s?'active':''}">${esc(s)}</a>`).join("") +
     `</div>`;
+  const legIds = [...new Set(all.flatMap(legsOf))].sort();
+  html += `<div class="filters">涉及条目：<select id="tl-entity" aria-label="只看涉及某个条目的事件">` +
+    `<option value="">全部</option>` +
+    legIds.map(id => `<option value="${esc(id)}" ${tlEntity === id ? "selected" : ""}>${esc(id)}</option>`).join("") +
+    `</select>` + (tlEntity ? ` <button type="button" class="linklike" id="tl-clear">清掉筛选</button>` : "") + `</div>`;
   html += `<p class="muted">按 when_sort（作者给的先后序号）排；同序号按 id 稳定排序。` +
     `${unsorted.length ? `另有 ${unsorted.length} 个事件没写 when_sort，放在下方「未定序」，不替它们猜先后。` : ""}</p>`;
   const canWrite = !!(HEALTH && HEALTH.writable);
@@ -857,6 +885,10 @@ function renderTimeline() {
       EVENT_PREFILL = {sort: Number(b.dataset.sort), label: b.dataset.label};
       location.hash = "event";
     }));
+  const tlSel = $("#tl-entity");
+  if (tlSel) tlSel.addEventListener("change", () => { tlEntity = tlSel.value; renderTimeline(); });
+  const tlClear = $("#tl-clear");
+  if (tlClear) tlClear.addEventListener("click", () => { tlEntity = ""; renderTimeline(); });
   document.querySelectorAll(".filters a[data-tk]").forEach(a =>
     a.addEventListener("click", () => { tlKind = a.dataset.tk || ""; renderTimeline(); }));
   document.querySelectorAll(".filters a[data-ts]").forEach(a =>
@@ -1053,7 +1085,8 @@ function entryDetailHTML(data, rawText) {
         `<p data-finding="${WORLD.findings.indexOf(f)}">${findingLink(f)} ${esc(f.message)}</p>`).join("") : "";
   const ledger = st ? `<h3>流水结论</h3><p>持有 ${esc(st.holder || "（无）")} · 保管 ${esc(st.custodian || "-")}
     · 位置 ${esc(st.location || "-")} · <span class="seal seal-${esc(st.certainty || "unknown")}" aria-hidden="true">${esc((CERTAINTY_LABEL[st.certainty] || st.certainty || "?").slice(0, 1))}</span>${CERTAINTY_LABEL[st.certainty] || esc(st.certainty || "")}</p>` : "";
-  const evs = events.length ? `<h3>相关流水（${events.length}）</h3>` + events.map(ev =>
+  const evs = events.length ? `<h3>相关流水（${events.length}）</h3>
+    <p><button type="button" class="linklike" data-tl-filter="${esc(e.id)}">在时间轴里只看它的事件 →</button></p>` + events.map(ev =>
     `<p><span class="muted">${esc(ev.when || "（未写时间）")}</span> <a href="#entry/${encodeURIComponent(ev.id)}">${esc(ev.title || ev.id)}</a></p>`).join("") : "";
   return `${back}<h2 class="entry-title">${esc(e.title || e.id)}</h2>
     <p>${badges}</p>
