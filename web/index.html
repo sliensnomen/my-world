@@ -874,6 +874,12 @@ function entryIdOf(path) {
   const e = WORLD.entries.find(x => x.path === path);
   return e && e.id ? e.id : null;
 }
+function pathCardLabel(path) {
+  const e = WORLD.entries.find(x => x.path === path);
+  return e && e.id
+    ? `<a href="#entry/${encodeURIComponent(e.id)}">${esc(e.title || e.id)}</a> <span class="muted">${esc(path)}</span>`
+    : esc(path);
+}
 function pathLink(path) {
   const id = entryIdOf(path);
   return id ? `<a href="#entry/${encodeURIComponent(id)}">${esc(path)}</a>` : `${esc(path)}`;
@@ -1746,7 +1752,7 @@ git commit -m "初始世界"</pre>
     for (const c of changes) {
       const label = changeLabel(c);
       html += `<tr><td><input type="checkbox" class="git-file" value="${esc(c.path)}" checked></td>
-        <td>${esc(c.path)}${c.orig_path ? `<br><span class="muted">原 ${esc(c.orig_path)}</span>` : ""}</td>
+        <td>${pathCardLabel(c.path)}${c.orig_path ? `<br><span class="muted">原 ${pathCardLabel(c.orig_path)}</span>` : ""}</td>
         <td><span class="badge warning">${esc(label)}</span></td></tr>`;
     }
     html += `</table>
@@ -1854,7 +1860,11 @@ git commit -m "初始世界"</pre>
     const res = await fetch(`/api/git/diff?commit=${encodeURIComponent(item.dataset.commit)}`);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) { box.textContent = data.error || ("请求失败（" + res.status + "）"); return; }
-    box.innerHTML = `<div class="muted">${esc(data.commit || "")}</div><pre class="diff">${esc(data.diff || "")}</pre>`;
+    const diffText = data.diff || "";
+    const paths = [...new Set([...diffText.matchAll(/^diff --git a\/.+? b\/(.+)$/gm)]
+      .map(m => m[1].replace(/^"|"$/g, "")))];
+    const chips = paths.length ? `<p class="muted">涉及：${paths.map(pathCardLabel).join(" · ")}</p>` : "";
+    box.innerHTML = `<div class="muted">${esc(data.commit || "")}</div>${chips}<pre class="diff">${esc(diffText)}</pre>`;
   }));
 }
 
