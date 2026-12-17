@@ -248,6 +248,11 @@
   .ticket-panel p { margin: 0; }
   .ticket-panel [data-err] { color: var(--red); font-size: .875rem; }
   .leg-err { color: var(--red); font-size: .8125rem; margin-left: 6px; }
+  .field-label { display: block; font-size: .875rem; font-weight: 600; color: var(--rubric);
+    letter-spacing: .12em; margin: 4px 0 6px; }
+  .editor-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  main .tl-place { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+  main .tl-place input { padding: 4px 8px; max-width: 140px; font-size: .875rem; }
   .event-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr);
     gap: 24px; align-items: start; }
   .event-side { margin: 0; position: sticky; top: 72px; max-height: calc(100vh - 96px);
@@ -659,6 +664,8 @@ async function boot() {
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") setNavOpen(false); });
   document.addEventListener("click", (ev) => { if (ev.target === document.body) setNavOpen(false); });
   document.addEventListener("click", (ev) => {
+    const ed = ev.target.closest("[data-edit-entry]");
+    if (ed) { ev.preventDefault(); openEntryEditor(ed.dataset.editEntry); return; }
     const el = ev.target.closest("[data-tl-filter]");
     if (!el) return;
     ev.preventDefault();
@@ -725,7 +732,7 @@ function findingsByEntry() {
 
 let tlKind = "", tlStatus = "", tlEntity = "";
 
-function timelineCard(e, fmap) {
+function timelineCard(e, fmap, placeable) {
   const fs = fmap[e.path] || [];
   const badges = fs.map(findingLink).join("");
   const when = (e.when === null || e.when === undefined || e.when === "")
@@ -752,6 +759,10 @@ function timelineCard(e, fmap) {
         ${body}
         ${legs ? `<table>${legs}</table>` : ""}
         <p class="muted">${esc(e.id)} · <a href="#entry/${encodeURIComponent(e.id)}">读这张卡</a></p>
+        ${placeable ? `<div class="tl-place"><input type="number" step="any" id="us-${esc(e.id)}"
+          placeholder="排序号 when_sort" aria-label="排序号">
+          <button type="button" data-place="${esc(e.id)}">放上轴</button>
+          <span class="leg-err" data-placeerr="${esc(e.id)}"></span></div>` : ""}
       </div>
     </details>
   </div>`;
@@ -876,14 +887,40 @@ function renderTimeline() {
     html += `</div>`;
   }
   if (unsorted.length) {
-    html += `<h3>未定序</h3><p class="muted">这些事件没有 when_sort；想给它们排先后，去卡片里补一个序号。</p>`;
-    html += `<div class="timeline unsorted">${unsorted.map(e => timelineCard(e, fmap)).join("")}</div>`;
+    const canPlace = !!(HEALTH && HEALTH.unified && HEALTH.writable);
+    html += `<h3>未定序</h3><p class="muted">这些事件没有 when_sort；` +
+      (canPlace ? "填一个排序号点「放上轴」，它就进上面的时间轴。"
+                : "想给它们排先后，去卡片里补一个序号（网页改排序需要统一世界 + 可写模式）。") + `</p>`;
+    html += `<div class="timeline unsorted">${unsorted.map(e => timelineCard(e, fmap, canPlace)).join("")}</div>`;
   }
   $("#main").innerHTML = html;
   document.querySelectorAll(".tl-slot button").forEach(b =>
     b.addEventListener("click", () => {
       EVENT_PREFILL = {sort: Number(b.dataset.sort), label: b.dataset.label};
       location.hash = "event";
+    }));
+  document.querySelectorAll("[data-place]").forEach(btn =>
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.place;
+      const err = document.querySelector(`[data-placeerr="${id}"]`);
+      const input = document.getElementById("us-" + id);
+      const n = Number(input ? input.value : "");
+      if (err) err.textContent = "";
+      if (!input || input.value === "" || !Number.isFinite(n)) {
+        if (err) err.textContent = "先填一个数字排序号。";
+        return;
+      }
+      btn.disabled = true;
+      const res = await postJSON("/api/entry/" + encodeURIComponent(id),
+        {updates: {when_sort: n}, confirm_legs: true});
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        await reloadWorld();
+        renderTimeline();
+      } else {
+        btn.disabled = false;
+        if (err) err.textContent = data.error || ("请求失败（" + res.status + "）");
+      }
     }));
   const tlSel = $("#tl-entity");
   if (tlSel) tlSel.addEventListener("change", () => { tlEntity = tlSel.value; renderTimeline(); });
@@ -1088,9 +1125,66 @@ function entryDetailHTML(data, rawText) {
   const evs = events.length ? `<h3>相关流水（${events.length}）</h3>
     <p><button type="button" class="linklike" data-tl-filter="${esc(e.id)}">在时间轴里只看它的事件 →</button></p>` + events.map(ev =>
     `<p><span class="muted">${esc(ev.when || "（未写时间）")}</span> <a href="#entry/${encodeURIComponent(ev.id)}">${esc(ev.title || ev.id)}</a></p>`).join("") : "";
+  const editBtn = (HEALTH && HEALTH.unified && HEALTH.writable)
+    ? `<p><button type="button" data-edit-entry="${esc(e.id)}">编辑标题与正文</button></p>` : "";
   return `${back}<h2 class="entry-title">${esc(e.title || e.id)}</h2>
-    <p>${badges}</p>
+    <p>${badges}</p>${editBtn}
     ${metaTable}${body}<h3>关系</h3>${relationTable(data)}${findings}${ledger}${evs}`;
+}
+
+async function openEntryEditor(id) {
+  const host = document.querySelector("#entry-detail") || document.querySelector("#side-detail");
+  if (!host) return;
+  let data, raw = "";
+  try {
+    const r = await fetch("/api/entry/" + encodeURIComponent(id));
+    data = await r.json();
+    if (!r.ok) throw new Error(data.error || ("请求失败（" + r.status + "）"));
+    const rr = await fetch("/api/raw/" + String(data.entry.path).split("/").map(encodeURIComponent).join("/"));
+    if (rr.ok) raw = await rr.text();
+  } catch (e) {
+    const p = document.createElement("p");
+    p.className = "leg-err";
+    p.textContent = "打不开编辑器：" + e.message;
+    host.prepend(p);
+    return;
+  }
+  const m = raw.match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  const bodyText = (m ? raw.slice(m[0].length) : raw).trim();
+  const existing = host.querySelector("#entry-editor");
+  if (existing) existing.remove();
+  const sec = document.createElement("section");
+  sec.className = "git-box";
+  sec.id = "entry-editor";
+  sec.innerHTML = `<h3>编辑卡片</h3>
+    <p class="muted">标题和正文可以改；腿、时间、排序键仍走文件或时间轴（插入 / 放上轴）。保存时整卡重审，审计红会回滚。</p>
+    <p><label class="field-label" for="ed-title">标题</label><input id="ed-title" value="${esc(data.entry.title || "")}"></p>
+    <p><label class="field-label" for="ed-body">正文</label><textarea id="ed-body" rows="10">${esc(bodyText)}</textarea></p>
+    <p class="editor-actions"><button type="button" class="primary" id="ed-save">保存</button>
+      <button type="button" id="ed-cancel">取消</button> <span id="ed-msg"></span></p>
+    <div id="ed-findings"></div>`;
+  host.prepend(sec);
+  sec.querySelector("#ed-cancel").addEventListener("click", () => sec.remove());
+  sec.querySelector("#ed-save").addEventListener("click", async () => {
+    const title = sec.querySelector("#ed-title").value.trim();
+    const body = sec.querySelector("#ed-body").value;
+    const msg = sec.querySelector("#ed-msg");
+    const updates = {};
+    if (title && title !== (data.entry.title || "")) updates.title = title;
+    if (body.trim() !== bodyText) updates.body = body;
+    if (!Object.keys(updates).length) { msg.innerHTML = `<span class="muted">没有改动。</span>`; return; }
+    const res = await postJSON("/api/entry/" + encodeURIComponent(id), {updates, confirm_legs: true});
+    const out = await res.json().catch(() => ({}));
+    if (res.ok) {
+      await reloadWorld();
+      const inSide = !!document.querySelector("#side-detail #entry-editor");
+      if (inSide) loadSideEntry(id); else loadEntryDetail(id, null);
+    } else {
+      msg.innerHTML = `<span style="color:var(--red)">${esc(out.error || ("请求失败（" + res.status + "）"))}</span>`;
+      sec.querySelector("#ed-findings").innerHTML = (out.findings || []).map(f =>
+        `<p><span class="badge ${f.level}">${esc(f.rule)}</span> ${esc(f.message)}</p>`).join("");
+    }
+  });
 }
 
 function relationTable(data) {

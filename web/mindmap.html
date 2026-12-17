@@ -3,9 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:,">
 <title>关系图 · 世界仓库</title>
+<link rel="preload" href="fonts/eb-garamond.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/noto-serif-sc-subset-400.woff2" as="font" type="font/woff2" crossorigin>
+<script>
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem("wgp-theme"); } catch (e) { t = null; }
+    if (t !== "light" && t !== "dark") {
+      t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    document.documentElement.dataset.theme = t;
+  })();
+</script>
 <!--
   第一屏原型：中心一个条目 + 四周按关系类型分组的邻居；点邻居换中心。
   数据只来自同源 GET /api/world（与 canonlint export 同一份），页面不写任何字段语义。
@@ -14,47 +26,70 @@
   正式版二选一：把 wgp-client.js 拷进 web/，或给 serve.py 加一条根文件路由。
 -->
 <style>
+  @font-face { font-family: 'EB Garamond'; font-style: normal; font-weight: 400 800;
+    font-display: swap; src: url('fonts/eb-garamond.woff2') format('woff2'); }
+  @font-face { font-family: 'Noto Serif SC'; font-style: normal; font-weight: 400;
+    font-display: swap; src: url('fonts/noto-serif-sc-subset-400.woff2') format('woff2'); }
+  @font-face { font-family: 'Noto Serif SC'; font-style: normal; font-weight: 500;
+    font-display: swap; src: url('fonts/noto-serif-sc-subset-500.woff2') format('woff2'); }
+  @font-face { font-family: 'Noto Serif SC'; font-style: normal; font-weight: 600;
+    font-display: swap; src: url('fonts/noto-serif-sc-subset-600.woff2') format('woff2'); }
   :root {
-    --bg: #f6f6f4;
-    --paper: #fff;
-    --ink: #1f2328;
-    --muted: #666b73;
-    --line: #d9d9d6;
-    --accent: #3d5a80;
-    --accent-soft: #e8eef7;
-    --red: #b3261e;
-    --red-soft: #fbe4e2;
-    --amber: #7a6000;
-    --amber-soft: #fdf3d7;
-    --radius: 10px;
+    /* 亮色（手抄本）：整页羊皮纸，卡片与纸面同色 */
+    --page: #f0e6d0; --card: #f0e6d0; --ink: #3d2b1f; --muted: #6f5d4a;
+    --line: rgba(61,43,31,.25); --line-strong: rgba(61,43,31,.45);
+    --accent: #8b1a1a; --accent-soft: rgba(201,167,78,.18);
+    --red: #8b1a1a; --red-soft: #f3d9d2; --amber: #7a5c00; --amber-soft: #f1e2b8;
+    --gold: #c9a74e; --frame-ink: #3d2b1f; --radius: 2px;
+    --texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E");
+    --font-serif: 'EB Garamond','Noto Serif SC','Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun','Georgia','Times New Roman','DejaVu Serif',serif;
+  }
+  [data-theme="dark"] {
+    /* 深色（暗黑学院）：皮革页面，卡片是奶白纸面 */
+    --page: #3d2b1f; --card: #f5f0e1; --ink: #3d2b1f; --muted: #7a6857;
+    --line: rgba(139,115,85,.3); --line-strong: rgba(139,115,85,.55);
+    --accent: #8b1a1a; --accent-soft: rgba(139,115,85,.18);
+    --gold: #8b7355; --frame-ink: #8b7355;
+    --texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='240' height='240' fill='%23f5f0e1' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: var(--bg);
+    font-family: var(--font-serif);
+    font-size: 1rem;
+    line-height: 1.7;
+    background-color: var(--page);
+    background-image: var(--texture);
     color: var(--ink);
-    line-height: 1.55;
   }
-  code { font-size: .92em; overflow-wrap: anywhere; }
+  a { color: var(--ink); text-decoration-color: var(--gold); text-underline-offset: 3px; }
+  a:hover { color: var(--accent); }
+  :where(a, button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   header {
     display: flex;
     flex-wrap: wrap;
     gap: 4px 16px;
     align-items: baseline;
-    padding: 12px 20px;
-    background: var(--paper);
-    border-bottom: 1px solid var(--line);
+    max-width: 1180px;
+    margin: 24px auto 0;
+    padding: 16px 24px;
+    background: var(--card);
+    border: 3px double var(--frame-ink);
+    border-radius: var(--radius);
   }
-  header h1 { margin: 0; font-size: 17px; letter-spacing: .02em; }
-  header .meta { color: var(--muted); font-size: 13px; }
-  header .hint { margin-left: auto; color: var(--muted); font-size: 12px; }
+  header h1 { margin: 0; font-size: 1.75rem; letter-spacing: .02em; color: var(--accent); }
+  header .meta { color: var(--muted); font-size: .875rem; }
+  header .hint { margin-left: auto; color: var(--muted); font-size: .8125rem; }
+  header .head-btn {
+    font: inherit; font-size: .8125rem; padding: 4px 12px; cursor: pointer;
+    background: transparent; color: var(--ink);
+    border: 1px solid var(--line-strong); border-radius: var(--radius);
+  }
+  header .head-btn:hover { border-color: var(--gold); }
 
-  main { max-width: 1180px; margin: 0 auto; padding: 20px; }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px 24px; }
 
-  /* 舞台：宽的时候中心卡在中间、枝条分列两侧；窄的时候单列。
-     用容器查询而不是媒体查询：布局跟着「内容区」宽窄走，与浏览器窗口解耦。 */
   .stage-wrap { container-type: inline-size; }
   .stage { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-items: start; }
   @container (min-width: 860px) {
@@ -66,48 +101,48 @@
   }
 
   .center-card {
-    background: var(--paper);
-    border: 1px solid var(--line);
+    background: var(--card);
+    border: 3px double var(--frame-ink);
     border-radius: var(--radius);
-    padding: 18px;
-    box-shadow: 0 1px 2px rgb(0 0 0 / .05), 0 8px 24px rgb(0 0 0 / .04);
+    padding: 20px;
   }
-  .center-card:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-  .center-card.load-bearing { border-width: 2px; border-color: var(--accent); }
-  .center-card h2 { margin: 0 0 8px; font-size: 20px; overflow-wrap: anywhere; }
+  .center-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .center-card.load-bearing { border-color: var(--accent); }
+  .center-card h2 { margin: 0 0 8px; font-size: 1.5rem; font-weight: 600; color: var(--accent); overflow-wrap: anywhere; }
   .center-card h2:focus { outline: none; }
   .center-card .excerpt {
     margin: 10px 0 0;
     color: var(--muted);
-    font-size: 13px;
+    font-size: .9375rem;
     white-space: pre-line;
     max-height: 9em;
     overflow: auto;
   }
   .center-card .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
-  .center-card .path { color: var(--muted); font-size: 12px; word-break: break-all; margin-top: 8px; }
+  .center-card .path { color: var(--muted); font-size: .8125rem; word-break: break-all; margin-top: 8px; }
   .center-card button.more {
     margin-top: 12px;
     width: 100%;
-    padding: 7px 12px;
+    padding: 8px 12px;
     font: inherit;
-    font-size: 13px;
-    color: var(--accent);
+    font-size: .875rem;
+    color: var(--ink);
     background: var(--accent-soft);
-    border: 1px solid transparent;
-    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
     cursor: pointer;
+    transition: color 300ms ease-out, border-color 300ms ease-out;
   }
-  .center-card button.more:hover { border-color: var(--accent); }
+  .center-card button.more:hover { border-color: var(--accent); color: var(--accent); }
 
   .badge {
     display: inline-block;
-    padding: 0 7px;
-    border-radius: 999px;
-    font-size: 12px;
-    line-height: 1.7;
+    padding: 1px 7px;
+    border-radius: var(--radius);
+    font-size: .75rem;
+    line-height: 1.6;
     white-space: nowrap;
-    background: #ececea;
+    background: var(--accent-soft);
     color: var(--muted);
   }
   .badge.load-bearing { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
@@ -115,14 +150,14 @@
   .badge.level-warning { background: var(--amber-soft); color: var(--amber); }
 
   .branch {
-    background: var(--paper);
+    background: var(--card);
     border: 1px solid var(--line);
+    border-left: 4px solid var(--gold);
     border-radius: var(--radius);
     padding: 12px 14px;
     margin-bottom: 14px;
     position: relative;
   }
-  /* 通向中心卡的连接线：纯装饰，不进无障碍树 */
   .branch::after {
     position: absolute;
     top: 26px;
@@ -137,9 +172,10 @@
   }
   .branch h3 {
     margin: 0 0 8px;
-    font-size: 13px;
+    font-size: .9375rem;
     color: var(--muted);
     font-weight: 600;
+    letter-spacing: .06em;
     display: flex;
     justify-content: space-between;
     gap: 8px;
@@ -152,21 +188,22 @@
     gap: 6px;
     align-items: center;
     width: 100%;
-    padding: 7px 10px;
+    padding: 6px 10px;
     font: inherit;
-    font-size: 14px;
+    font-size: .9375rem;
     text-align: left;
     color: var(--ink);
-    background: #fbfbfa;
+    background: var(--card);
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: var(--radius);
     cursor: pointer;
+    transition: background-color 200ms ease-out, border-color 200ms ease-out;
   }
-  .node:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .node:hover { border-color: var(--gold); background: var(--accent-soft); }
   .node:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .node .title { flex: 1 1 auto; overflow-wrap: anywhere; }
   .node.load-bearing .title { font-weight: 650; }
-  .node .dir { flex: none; color: var(--muted); font-size: 11px; }
+  .node .dir { flex: none; color: var(--muted); font-size: .75rem; }
   .node.dangling {
     cursor: default;
     color: var(--red);
@@ -175,12 +212,12 @@
     border-color: var(--red);
   }
   .node.dangling:hover { border-color: var(--red); }
-  .node .why { font-size: 12px; color: var(--red); }
+  .node .why { font-size: .8125rem; color: var(--red); }
 
   .empty {
     color: var(--muted);
-    font-size: 14px;
-    background: var(--paper);
+    font-size: .9375rem;
+    background: var(--card);
     border: 1px dashed var(--line);
     border-radius: var(--radius);
     padding: 16px;
@@ -188,7 +225,7 @@
   }
 
   .panel { margin-top: 24px; }
-  .panel h2 { font-size: 15px; margin: 0 0 8px; }
+  .panel h2 { font-size: 1.125rem; margin: 0 0 8px; color: var(--accent); }
   .panel.dangling-panel h2 { color: var(--red); }
   .panel.broken-panel h2 { color: var(--red); }
   .line {
@@ -196,34 +233,36 @@
     flex-wrap: wrap;
     gap: 6px 10px;
     align-items: baseline;
-    font-size: 14px;
-    padding: 7px 10px;
-    background: var(--paper);
+    font-size: .9375rem;
+    padding: 6px 10px;
+    background: var(--card);
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: var(--radius);
     margin-bottom: 6px;
   }
   .line.dangling { border-color: var(--red); border-style: dashed; background: var(--red-soft); }
-  .line.broken { background: #f1f1ef; color: var(--muted); }
-  .line .via { color: var(--muted); font-size: 12px; }
-  .line .why { color: var(--red); font-size: 12px; }
+  .line.broken { background: var(--accent-soft); color: var(--muted); }
+  .line .via { color: var(--muted); font-size: .8125rem; }
+  .line .why { color: var(--red); font-size: .8125rem; }
   .line .file-btn {
     font: inherit;
-    font-size: 12px;
-    padding: 4px 8px;
-    background: #fff;
-    border: 1px solid var(--line);
-    border-radius: 6px;
+    font-size: .8125rem;
+    padding: 3px 8px;
+    background: transparent;
+    color: var(--ink);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
     cursor: pointer;
   }
-  .line .file-btn:hover { border-color: var(--accent); }
+  .line .file-btn:hover { border-color: var(--accent); color: var(--accent); }
 
   footer {
-    margin-top: 32px;
-    padding-top: 12px;
+    max-width: 1180px;
+    margin: 32px auto 24px;
+    padding: 12px 24px 0;
     border-top: 1px solid var(--line);
     color: var(--muted);
-    font-size: 12px;
+    font-size: .8125rem;
     display: flex;
     flex-wrap: wrap;
     gap: 4px 16px;
@@ -234,16 +273,13 @@
     width: min(680px, calc(100vw - 32px));
     max-height: min(80vh, 760px);
     padding: 0;
-    border: 1px solid var(--line);
+    border: 3px double var(--frame-ink);
     border-radius: var(--radius);
-    background: var(--paper);
+    background: var(--card);
     color: var(--ink);
-    box-shadow: 0 24px 60px rgb(0 0 0 / .28);
   }
   dialog::backdrop {
-    background: rgb(15 20 28 / .45);
-    backdrop-filter: blur(2px);
-    /* MANDATORY：::backdrop 不是滚动容器，不写这两行会漏滚动 */
+    background: rgba(61,43,31,.55);
     overflow: hidden;
     overscroll-behavior: contain;
   }
@@ -256,44 +292,50 @@
     padding: 16px 18px 10px;
     border-bottom: 1px solid var(--line);
   }
-  dialog .dlg-head h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; flex: 1; }
+  dialog .dlg-head h2 { margin: 0; font-size: 1.25rem; color: var(--accent); overflow-wrap: anywhere; flex: 1; }
   dialog .dlg-body { padding: 14px 18px 18px; overflow: auto; max-height: min(62vh, 560px); }
-  dialog .dlg-body h3 { font-size: 14px; margin: 18px 0 8px; color: var(--muted); }
+  dialog .dlg-body h3 { font-size: .9375rem; margin: 18px 0 8px; color: var(--muted); letter-spacing: .06em; }
   dialog .dlg-body h3:first-child { margin-top: 0; }
-  dialog .dlg-body p { margin: 0 0 12px; white-space: pre-line; font-size: 14px; }
-  dialog table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  dialog .dlg-body p { margin: 0 0 12px; white-space: pre-line; font-size: .9375rem; }
+  dialog table { width: 100%; border-collapse: collapse; font-size: .875rem; }
   dialog th, dialog td { text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
   dialog th { color: var(--muted); font-weight: 600; width: 40%; }
   .close-btn {
     flex: none;
-    padding: 4px 10px;
+    padding: 4px 12px;
     font: inherit;
-    font-size: 13px;
-    background: #f1f1ef;
-    border: 1px solid var(--line);
-    border-radius: 8px;
+    font-size: .875rem;
+    background: transparent;
+    color: var(--ink);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
     cursor: pointer;
   }
-  .close-btn:hover { border-color: var(--accent); }
+  .close-btn:hover { border-color: var(--accent); color: var(--accent); }
   .close-btn:focus-visible, .file-btn:focus-visible, .center-cta:focus-visible,
   .center-card button.more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .edge-list, .finding-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+  .edge-list, .finding-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: .875rem; }
   .edge-list li, .finding-list li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
-  .edge-list .dir { color: var(--muted); font-size: 12px; min-width: 3.5em; }
-  .finding-list .rule { color: var(--muted); font-size: 12px; }
+  .edge-list .dir { color: var(--muted); font-size: .8125rem; min-width: 3.5em; }
+  .finding-list .rule { color: var(--muted); font-size: .8125rem; }
   .center-cta {
     margin-top: 16px;
-    padding: 7px 12px;
+    padding: 8px 12px;
     font: inherit;
-    font-size: 13px;
-    color: var(--accent);
+    font-size: .875rem;
+    color: var(--ink);
     background: var(--accent-soft);
-    border: 1px solid transparent;
-    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
     cursor: pointer;
   }
-  .center-cta:hover { border-color: var(--accent); }
+  .center-cta:hover { border-color: var(--accent); color: var(--accent); }
 
+  @media (max-width: 900px) {
+    header { margin: 16px 16px 0; padding: 12px 16px; }
+    main { padding: 16px; }
+    footer { padding: 12px 16px 0; }
+  }
   @media (prefers-reduced-motion: reduce) {
     ::view-transition-group(*),
     ::view-transition-old(*),
@@ -309,6 +351,8 @@
   <h1>关系图</h1>
   <span class="meta" id="meta">加载中…</span>
   <span class="hint">点四周的条目换中心 · 点中心卡看详情</span>
+  <a class="head-btn" href="index.html">回世界仓库</a>
+  <button type="button" class="head-btn" id="theme-toggle">切到深色</button>
 </header>
 
 <main>
@@ -337,6 +381,19 @@
   <div class="dlg-body" id="detail-body"></div>
 </dialog>
 
+<script>
+  (function () {
+    const btn = document.getElementById("theme-toggle");
+    const sync = () => { btn.textContent = document.documentElement.dataset.theme === "dark" ? "切到浅色" : "切到深色"; };
+    btn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      try { localStorage.setItem("wgp-theme", next); } catch (e) { /* 只本次生效 */ }
+      sync();
+    });
+    sync();
+  })();
+</script>
 <script>
 "use strict";
 

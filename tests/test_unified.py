@@ -1392,8 +1392,24 @@ def check_unified_create_entry_body():
     assert plain_text.rstrip().endswith("---"), plain_text[-200:]
 
 
+def check_unified_update_entry_body():
+    """update_entry 改 body：只换正文、frontmatter 不动；body 非字符串拒绝。"""
+    from unified.write import create_entry, update_entry
+
+    root = make_unified_root()
+    made = create_entry(root, "faction", "改正文", "edit-body", body="旧正文。")
+    assert made.code == 0, (made.code, made.error, made.findings)
+    updated = update_entry(root, "edit-body", {"body": "新正文。\n\n第二段。"})
+    assert updated.code == 0, (updated.code, updated.error, updated.findings)
+    text = (root / "entries/faction/edit-body.md").read_text(encoding="utf-8")
+    assert "新正文。" in text and "第二段。" in text and "旧正文。" not in text, text[-200:]
+    bad = update_entry(root, "edit-body", {"body": 123})
+    assert bad.code == 2, (bad.code, bad.error)
+
+
 CHECKS = (
     ("统一建卡正文落盘", check_unified_create_entry_body),
+    ("统一更新正文落盘", check_unified_update_entry_body),
     ("manifest 解析与 profile 识别", check_manifest_and_profiles),
     ("无 manifest 时的 legacy 识别", check_legacy_detection_without_manifest),
     ("codex/ 单独存在时报配置错误", check_codex_without_classlint_yaml_raises),

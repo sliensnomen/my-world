@@ -229,10 +229,15 @@ def link_entry(root: Path, src: str, dst: str, kind: str,
 
 def update_entry(root: Path, entry_id: str, updates: dict,
                  confirm_legs: bool = False) -> WriteResult:
-    """标量字段走 store.set_fields；事件腿字段必须显式 confirm_legs。"""
+    """标量字段走 store.set_fields；事件腿字段必须显式 confirm_legs；body 改 frontmatter 之后的正文。"""
     root = Path(root)
     if "id" in updates and updates["id"] != entry_id:
         return WriteResult(2, entry_id, [], "id 不可改（身份由文件名与索引共同固定）")
+    updates = dict(updates)
+    body_given = "body" in updates
+    new_body = updates.pop("body") if body_given else None
+    if body_given and new_body is not None and not isinstance(new_body, str):
+        return WriteResult(2, entry_id, [], "body 必须是字符串")
     legs = sorted(set(updates) & set(EVENT_FIELDS))
     if legs and not confirm_legs:
         return WriteResult(2, entry_id, [], "legs_confirmation_required")
@@ -243,20 +248,35 @@ def update_entry(root: Path, entry_id: str, updates: dict,
             return WriteResult(1, entry_id, [], f"条目 `{entry_id}` 不存在")
         baseline = run_unified(root)
         old = entry.path.read_bytes()
-        scalar = all(value is None or isinstance(value, (str, bool, int, float))
-                     for value in updates.values())
-        if scalar:
-            code, message = store_write.set_fields(root, entry_id, updates)
-            if code:
-                return WriteResult(code, entry_id, [], message)
-        else:
-            written, problem = _replace_fields(root, entry, updates)
-            if problem is not None:
-                return WriteResult(2, entry_id, [], problem)
-            if not written:
-                return WriteResult(0, entry_id, [])
+        if updates:
+            scalar = all(value is None or isinstance(value, (str, bool, int, float))
+                         for value in updates.values())
+            if scalar:
+                code, message = store_write.set_fields(root, entry_id, updates)
+                if code:
+                    return WriteResult(code, entry_id, [], message)
+            else:
+                written, problem = _replace_fields(root, entry, updates)
+                if problem is not None:
+                    return WriteResult(2, entry_id, [], problem)
+                if written:
+                    try:
+                        store_write._atomic_write(entry.path, written.decode("utf-8"))
+                    except OSError as exc:
+                        return WriteResult(2, entry_id, [], f"写入失败：{exc}")
+        if body_given:
             try:
-                store_write._atomic_write(entry.path, written.decode("utf-8"))
+                text, bom, _nl = store_write._read_file(entry.path)
+                match = FRONTMATTER_RE.match(text)
+                if match is None:
+                    return WriteResult(2, entry_id, [], "该条目没有可解析的 frontmatter，请手动编辑")
+                before_meta = parse_text(text, entry.rel).meta
+                body_text = (new_body or "").strip()
+                candidate = text[:match.end()] + (("\n" + body_text + "\n") if body_text else "\n")
+                parsed = parse_text(candidate, entry.rel)
+                if parsed.meta != before_meta or parsed.body.strip() != body_text:
+                    return WriteResult(2, entry_id, [], "写入自检失败（改后的内容与预期不一致），拒绝写入磁盘")
+                store_write._atomic_write(entry.path, bom + candidate)
             except OSError as exc:
                 return WriteResult(2, entry_id, [], f"写入失败：{exc}")
 

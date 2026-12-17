@@ -215,6 +215,7 @@ class Handler(BaseHTTPRequestHandler):
                 "contract_version": data["contract_version"],
                 "counts": data["counts"],
                 "writable": bool(getattr(self.server, "wgp_writable", False)),
+                "unified": self._is_unified(),
                 "required_legs": {k: list(v)
                                   for k, v in canonlint.ledger.REQUIRED_LEGS.items()},
             })
