@@ -55,6 +55,7 @@
     --frame-ink: #3d2b1f;
     --font-display: 'UnifrakturMaguntia','Noto Serif SC','Noto Serif CJK SC','Songti SC','SimSun',serif;
     --plus-dim: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M8 2 V14 M2 8 H14' stroke='%238b1a1a' stroke-width='1.5' opacity='0.6'/%3E%3C/svg%3E");
+    --fleuron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='12'%3E%3Cpath d='M20 1 L26 6 L20 11 L14 6 Z' fill='%23c9a74e'/%3E%3Ccircle cx='6' cy='6' r='2' fill='%23c9a74e'/%3E%3Ccircle cx='34' cy='6' r='2' fill='%23c9a74e'/%3E%3C/svg%3E");
     --plus-full: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M8 2 V14 M2 8 H14' stroke='%238b1a1a' stroke-width='1.5'/%3E%3C/svg%3E");
     --vine: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='256'%3E%3Cline x1='8' y1='0' x2='8' y2='256' stroke='%232d4a2d' stroke-width='1'/%3E%3Cellipse cx='4' cy='40' rx='4' ry='2' transform='rotate(-30 4 40)' fill='%232d4a2d'/%3E%3Cellipse cx='12' cy='104' rx='4' ry='2' transform='rotate(30 12 104)' fill='%232d4a2d'/%3E%3Cellipse cx='4' cy='168' rx='4' ry='2' transform='rotate(-30 4 168)' fill='%232d4a2d'/%3E%3Cellipse cx='12' cy='232' rx='4' ry='2' transform='rotate(30 12 232)' fill='%232d4a2d'/%3E%3Ccircle cx='8' cy='72' r='3' fill='%238b1a1a'/%3E%3Ccircle cx='8' cy='200' r='3' fill='%238b1a1a'/%3E%3C/svg%3E");
     --font-serif: 'EB Garamond','Noto Serif SC','Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun','Georgia','Times New Roman','DejaVu Serif',serif;
@@ -63,6 +64,7 @@
   /* 深色主题（暗黑学院）：深棕皮革底、奶白纸面、暗金烫印、墨绿次级面 */
   [data-theme="dark"] {
     --radius: 2px; --ease: 700ms ease-in-out; --ease-slow: 1000ms ease-in-out;
+    --fleuron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='12'%3E%3Cpath d='M20 1 L26 6 L20 11 L14 6 Z' fill='%238b7355'/%3E%3Ccircle cx='6' cy='6' r='2' fill='%238b7355'/%3E%3Ccircle cx='34' cy='6' r='2' fill='%238b7355'/%3E%3C/svg%3E");
     --paper: #3d2b1f; --ink: #f5f0e1; --gold: #8b7355; --gold-deep: #e3cfa6;
     --stone: #b7a48f; --pale: #5c4033; --rubric: #f0a79a;
     --surface: #f5f0e1; --block-secondary: #2d4a3e;
@@ -142,8 +144,9 @@
   main > h2:first-child { margin-top: 48px; }
   /* 烫金分隔线：两端收进 24px，中间一枚 8px 菱形 */
   main h2::before { content: ""; position: absolute; top: 0; left: 24px; right: 24px; height: 1px; background: var(--rule); }
-  main h2::after { content: ""; position: absolute; top: -3px; left: 50%; width: 8px; height: 8px; margin-left: -4px;
-    background: var(--gold); transform: rotate(45deg); }
+  main h2::after { content: ""; position: absolute; top: -6px; left: 50%; width: 40px; height: 12px; margin-left: -20px;
+    background-color: var(--paper); background-image: var(--fleuron); background-repeat: no-repeat;
+    background-position: center; background-size: 40px 12px; }
   main h3 { font-size: 1.1875rem; font-weight: 500; line-height: 1.35; color: var(--rubric); margin: 48px 0 12px; }
   h1, h2, h3 { font-size-adjust: from-font; }
   @supports not (font-size-adjust: from-font) { h1, h2, h3 { line-height: 1.35; } }
@@ -214,6 +217,13 @@
   .search-row { margin-bottom: 16px; }
   .search-row input { width: 100%; max-width: 520px; }
   textarea { width: 100%; min-height: 8rem; resize: vertical; line-height: 1.7; }
+  .seal { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px;
+    border-radius: 50%; font-family: var(--font-serif); font-weight: 600; font-size: .875rem; line-height: 1;
+    color: #f5f0e1; border: 2px solid rgba(139,115,85,.4); box-shadow: 0 2px 6px rgba(61,43,31,.25);
+    vertical-align: middle; margin-right: 6px; }
+  .seal-known { background: #2d4a3e; }
+  .seal-unknown { background: #5c4033; }
+  .seal-ambiguous { background: #8b1a1a; }
   .badge-link { text-decoration: none; }
   .badge-link:hover { text-decoration: underline; }
   tr.finding-target td { background: var(--pale); }
@@ -368,7 +378,6 @@
     color: var(--rubric); letter-spacing: .02em; }
   [data-theme="light"] main h2 { font-size: 2.75rem; color: var(--rubric); }
   [data-theme="light"] main h2::before { background: var(--rule); }
-  [data-theme="light"] main h2::after { display: none; }
   [data-theme="light"] main h3, [data-theme="light"] .git-box h3 {
     font-size: 1rem; font-weight: 600; letter-spacing: .16em; color: var(--rubric); }
   [data-theme="light"] main .entry-detail h2.entry-title { font-size: 1.5rem; }
@@ -1037,7 +1046,7 @@ function entryDetailHTML(data, rawText) {
     ? `<h3>这张卡的审计（${fs.length}）</h3>` + fs.map(f =>
         `<p data-finding="${WORLD.findings.indexOf(f)}">${findingLink(f)} ${esc(f.message)}</p>`).join("") : "";
   const ledger = st ? `<h3>流水结论</h3><p>持有 ${esc(st.holder || "（无）")} · 保管 ${esc(st.custodian || "-")}
-    · 位置 ${esc(st.location || "-")} · <span class="badge ${st.certainty || "unknown"}">${CERTAINTY_LABEL[st.certainty] || esc(st.certainty)}</span></p>` : "";
+    · 位置 ${esc(st.location || "-")} · <span class="seal seal-${esc(st.certainty || "unknown")}" aria-hidden="true">${esc((CERTAINTY_LABEL[st.certainty] || st.certainty || "?").slice(0, 1))}</span>${CERTAINTY_LABEL[st.certainty] || esc(st.certainty || "")}</p>` : "";
   const evs = events.length ? `<h3>相关流水（${events.length}）</h3>` + events.map(ev =>
     `<p><span class="muted">${esc(ev.when || "（未写时间）")}</span> <a href="#entry/${encodeURIComponent(ev.id)}">${esc(ev.title || ev.id)}</a></p>`).join("") : "";
   return `${back}<h2 class="entry-title">${esc(e.title || e.id)}</h2>
@@ -1318,7 +1327,8 @@ function renderLedger() {
       const cert = s.certainty || "unknown";
       const hint = cert === "unknown" ? `<span class="muted">（没有相关流水，可能是手写断言兜底）</span>`
         : cert === "ambiguous" ? `<span class="muted">（同刻未定序或断言互搏，别挑赢家）</span>` : "";
-      html += `<tr data-side-entry="${esc(o)}"><td>${idLink(o)}</td><td>${esc(s.holder || "（无）")}${src}</td><td>${esc(s.custodian || "-")}</td><td>${esc(s.location || "-")}</td><td><span class="badge ${cert}">${CERTAINTY_LABEL[cert] || esc(cert)}</span>${hint}</td></tr>`;
+      const certLabel = CERTAINTY_LABEL[cert] || esc(cert);
+      html += `<tr data-side-entry="${esc(o)}"><td>${idLink(o)}</td><td>${esc(s.holder || "（无）")}${src}</td><td>${esc(s.custodian || "-")}</td><td>${esc(s.location || "-")}</td><td><span class="seal seal-${esc(cert)}" aria-hidden="true">${esc(certLabel.slice(0, 1))}</span>${esc(certLabel)}${hint}</td></tr>`;
     }
     html += "</table>";
   }
