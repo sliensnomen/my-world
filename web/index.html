@@ -158,10 +158,11 @@
   table { width: 100%; border-collapse: collapse; background: var(--surface); font-size: 1rem;
     border: 1px solid var(--card-border); border-radius: var(--radius); box-shadow: var(--card-shadow);
     transition: box-shadow var(--ease-slow), border-color var(--ease-slow); }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line);
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line);
     vertical-align: top; overflow-wrap: anywhere; }
-  th { font-weight: 500; font-size: .875rem; letter-spacing: .15em; color: var(--stone); }
-  td { font-variant-numeric: tabular-nums; }
+  th { font-weight: 500; font-size: .8125rem; letter-spacing: .12em; color: var(--stone); }
+  td { font-variant-numeric: tabular-nums; font-size: .9375rem; }
+  table tr:hover td { background: rgba(201,169,110,.08); }
   .findings-col { white-space: nowrap; }
   details, .git-box { background: var(--surface); border: 1px solid var(--card-border); border-radius: var(--radius);
     box-shadow: var(--card-shadow); margin-bottom: 16px;
@@ -282,11 +283,13 @@
   .timeline.unsorted { border-left-style: dashed; }
   .tl-item { position: relative; margin-bottom: 16px; }
   .tl-item::before { content: ""; position: absolute; left: -27px; top: 18px; width: 9px; height: 9px;
-    background: var(--gold); transform: rotate(45deg); }
+    background: var(--gold); transform: rotate(45deg);
+    transition: transform 200ms ease-out, background-color 200ms ease-out; }
+  .tl-item:hover::before { transform: rotate(45deg) scale(1.35); }
   .timeline.unsorted .tl-item::before { background: var(--stone); }
   .tl-when { position: absolute; left: -132px; top: 12px; width: 108px; text-align: right;
     color: var(--stone); font-size: .875rem; }
-  .tl-card { margin: 0; }
+  .tl-card { margin: 0; transition: border-color 200ms ease-out, box-shadow 200ms ease-out, background-color 200ms ease-out; }
   .tl-card summary { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
   .tl-card .body p { margin: 0 0 8px; }
   .entries-layout { display: grid; grid-template-columns: minmax(240px, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
