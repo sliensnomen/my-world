@@ -316,6 +316,8 @@
   .tl-card summary { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
   .tl-card .body p { margin: 0 0 8px; }
   .entries-layout { display: grid; grid-template-columns: minmax(240px, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
+  .entries-layout.editing { grid-template-columns: minmax(0, 1fr); }
+  .entries-layout.editing > div:first-child { display: none; }
   .entries-layout > div:first-child { position: sticky; top: 72px;
     max-height: calc(100vh - 96px); overflow-y: auto; padding-right: 4px; }
   .entry-detail table { table-layout: fixed; }
@@ -331,6 +333,55 @@
   .entry-detail .backlink { font-size: .875rem; }
   .entry-detail .meta-table th { width: 11em; font-weight: 500; letter-spacing: 0; white-space: nowrap; }
   .entry-detail .raw-source { margin-top: 12px; }
+  /* 卡片编辑工作台：读/写分态，左编辑正文 + 右上下文栏；窄屏与侧栏收单栏 */
+  .entry-editor { display: flex; flex-direction: column; gap: 16px; }
+  .entry-editor-head p { margin: 0; }
+  .ed-titlebar { display: flex; gap: 8px; align-items: center; }
+  .ed-title { flex: 1 1 320px; font-family: var(--font-serif); font-size: 1.5rem; font-weight: 600;
+    letter-spacing: .02em; line-height: 1.3; padding: 10px 14px; }
+  .entry-editor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px);
+    gap: 24px; align-items: start; }
+  .entry-editor.rail-collapsed .entry-editor-grid { grid-template-columns: minmax(0, 1fr); }
+  .entry-editor.rail-collapsed .ed-context { display: none; }
+  .entry-editor.bare .entry-editor-grid { grid-template-columns: minmax(0, 1fr); }
+  .entry-editor.bare .ed-context { position: static; max-height: none; }
+  .ed-main { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+  .ed-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .ed-tools .linklike { margin-left: auto; font-size: .875rem; }
+  .entry-editor .ed-mode-btn { padding: 4px 12px; font-size: .875rem; letter-spacing: .08em; }
+  .entry-editor .ed-mode-btn.active { background: var(--pale); color: var(--rubric); font-weight: 600; }
+  .ed-body { min-height: 20rem; line-height: 1.8; resize: vertical; }
+  .ed-preview { padding: 14px 18px; border: 1px solid var(--line); border-radius: var(--radius);
+    background: var(--block-secondary); }
+  .ed-preview p { margin: 0 0 12px; max-width: 70ch; line-height: 1.8; overflow-wrap: break-word; }
+  .ed-context { margin: 0; position: sticky; top: 72px; max-height: calc(100vh - 140px);
+    overflow-y: auto; padding: 16px 20px; border: 1px solid var(--line-strong);
+    border-radius: var(--radius); }
+  .ed-context h3:first-child { margin-top: 0; }
+  .ed-context h3 { margin-top: 24px; }
+  .ed-conflict { padding: 12px 16px; border: 1px solid var(--red); background: var(--badge-error-bg);
+    border-radius: var(--radius); color: var(--red); }
+  .ed-conflict p { margin: 0 0 8px; }
+  .ed-findings p { margin: 6px 0; }
+  .ed-footer { position: sticky; bottom: 0; z-index: 2; display: flex; gap: 10px; align-items: center;
+    flex-wrap: wrap; padding: 10px 14px; background: var(--paper);
+    border-top: 1px solid var(--line-strong); }
+  .ed-footer .muted { font-size: .875rem; }
+  .ed-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .entry-editor .ed-actions button { padding: 8px 18px; }
+  [data-theme="light"] main .entry-editor .ed-actions button,
+  [data-theme="light"] .split-side .entry-editor .ed-actions button { padding: 8px 18px; }
+  .ed-status { font-size: .875rem; color: var(--stone); }
+  .ed-status.dirty { color: var(--rubric); font-weight: 600; }
+  .ed-status.err { color: var(--red); }
+  .ed-status.ok { color: var(--green); }
+  .ed-note { font-size: .875rem; color: var(--stone); margin: 4px 0 0; }
+  .split-side .entry-editor-grid { grid-template-columns: minmax(0, 1fr); }
+  .split-side .ed-context { position: static; max-height: none; }
+  @media (max-width: 1200px) {
+    .entry-editor-grid { grid-template-columns: minmax(0, 1fr); }
+    .ed-context { position: static; max-height: none; }
+  }
 
   /* 亮色主题（中世纪手抄本）：羊皮纸、金红装饰、双线框、零圆角、无阴影 */
   [data-theme="light"] {
@@ -504,7 +555,85 @@
   .workspace > * { min-width: 0; max-width: 100%; }
   .topbar { position: sticky; top: 0; z-index: 5; display: flex; gap: 12px; align-items: center;
     padding: 12px 24px; background: var(--paper); border-bottom: 1px solid var(--line); }
-  .topbar input { flex: 1; max-width: 520px; padding: 8px 12px; }
+  .topbar input { padding: 8px 12px; }
+  .search-wrap { position: relative; flex: 1; max-width: 520px; }
+  .search-wrap input { width: 100%; }
+  .top-kbd { font: inherit; font-size: .8125rem; padding: 6px 10px; border: 1px solid var(--line-strong);
+    border-radius: var(--radius); background: transparent; color: var(--stone); cursor: pointer; letter-spacing: .04em; }
+  .top-kbd:hover { color: var(--rubric); border-color: var(--gold); }
+  .search-results { position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 8;
+    background: var(--paper); border: 1px solid var(--line-strong); border-radius: var(--radius);
+    box-shadow: 0 6px 18px rgba(0,0,0,.18); max-height: 60vh; overflow-y: auto; padding: 6px; }
+  .search-results .search-item { display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    width: 100%; text-align: left; font: inherit; background: transparent; border: none; padding: 8px 10px;
+    color: var(--ink); cursor: pointer; letter-spacing: 0; border-radius: var(--radius); }
+  .search-results .search-item:hover, .search-results .search-item.active { background: var(--pale); }
+  .search-title { font-size: .9375rem; }
+  .search-meta { font-size: .75rem; }
+  .search-empty { padding: 10px; font-size: .875rem; }
+  .search-foot { padding: 6px 8px 2px; border-top: 1px solid var(--line); margin-top: 4px; font-size: .8125rem; }
+  .search-foot .linklike { font-size: .8125rem; }
+  /* 侧栏分类树：按数据里的 type 现算 */
+  .sidebar-tree { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .tree-head { display: flex; flex-direction: column; gap: 6px; }
+  .tree-title { font-size: .75rem; letter-spacing: .16em; color: var(--stone); text-transform: uppercase; }
+  .tree-head input { padding: 6px 10px; font-size: .875rem; }
+  .tree-body { overflow-y: auto; max-height: 44vh; padding-right: 4px; }
+  .tree-group { margin: 2px 0; }
+  .tree-group summary { padding: 4px 2px; display: flex; align-items: center; gap: 6px; cursor: pointer;
+    font-size: .875rem; }
+  .sidebar .tree-type { font: inherit; font-size: .875rem; background: none; border: none; padding: 0;
+    color: var(--ink); cursor: pointer; letter-spacing: 0; text-align: left; }
+  .sidebar .tree-type:hover { color: var(--rubric); }
+  .tree-count { margin-left: auto; font-size: .75rem; }
+  .tree-items { display: flex; flex-direction: column; padding-left: 12px; border-left: 1px solid var(--line);
+    margin-left: 4px; }
+  .sidebar .tree-item { font: inherit; font-size: .8125rem; text-align: left; background: none; border: none;
+    padding: 4px 6px; color: var(--ink); cursor: pointer; letter-spacing: 0; line-height: 1.4; }
+  .sidebar .tree-item:hover { color: var(--rubric); background: rgba(201,169,110,.12); }
+  .tree-empty { font-size: .8125rem; margin: 4px 0; }
+  /* 命令面板 */
+  .palette-backdrop { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.45);
+    display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 16px; }
+  .palette { width: min(640px, 100%); max-height: 70vh; display: flex; flex-direction: column;
+    background: var(--paper); border: 1px solid var(--line-strong); border-radius: var(--radius);
+    box-shadow: 0 18px 48px rgba(0,0,0,.35); padding: 12px; gap: 8px; }
+  .palette input { width: 100%; font-size: 1rem; padding: 10px 12px; }
+  .palette-list { overflow-y: auto; max-height: 52vh; display: flex; flex-direction: column; gap: 2px; }
+  .palette-section { font-size: .75rem; letter-spacing: .14em; padding: 8px 8px 2px; }
+  .palette-item { display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    font: inherit; font-size: .9375rem; text-align: left; background: transparent; border: none;
+    padding: 8px 10px; color: var(--ink); cursor: pointer; letter-spacing: 0; border-radius: var(--radius); }
+  .palette-item:hover, .palette-item.active { background: var(--pale); }
+  .palette-hint { font-size: .8125rem; }
+  .palette-empty { padding: 12px; font-size: .875rem; }
+  .palette-foot { font-size: .8125rem; border-top: 1px solid var(--line); padding-top: 6px; }
+  /* 底部状态栏 */
+  .statusbar { position: sticky; bottom: 0; z-index: 3; display: flex; gap: 16px; align-items: center;
+    flex-wrap: wrap; padding: 6px 24px; background: var(--paper); border-top: 1px solid var(--line-strong);
+    font-size: .8125rem; color: var(--stone); }
+  .statusbar .linklike { font-size: .8125rem; text-decoration: none; color: var(--stone); }
+  .statusbar .linklike:hover { color: var(--rubric); text-decoration: underline; }
+  .statusbar .has-error, .statusbar .err { color: var(--red); }
+  /* 标签条：视图单例 + 卡片按 id 单例；浏览器式页签，一次显示一个 */
+  .tabbar { display: flex; gap: 4px; align-items: flex-end; overflow-x: auto; padding: 8px 24px 0;
+    background: var(--paper); border-bottom: 1px solid var(--line); }
+  .tabbar:empty { display: none; }
+  .tab { display: inline-flex; align-items: center; flex: 0 0 auto; max-width: 280px;
+    border: 1px solid var(--line-strong); border-bottom: none;
+    border-radius: var(--radius) var(--radius) 0 0; background: transparent; }
+  .tab.active { background: var(--pale); border-color: var(--gold); }
+  .tabbar .tab-label { font: inherit; font-size: .875rem; letter-spacing: .04em; background: none;
+    border: none; padding: 6px 4px 6px 12px; color: var(--ink); cursor: pointer; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; max-width: 230px; }
+  .tabbar .tab-close { font: inherit; font-size: .875rem; line-height: 1; background: none; border: none;
+    padding: 6px 10px 6px 4px; color: var(--stone); cursor: pointer; }
+  .tabbar .tab-close:hover { color: var(--rubric); }
+  .tab:focus-within { outline: 2px solid var(--rubric); outline-offset: -2px; }
+  [data-theme="light"] .tabbar { border-bottom: 3px double var(--gold); }
+  [data-theme="light"] .tab { border: 2px solid var(--frame-ink); border-bottom: none; background: var(--paper); }
+  [data-theme="light"] .tab.active { background: var(--pale); border-color: var(--rubric); }
+  .card-page { min-width: 0; }
   #menu-toggle { display: none; font: inherit; cursor: pointer; padding: 6px 12px;
     border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent; color: var(--ink); }
   [data-theme="light"] .sidebar { background: var(--pale); border-right: 3px double var(--frame-ink); }
@@ -581,6 +710,13 @@
     <button data-view="card" id="nav-card" hidden>建卡</button>
     <button data-view="event" id="nav-event" hidden>记账</button>
   </nav>
+  <section class="sidebar-tree" id="sidebar-tree" aria-label="条目树">
+    <div class="tree-head">
+      <span class="tree-title">条目</span>
+      <input type="search" id="tree-filter" placeholder="筛选条目" aria-label="筛选条目">
+    </div>
+    <div class="tree-body" id="tree-body"></div>
+  </section>
   <div class="sidebar-foot">
     <button class="git-chip" id="git-chip" title="版本管理">版本库加载中…</button>
     <button type="button" class="git-chip" id="theme-toggle" aria-label="切换深浅主题">切到深色</button>
@@ -589,11 +725,29 @@
 <div class="workspace">
   <header class="topbar">
     <button type="button" id="menu-toggle" aria-label="打开视图目录" aria-controls="sidebar" aria-expanded="false">目录</button>
-    <input type="search" id="global-search" aria-label="全局搜索卡片"
-      placeholder="搜 id / 标题 / 路径 / 别名 / 正文摘要；输入即去台账">
+    <div class="search-wrap">
+      <input type="search" id="global-search" aria-label="全局搜索卡片"
+        placeholder="搜卡片；回车打开 · Ctrl+K 命令" autocomplete="off">
+      <div id="search-results" class="search-results" role="listbox" hidden></div>
+    </div>
+    <button type="button" id="palette-open" class="top-kbd" title="打开命令面板 (Ctrl+K)">Ctrl+K</button>
   </header>
+  <div class="tabbar" id="tabbar" role="tablist" aria-label="打开的标签页"></div>
   <main id="main"></main>
+  <footer class="statusbar" id="statusbar" aria-label="状态栏">
+    <button type="button" class="linklike" id="sb-audit" title="打开审计">审计 —</button>
+    <button type="button" class="linklike" id="sb-git" title="打开版本">未提交 —</button>
+    <span id="sb-mode"></span>
+    <span id="sb-conn"></span>
+  </footer>
 </div>
+</div>
+<div id="palette-backdrop" class="palette-backdrop" hidden>
+  <div class="palette" role="dialog" aria-modal="true" aria-label="命令面板">
+    <input id="palette-input" type="text" placeholder="跳到视图 / 卡片 / 类型，或执行动作" autocomplete="off" aria-controls="palette-list">
+    <div id="palette-list" class="palette-list" role="listbox"></div>
+    <div class="palette-foot muted">↑↓ 选择 · Enter 执行 · Esc 关闭 · Ctrl+K 打开</div>
+  </div>
 </div>
 <div id="token-bar" hidden>
   <label for="token-input">写接口要凭据（服务端 <code>--token</code> 设的那个）</label>
@@ -655,6 +809,12 @@ async function boot() {
   const c = WORLD.counts;
   $("#meta").textContent =
     `${c.entries} 条目 | ${c.errors} 错误 | ${c.warnings} 警告 | 协议 ${WORLD.protocol_version} / 契约 ${WORLD.contract_version}`;
+  renderTree();
+  updateStatusbar();
+  pingHealth();
+  window.addEventListener("online", () => { CONN_OK = true; updateStatusbar(); });
+  window.addEventListener("offline", () => { CONN_OK = false; updateStatusbar(); });
+  setInterval(pingHealth, 30000);
   const menuBtn = $("#menu-toggle");
   const setNavOpen = (open) => {
     document.body.classList.toggle("nav-open", open);
@@ -662,6 +822,24 @@ async function boot() {
   };
   menuBtn.addEventListener("click", () => setNavOpen(!document.body.classList.contains("nav-open")));
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") setNavOpen(false); });
+  document.addEventListener("keydown", (ev) => {
+    if (!EDITOR) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      saveEntryEditor();
+    }
+  });
+  window.addEventListener("beforeunload", (ev) => {
+    if (EDITOR && editorDirty()) { ev.preventDefault(); ev.returnValue = ""; }
+    captureActiveTabState();
+    saveTabsToSession();
+  });
+  document.addEventListener("click", (ev) => {
+    if (!EDITOR || !editorDirty()) return;
+    if (!ev.target.closest("a[href^='#'], nav button, #git-chip, [data-tl-filter]")) return;
+    if (!editorDiscardOk()) { ev.preventDefault(); ev.stopPropagation(); return; }
+    EDITOR = null;
+  }, true);
   document.addEventListener("click", (ev) => { if (ev.target === document.body) setNavOpen(false); });
   document.addEventListener("click", (ev) => {
     const ed = ev.target.closest("[data-edit-entry]");
@@ -669,19 +847,82 @@ async function boot() {
     const el = ev.target.closest("[data-tl-filter]");
     if (!el) return;
     ev.preventDefault();
-    tlEntity = el.dataset.tlFilter;
-    if (location.hash === "#timeline") renderTimeline();
-    else location.hash = "timeline";
+    openViewTab("timeline", {tlEntity: el.dataset.tlFilter});
   });
   document.querySelectorAll("nav button").forEach(b =>
-    b.addEventListener("click", () => { location.hash = b.dataset.view; setNavOpen(false); }));
+    b.addEventListener("click", () => { openViewTab(b.dataset.view); setNavOpen(false); }));
   const gsearch = $("#global-search");
-  gsearch.value = ENTRY_QUERY;
-  gsearch.addEventListener("input", () => {
-    ENTRY_QUERY = gsearch.value;
-    if (CURRENT_VIEW === "entries") renderEntries(ENTRY_FILTER, CURRENT_ENTRY);
-    else location.hash = "entries";
+  gsearch.value = "";
+  gsearch.addEventListener("input", () => { SEARCH_INDEX = 0; renderSearchResults(); });
+  gsearch.addEventListener("keydown", (ev) => {
+    const box = $("#search-results");
+    const open = box && !box.hidden;
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      if (!open) renderSearchResults();
+      else if (SEARCH_RESULTS.length) {
+        SEARCH_INDEX = Math.min(SEARCH_INDEX + 1, SEARCH_RESULTS.length - 1);
+        renderSearchResults();
+      }
+    } else if (ev.key === "ArrowUp") {
+      if (open && SEARCH_RESULTS.length) {
+        ev.preventDefault();
+        SEARCH_INDEX = Math.max(SEARCH_INDEX - 1, 0);
+        renderSearchResults();
+      }
+    } else if (ev.key === "Enter") {
+      if (!open) renderSearchResults();
+      if (SEARCH_RESULTS.length) {
+        ev.preventDefault();
+        const e = SEARCH_RESULTS[SEARCH_INDEX] || SEARCH_RESULTS[0];
+        hideSearchResults();
+        gsearch.blur();
+        openEntryTab(e.id);
+      }
+    } else if (ev.key === "Escape") {
+      hideSearchResults();
+      gsearch.blur();
+    }
   });
+  document.addEventListener("click", (ev) => {
+    if (!ev.target.closest(".search-wrap")) hideSearchResults();
+  });
+  $("#tree-filter").addEventListener("input", (ev) => {
+    TREE_FILTER_STATE.q = ev.target.value;
+    renderTree();
+  });
+  const pbtn = $("#palette-open");
+  if (pbtn) pbtn.addEventListener("click", openPalette);
+  const pbd = $("#palette-backdrop");
+  if (pbd) pbd.addEventListener("click", (ev) => { if (ev.target === pbd) closePalette(); });
+  const pinp = $("#palette-input");
+  if (pinp) {
+    pinp.addEventListener("input", () => { PALETTE_INDEX = 0; renderPalette(); });
+    pinp.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (PALETTE_ITEMS.length) { PALETTE_INDEX = (PALETTE_INDEX + 1) % PALETTE_ITEMS.length; renderPalette(); }
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (PALETTE_ITEMS.length) { PALETTE_INDEX = (PALETTE_INDEX - 1 + PALETTE_ITEMS.length) % PALETTE_ITEMS.length; renderPalette(); }
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        runPaletteItem(PALETTE_INDEX);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        closePalette();
+      }
+    });
+  }
+  document.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      const bd = $("#palette-backdrop");
+      if (bd && !bd.hidden) closePalette(); else openPalette();
+    }
+  });
+  $("#sb-audit").addEventListener("click", () => openViewTab("findings"));
+  $("#sb-git").addEventListener("click", () => openViewTab("git"));
   $("#token-save").addEventListener("click", () => {
     const v = $("#token-input").value.trim();
     if (!v) { $("#token-msg").textContent = "凭据不能为空。"; return; }
@@ -693,7 +934,8 @@ async function boot() {
     $("#token-bar").hidden = true;
     if (tokenWaiter) { tokenWaiter(false); tokenWaiter = null; }
   });
-  $("#git-chip").addEventListener("click", () => { location.hash = "git"; });
+  $("#git-chip").addEventListener("click", () => { openViewTab("git"); });
+
   const themeBtn = $("#theme-toggle");
   const syncThemeLabel = () => {
     themeBtn.textContent = document.documentElement.dataset.theme === "dark" ? "切到浅色" : "切到深色";
@@ -718,7 +960,11 @@ async function boot() {
   });
   syncThemeLabel();
   window.addEventListener("hashchange", route);
-  route();
+  const initialHash = location.hash.slice(1);
+  const restored = restoreTabs();
+  if (initialHash) route();
+  else if (!restored) route();
+  saveTabsToSession();
 }
 
 function findingsByEntry() {
@@ -817,14 +1063,15 @@ function renderHome() {
   }
   $("#main").innerHTML = html;
   document.querySelectorAll("[data-home-status]").forEach(a =>
-    a.addEventListener("click", () => {
-      ENTRY_STATUS = a.dataset.homeStatus === "（无状态）" ? null : a.dataset.homeStatus;
-      ENTRY_FILTER = null; ENTRY_QUERY = "";
+    a.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      openViewTab("entries", {ENTRY_STATUS: a.dataset.homeStatus === "（无状态）" ? null : a.dataset.homeStatus,
+                              ENTRY_FILTER: null, ENTRY_QUERY: ""});
     }));
   document.querySelectorAll("[data-home-level]").forEach(a =>
-    a.addEventListener("click", () => {
-      FINDING_LEVEL = a.dataset.homeLevel || "";
-      FINDING_PACK = "";
+    a.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      openViewTab("findings", {FINDING_LEVEL: a.dataset.homeLevel || "", FINDING_PACK: ""});
     }));
 }
 
@@ -896,8 +1143,9 @@ function renderTimeline() {
   $("#main").innerHTML = html;
   document.querySelectorAll(".tl-slot button").forEach(b =>
     b.addEventListener("click", () => {
-      EVENT_PREFILL = {sort: Number(b.dataset.sort), label: b.dataset.label};
-      location.hash = "event";
+      const pre = {sort: Number(b.dataset.sort), label: b.dataset.label};
+      EVENT_PREFILL = pre;
+      openViewTab("event", {EVENT_PREFILL: pre});
     }));
   document.querySelectorAll("[data-place]").forEach(btn =>
     btn.addEventListener("click", async () => {
@@ -938,6 +1186,8 @@ let ENTRY_FILTER = null, ENTRY_STATUS = null, ENTRY_QUERY = "";
 let CURRENT_ENTRY = null, DETAIL_RETURN = null, detailSeq = 0;
 const VIEW_LABEL = {home: "总览", timeline: "时间轴", entries: "台账", findings: "审计",
                     ledger: "流水", tickets: "工单", git: "版本", event: "记账", card: "建卡"};
+const CERTAINTY_LABEL = {known: "流水结论", unknown: "仅断言兜底，无流水佐证",
+                         ambiguous: "未定（同刻未定序或断言互搏）"};
 
 function entryIdOf(path) {
   const e = WORLD.entries.find(x => x.path === path);
@@ -958,16 +1208,60 @@ function idLink(id) {
     ? `<a href="#entry/${encodeURIComponent(id)}">${esc(id)}</a>` : `${esc(id)}`;
 }
 
+const CA_TYPE_ORDER = ["character", "faction", "item", "location", "event"];
+const TYPE_LABEL_ZH = {
+  character: "character（角色）", faction: "faction（势力）", item: "item（物件）",
+  location: "location（地点）", event: "event（事件）",
+};
+
+function entryHaystack(e) {
+  const facet = (WORLD.facets || {})[e.path] || {};
+  const aliases = (facet.mentions || []).map(m => m.alias).join(" ");
+  return [e.id, e.title, e.path, e.type, e.status, e.body_excerpt, aliases]
+    .filter(Boolean).join(" ").toLowerCase();
+}
+
+function cardMatchesQuery(e, query) {
+  const tokens = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+  const hay = entryHaystack(e);
+  return tokens.every(t => hay.includes(t));
+}
+
 function entryMatches(e) {
   if (ENTRY_FILTER && e.type !== ENTRY_FILTER) return false;
   if (ENTRY_STATUS && e.status !== ENTRY_STATUS) return false;
-  const tokens = ENTRY_QUERY.toLowerCase().split(/\s+/).filter(Boolean);
-  if (!tokens.length) return true;
-  const facet = (WORLD.facets || {})[e.path] || {};
-  const aliases = (facet.mentions || []).map(m => m.alias).join(" ");
-  const hay = [e.id, e.title, e.path, e.type, e.status, e.body_excerpt, aliases]
-    .filter(Boolean).join(" ").toLowerCase();
-  return tokens.every(t => hay.includes(t));
+  return cardMatchesQuery(e, ENTRY_QUERY);
+}
+
+function searchCards(query, limit = 8) {
+  const q = String(query || "").trim().toLowerCase();
+  const scored = ((WORLD && WORLD.entries) || [])
+    .filter(e => e.id && cardMatchesQuery(e, q))
+    .map(e => {
+      const title = String(e.title || "").toLowerCase();
+      let score = 0;
+      if (q) {
+        if (title.startsWith(q)) score -= 4;
+        if (String(e.id).startsWith(q)) score -= 3;
+        if (title.includes(q)) score -= 2;
+        if (String(e.id).includes(q)) score -= 1;
+      }
+      return {e, score};
+    })
+    .sort((a, b) => a.score - b.score ||
+      String(a.e.title || a.e.id).localeCompare(String(b.e.title || b.e.id), "zh"));
+  return scored.slice(0, limit).map(x => x.e);
+}
+
+function orderedTypes(types, entries) {
+  const counts = {};
+  for (const e of entries || []) counts[e.type || "（无类型）"] = (counts[e.type || "（无类型）"] || 0) + 1;
+  return [...types].sort((a, b) => {
+    const ia = CA_TYPE_ORDER.indexOf(a), ib = CA_TYPE_ORDER.indexOf(b);
+    if (ia >= 0 || ib >= 0) return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    return (counts[b] || 0) - (counts[a] || 0) || String(a).localeCompare(String(b));
+  });
 }
 
 function findingLink(f) {
@@ -996,8 +1290,228 @@ function renderEntryList() {
   $("#entry-count").textContent = `匹配 ${entries.length} / 共 ${WORLD.entries.length} 张`;
 }
 
-function renderEntries(filter, selectedId, findingIdx) {
-  ENTRY_FILTER = filter;
+const TREE_FILTER_STATE = {q: ""};
+
+function renderTree() {
+  const body = $("#tree-body");
+  if (!body || !WORLD) return;
+  const entries = (WORLD.entries || []).filter(e => e.id);
+  const groups = new Map();
+  for (const e of entries) {
+    const t = e.type || "（无类型）";
+    if (!groups.has(t)) groups.set(t, []);
+    groups.get(t).push(e);
+  }
+  const types = orderedTypes(groups.keys(), entries);
+  const q = TREE_FILTER_STATE.q.trim().toLowerCase();
+  let html = "";
+  for (const t of types) {
+    const all = groups.get(t).sort((a, b) =>
+      String(a.title || a.id).localeCompare(String(b.title || b.id), "zh"));
+    const items = q ? all.filter(e =>
+      [e.id, e.title, e.type, e.status].filter(Boolean).join(" ").toLowerCase().includes(q)) : all;
+    if (!items.length) continue;
+    html += `<details class="tree-group" open>
+      <summary><button type="button" class="tree-type" data-tree-type="${esc(t)}" title="在台账里只看 ${esc(t)}">${esc(TYPE_LABEL_ZH[t] || t)}</button>
+      <span class="muted tree-count">${all.length}</span></summary>
+      <div class="tree-items">${items.map(e =>
+        `<button type="button" class="tree-item" data-tree-entry="${esc(e.id)}" title="${esc(e.id)}">${esc(e.title || e.id)}</button>`).join("")}</div>
+    </details>`;
+  }
+  body.innerHTML = html || `<p class="muted tree-empty">${q ? "没有匹配的条目。" : "还没有条目。"}</p>`;
+  body.querySelectorAll("[data-tree-type]").forEach(b => b.addEventListener("click", (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    document.body.classList.remove("nav-open");
+    openViewTab("entries", {ENTRY_FILTER: b.dataset.treeType, ENTRY_STATUS: null, ENTRY_QUERY: ""});
+  }));
+  body.querySelectorAll("[data-tree-entry]").forEach(b => b.addEventListener("click", () => {
+    document.body.classList.remove("nav-open");
+    openEntryTab(b.dataset.treeEntry);
+  }));
+}
+
+const RECENT_KEY = "wgp-recent-cards";
+let RECENT_CARDS = null;
+
+function loadRecentCards() {
+  if (RECENT_CARDS) return RECENT_CARDS;
+  try {
+    const a = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    RECENT_CARDS = Array.isArray(a) ? a.filter(x => typeof x === "string").slice(0, 8) : [];
+  } catch (e) { RECENT_CARDS = []; }
+  return RECENT_CARDS;
+}
+
+function noteRecentCard(id) {
+  if (!id) return;
+  const list = loadRecentCards();
+  RECENT_CARDS = [id, ...list.filter(x => x !== id)].slice(0, 8);
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(RECENT_CARDS)); } catch (e) { /* 忽略 */ }
+}
+
+let SEARCH_RESULTS = [], SEARCH_INDEX = 0;
+
+function renderSearchResults() {
+  const box = $("#search-results");
+  const input = $("#global-search");
+  if (!box || !input) return;
+  const q = (input.value || "").trim();
+  if (!q) { box.hidden = true; box.innerHTML = ""; SEARCH_RESULTS = []; return; }
+  SEARCH_RESULTS = searchCards(q, 8);
+  if (SEARCH_INDEX >= SEARCH_RESULTS.length) SEARCH_INDEX = Math.max(0, SEARCH_RESULTS.length - 1);
+  let html = "";
+  if (SEARCH_RESULTS.length) {
+    html += SEARCH_RESULTS.map((e, i) => `<button type="button" class="search-item${i === SEARCH_INDEX ? " active" : ""}" role="option" aria-selected="${i === SEARCH_INDEX}" data-search-idx="${i}">
+      <span class="search-title">${esc(e.title || e.id)}</span>
+      <span class="search-meta muted">${esc(e.id)} · ${esc(e.type || "")}${e.status ? " · " + esc(e.status) : ""}</span></button>`).join("");
+  } else {
+    html += `<div class="search-empty muted">没有匹配的卡片。</div>`;
+  }
+  html += `<div class="search-foot"><button type="button" class="linklike" data-search-ledger="${esc(q)}">在台账里筛选「${esc(q)}」→</button></div>`;
+  box.innerHTML = html;
+  box.hidden = false;
+  box.querySelectorAll("[data-search-idx]").forEach(b => b.addEventListener("click", () => {
+    const e = SEARCH_RESULTS[Number(b.dataset.searchIdx)];
+    hideSearchResults();
+    if (e) openEntryTab(e.id);
+  }));
+  box.querySelectorAll("[data-search-ledger]").forEach(b => b.addEventListener("click", () => {
+    const val = b.dataset.searchLedger || q;
+    hideSearchResults();
+    openViewTab("entries", {ENTRY_QUERY: val, ENTRY_FILTER: null, ENTRY_STATUS: null});
+  }));
+}
+
+function hideSearchResults() {
+  const box = $("#search-results");
+  if (box) { box.hidden = true; box.innerHTML = ""; }
+  SEARCH_RESULTS = [];
+  SEARCH_INDEX = 0;
+}
+
+let PALETTE_ITEMS = [], PALETTE_INDEX = 0, PALETTE_LAST_FOCUS = null;
+
+function paletteSections(query) {
+  const tokens = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
+  const match = (text) => tokens.every(t => String(text || "").toLowerCase().includes(t));
+  const sections = [];
+  const views = [...document.querySelectorAll("nav button")].filter(b => !b.hidden).map(b => ({
+    label: VIEW_LABEL[b.dataset.view] || b.textContent.trim(),
+    hint: "视图", view: b.dataset.view,
+  })).filter(it => match(it.label + " " + it.view));
+  if (views.length) sections.push({title: "跳到 · 视图", items: views.map(it => ({
+    label: it.label, hint: it.hint, run: () => openViewTab(it.view),
+  }))});
+  const entries = ((WORLD && WORLD.entries) || []).filter(e => e.id);
+  const types = orderedTypes(new Set(entries.map(e => e.type || "（无类型）")), entries);
+  const typeItems = types.filter(t => match((TYPE_LABEL_ZH[t] || t) + " " + t)).map(t => ({
+    label: TYPE_LABEL_ZH[t] || t,
+    hint: "在台账里筛选",
+    run: () => openViewTab("entries", {ENTRY_FILTER: t, ENTRY_STATUS: null, ENTRY_QUERY: ""}),
+  }));
+  if (typeItems.length) sections.push({title: "跳到 · 类型", items: typeItems});
+  let cardItems = [];
+  if (tokens.length) {
+    cardItems = searchCards(query, 8).map(e => ({
+      label: e.title || e.id, hint: e.id, run: () => openEntryTab(e.id),
+    }));
+  } else {
+    cardItems = loadRecentCards().map(id => entries.find(e => e.id === id)).filter(Boolean)
+      .map(e => ({label: e.title || e.id, hint: "最近 · " + e.id, run: () => openEntryTab(e.id)}));
+  }
+  if (cardItems.length) sections.push({title: tokens.length ? "跳到 · 卡片" : "最近", items: cardItems});
+  const actions = [];
+  if (HEALTH && HEALTH.writable) {
+    actions.push({label: "建卡", hint: "新建非事件卡", run: () => openViewTab("card")});
+    actions.push({label: "记账", hint: "记一笔流水", run: () => openViewTab("event")});
+  }
+  actions.push({label: "提交版本", hint: "打开版本视图", run: () => openViewTab("git")});
+  actions.push({label: document.documentElement.dataset.theme === "dark" ? "切到浅色" : "切到深色",
+                hint: "主题", run: () => { const t = $("#theme-toggle"); if (t) t.click(); }});
+  actions.push({label: "聚焦顶栏搜索", hint: "搜卡片", run: () => {
+    const g = $("#global-search"); if (g) { g.focus(); if (g.select) g.select(); }
+  }});
+  const actionItems = actions.filter(it => match(it.label + " " + it.hint));
+  if (actionItems.length) sections.push({title: "动作", items: actionItems});
+  return sections;
+}
+
+function renderPalette() {
+  const list = $("#palette-list");
+  const input = $("#palette-input");
+  if (!list || !input) return;
+  const sections = paletteSections(input.value || "");
+  PALETTE_ITEMS = [];
+  let html = "";
+  for (const sec of sections) {
+    if (!sec.items.length) continue;
+    html += `<div class="palette-section muted">${esc(sec.title)}</div>`;
+    for (const it of sec.items) {
+      const idx = PALETTE_ITEMS.length;
+      PALETTE_ITEMS.push(it);
+      html += `<button type="button" class="palette-item${idx === PALETTE_INDEX ? " active" : ""}" role="option" aria-selected="${idx === PALETTE_INDEX}" data-palette-idx="${idx}">
+        <span>${esc(it.label)}</span><span class="muted palette-hint">${esc(it.hint || "")}</span></button>`;
+    }
+  }
+  if (!PALETTE_ITEMS.length) html = `<div class="palette-empty muted">没有匹配的命令。</div>`;
+  list.innerHTML = html;
+  if (PALETTE_INDEX >= PALETTE_ITEMS.length) PALETTE_INDEX = Math.max(0, PALETTE_ITEMS.length - 1);
+  list.querySelectorAll("[data-palette-idx]").forEach(b => b.addEventListener("click", () =>
+    runPaletteItem(Number(b.dataset.paletteIdx))));
+}
+
+function openPalette() {
+  const bd = $("#palette-backdrop");
+  const input = $("#palette-input");
+  if (!bd || !input) return;
+  hideSearchResults();
+  PALETTE_LAST_FOCUS = document.activeElement;
+  PALETTE_INDEX = 0;
+  bd.hidden = false;
+  input.value = "";
+  renderPalette();
+  input.focus();
+}
+
+function closePalette() {
+  const bd = $("#palette-backdrop");
+  if (!bd || bd.hidden) return;
+  bd.hidden = true;
+  if (PALETTE_LAST_FOCUS && PALETTE_LAST_FOCUS.focus) PALETTE_LAST_FOCUS.focus();
+  PALETTE_LAST_FOCUS = null;
+}
+
+function runPaletteItem(idx) {
+  const it = PALETTE_ITEMS[idx];
+  if (!it) return;
+  closePalette();
+  it.run();
+}
+
+let CONN_OK = true;
+
+function updateStatusbar() {
+  const audit = $("#sb-audit"), git = $("#sb-git"), mode = $("#sb-mode"), conn = $("#sb-conn");
+  if (!audit || !git || !mode || !conn) return;
+  const c = (WORLD && WORLD.counts) || null;
+  audit.textContent = c ? `审计 ${c.errors || 0} 错误 · ${c.warnings || 0} 警告` : "审计 —";
+  audit.classList.toggle("has-error", !!(c && c.errors));
+  const dirty = GIT && GIT.repo ? (GIT.dirty_count || 0) : null;
+  git.textContent = dirty === null ? "未提交 —" : `未提交 ${dirty}`;
+  mode.textContent = HEALTH ? (HEALTH.writable ? "可写" : "只读") : "模式 —";
+  conn.textContent = CONN_OK ? "连接正常" : "连接断开";
+  conn.classList.toggle("err", !CONN_OK);
+}
+
+async function pingHealth() {
+  try {
+    const r = await fetch("/api/health", {cache: "no-store"});
+    CONN_OK = r.ok;
+  } catch (e) { CONN_OK = false; }
+  updateStatusbar();
+}
+
+function renderEntries() {
   const types = [...new Set(WORLD.entries.map(e => e.type).filter(Boolean))].sort();
   const statuses = [...new Set(WORLD.entries.map(e => e.status).filter(Boolean))].sort();
   let html = `<div class="search-row"><label class="field-label" for="entry-search">搜索卡片</label>
@@ -1007,12 +1521,15 @@ function renderEntries(filter, selectedId, findingIdx) {
     types.map(t => `<button type="button" data-f="${esc(t)}" class="${ENTRY_FILTER===t?'active':''}">${esc(t)}</button>`).join("") + `</div>`;
   html += `<div class="filters">状态：<button type="button" data-s="" class="${!ENTRY_STATUS?'active':''}">全部</button>` +
     statuses.map(s => `<button type="button" data-s="${esc(s)}" class="${ENTRY_STATUS===s?'active':''}">${esc(s)}</button>`).join("") + `</div>`;
-  html += `<div class="entries-layout"><div>
-    <p class="muted" id="entry-count"></p><div class="entry-list" id="entry-list"></div></div>
-    <div class="entry-detail" id="entry-detail"></div></div>`;
+  html += `<p class="muted" id="entry-count"></p><div class="entry-list" id="entry-list"></div>
+    <p class="muted">点一张卡片在新标签里打开；卡片、时间轴、审计可以同时挂着来回切。</p>`;
   $("#main").innerHTML = html;
+  const gs = $("#global-search");
+  if (gs) gs.value = ENTRY_QUERY;
+  const inp = $("#entry-search");
+  inp.value = ENTRY_QUERY;
   renderEntryList();
-  $("#entry-search").addEventListener("input", (ev) => {
+  inp.addEventListener("input", (ev) => {
     ENTRY_QUERY = ev.target.value;
     const g = $("#global-search");
     if (g) g.value = ENTRY_QUERY;
@@ -1032,14 +1549,14 @@ function renderEntries(filter, selectedId, findingIdx) {
         x.classList.toggle("active", (x.dataset.s || null) === ENTRY_STATUS));
       renderEntryList();
     }));
-  if (selectedId) loadEntryDetail(selectedId, findingIdx);
-  else $("#entry-detail").innerHTML =
-    `<div class="empty">从左边选一张卡读全文；审计、时间轴、流水里的卡名也都能点进来。</div>`;
 }
 
 async function loadEntryDetail(id, findingIdx) {
   const box = $("#entry-detail");
   if (!box) return;
+  const layout = box.closest(".entries-layout");
+  if (layout) layout.classList.remove("editing");
+  if (EDITOR && EDITOR.host === box) EDITOR = null;
   const seq = ++detailSeq;
   box.innerHTML = `<div class="empty loading">加载中…</div>`;
   let data;
@@ -1058,6 +1575,8 @@ async function loadEntryDetail(id, findingIdx) {
   } catch (e) { rawText = ""; }
   if (seq !== detailSeq) return;
   CURRENT_ENTRY = id;
+  noteRecentCard(id);
+  syncCardTabTitle(id, data.entry.title || id);
   document.querySelectorAll(".entry-row").forEach(r =>
     r.classList.toggle("active", r.dataset.id === id));
   box.innerHTML = entryDetailHTML(data, rawText);
@@ -1070,16 +1589,14 @@ async function loadEntryDetail(id, findingIdx) {
   }
 }
 
-function entryDetailHTML(data, rawText) {
-  const e = data.entry;
-  const fs = (WORLD.findings || []).filter(f => String(f.entry).split(" ↔ ").includes(e.path));
-  const st = ((WORLD.ledger || {}).states || {})[e.id];
-  const events = relatedEvents(e.id);
-  const back = DETAIL_RETURN && DETAIL_RETURN !== "entries"
-    ? `<p class="backlink"><a href="#${esc(DETAIL_RETURN)}">← 返回${VIEW_LABEL[DETAIL_RETURN] || DETAIL_RETURN}</a></p>` : "";
-  const badges = [e.type, e.status].filter(Boolean).map(x => `<span class="badge type">${esc(x)}</span>`).join("") +
+function entryBadgesHTML(e) {
+  return [e.type, e.status].filter(Boolean).map(x => `<span class="badge type">${esc(x)}</span>`).join("") +
     (e.load_bearing ? `<span class="badge warning">承重</span>` : "") +
     (e.parse_error ? `<span class="badge error">读不出</span>` : "");
+}
+
+function entryMetaTableHTML(data) {
+  const e = data.entry;
   const rows = [];
   const add = (label, value) => {
     if (value === undefined || value === null || value === "") return;
@@ -1112,29 +1629,100 @@ function entryDetailHTML(data, rawText) {
   add("归属（member_of）", legLinks(e.member_of));
   for (const [k, v] of Object.entries(e.x_fields || {})) add(`自定义 ${esc(k)}`, esc(JSON.stringify(v)));
   add("最后改动", esc(data.last_change));
-  const metaTable = `<h3>卡片信息</h3><table class="meta-table">${rows.join("")}</table>`;
+  return `<h3>卡片信息</h3><table class="meta-table">${rows.join("")}</table>`;
+}
+
+function entryFindingsHTML(e) {
+  const fs = (WORLD.findings || []).filter(f => String(f.entry).split(" ↔ ").includes(e.path));
+  if (!fs.length) return "";
+  return `<h3>这张卡的审计（${fs.length}）</h3>` + fs.map(f =>
+    `<p data-finding="${WORLD.findings.indexOf(f)}">${findingLink(f)} ${esc(f.message)}</p>`).join("");
+}
+
+function entryLedgerHTML(e) {
+  const st = ((WORLD.ledger || {}).states || {})[e.id];
+  if (!st) return "";
+  return `<h3>流水结论</h3><p>持有 ${esc(st.holder || "（无）")} · 保管 ${esc(st.custodian || "-")}
+    · 位置 ${esc(st.location || "-")} · <span class="seal seal-${esc(st.certainty || "unknown")}" aria-hidden="true">${esc((CERTAINTY_LABEL[st.certainty] || st.certainty || "?").slice(0, 1))}</span>${CERTAINTY_LABEL[st.certainty] || esc(st.certainty || "")}</p>`;
+}
+
+function entryEventsHTML(e) {
+  const events = relatedEvents(e.id);
+  if (!events.length) return "";
+  return `<h3>相关流水（${events.length}）</h3>
+    <p><button type="button" class="linklike" data-tl-filter="${esc(e.id)}">在时间轴里只看它的事件 →</button></p>` + events.map(ev =>
+      `<p><span class="muted">${esc(ev.when || "（未写时间）")}</span> <a href="#entry/${encodeURIComponent(ev.id)}">${esc(ev.title || ev.id)}</a></p>`).join("");
+}
+
+function entryContextHTML(data) {
+  const e = data.entry;
+  return entryMetaTableHTML(data) + `<h3>关系</h3>` + relationTable(data) +
+    entryFindingsHTML(e) + entryLedgerHTML(e) + entryEventsHTML(e);
+}
+
+function entryDetailHTML(data, rawText) {
+  const e = data.entry;
+  const back = DETAIL_RETURN && DETAIL_RETURN !== "entries"
+    ? `<p class="backlink"><a href="#${esc(DETAIL_RETURN)}">← 返回${VIEW_LABEL[DETAIL_RETURN] || DETAIL_RETURN}</a></p>` : "";
   const body = `<h3>正文</h3>` + (rawText
     ? `<div class="body-text">${bodyParagraphs(rawText)}</div>
        <details class="raw-source"><summary>原文（未解析的 Markdown，含元数据）</summary><pre>${esc(rawText)}</pre></details>`
     : `<p>${esc(e.body_excerpt || "（正文为空）")}</p><p class="muted">原文没取到，只有摘要。</p>`);
-  const findings = fs.length
-    ? `<h3>这张卡的审计（${fs.length}）</h3>` + fs.map(f =>
-        `<p data-finding="${WORLD.findings.indexOf(f)}">${findingLink(f)} ${esc(f.message)}</p>`).join("") : "";
-  const ledger = st ? `<h3>流水结论</h3><p>持有 ${esc(st.holder || "（无）")} · 保管 ${esc(st.custodian || "-")}
-    · 位置 ${esc(st.location || "-")} · <span class="seal seal-${esc(st.certainty || "unknown")}" aria-hidden="true">${esc((CERTAINTY_LABEL[st.certainty] || st.certainty || "?").slice(0, 1))}</span>${CERTAINTY_LABEL[st.certainty] || esc(st.certainty || "")}</p>` : "";
-  const evs = events.length ? `<h3>相关流水（${events.length}）</h3>
-    <p><button type="button" class="linklike" data-tl-filter="${esc(e.id)}">在时间轴里只看它的事件 →</button></p>` + events.map(ev =>
-    `<p><span class="muted">${esc(ev.when || "（未写时间）")}</span> <a href="#entry/${encodeURIComponent(ev.id)}">${esc(ev.title || ev.id)}</a></p>`).join("") : "";
-  const editBtn = (HEALTH && HEALTH.unified && HEALTH.writable)
-    ? `<p><button type="button" data-edit-entry="${esc(e.id)}">编辑标题与正文</button></p>` : "";
+  const canEdit = !!(HEALTH && HEALTH.unified && HEALTH.writable);
+  const editRow = canEdit
+    ? `<p><button type="button" data-edit-entry="${esc(e.id)}">编辑标题与正文</button></p>`
+    : `<p class="ed-note">${HEALTH && HEALTH.unified
+        ? "只读模式：用 serve.py --writable 启动后可编辑标题与正文。"
+        : "旧格式世界：网页只支持阅读（统一世界 + 可写时才能编辑标题与正文）。"}</p>`;
   return `${back}<h2 class="entry-title">${esc(e.title || e.id)}</h2>
-    <p>${badges}</p>${editBtn}
-    ${metaTable}${body}<h3>关系</h3>${relationTable(data)}${findings}${ledger}${evs}`;
+    <p>${entryBadgesHTML(e)}</p>${editRow}
+    ${entryMetaTableHTML(data)}${body}<h3>关系</h3>${relationTable(data)}${entryFindingsHTML(e)}${entryLedgerHTML(e)}${entryEventsHTML(e)}`;
+}
+
+let EDITOR = null;
+
+function editorBodyOf(raw) {
+  const m = (raw || "").match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  return (m ? raw.slice(m[0].length) : raw || "").trim();
+}
+
+function editorDirty() {
+  if (!EDITOR || !EDITOR.host) return false;
+  const titleEl = EDITOR.host.querySelector("#ed-title");
+  const bodyEl = EDITOR.host.querySelector("#ed-body");
+  if (!titleEl || !bodyEl) return false;
+  return titleEl.value.trim() !== EDITOR.baseTitle || bodyEl.value.trim() !== EDITOR.baseBody;
+}
+
+function editorDiscardOk() {
+  if (!EDITOR || !editorDirty()) return true;
+  return confirm("这张卡还有未保存的改动，确定放弃并离开编辑页？");
+}
+
+function editorStatus(host, kind, text) {
+  const el = host.querySelector("#ed-status");
+  if (!el) return;
+  el.className = "ed-status" + (kind ? " " + kind : "");
+  el.textContent = text || "";
+}
+
+function editorTouch(host) {
+  if (!EDITOR) return;
+  const bodyEl = host.querySelector("#ed-body");
+  const count = host.querySelector("#ed-count");
+  if (count && bodyEl) count.textContent = `${bodyEl.value.replace(/\s+/g, "").length} 字`;
+  const preview = host.querySelector("#ed-preview");
+  if (preview && !preview.hidden && bodyEl) preview.innerHTML = paragraphsHTML(bodyEl.value);
+  if (EDITOR.saving) return;
+  if (editorDirty()) editorStatus(host, "dirty", "● 未保存");
+  else if (EDITOR.savedAt) editorStatus(host, "ok", "已保存 " + EDITOR.savedAt);
+  else editorStatus(host, "", "");
 }
 
 async function openEntryEditor(id) {
   const host = document.querySelector("#entry-detail") || document.querySelector("#side-detail");
   if (!host) return;
+  if (EDITOR && EDITOR.host === host && EDITOR.id === id) return;
   let data, raw = "";
   try {
     const r = await fetch("/api/entry/" + encodeURIComponent(id));
@@ -1149,42 +1737,178 @@ async function openEntryEditor(id) {
     host.prepend(p);
     return;
   }
-  const m = raw.match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n?/);
-  const bodyText = (m ? raw.slice(m[0].length) : raw).trim();
-  const existing = host.querySelector("#entry-editor");
-  if (existing) existing.remove();
-  const sec = document.createElement("section");
-  sec.className = "git-box";
-  sec.id = "entry-editor";
-  sec.innerHTML = `<h3>编辑卡片</h3>
-    <p class="muted">标题和正文可以改；腿、时间、排序键仍走文件或时间轴（插入 / 放上轴）。保存时整卡重审，审计红会回滚。</p>
-    <p><label class="field-label" for="ed-title">标题</label><input id="ed-title" value="${esc(data.entry.title || "")}"></p>
-    <p><label class="field-label" for="ed-body">正文</label><textarea id="ed-body" rows="10">${esc(bodyText)}</textarea></p>
-    <p class="editor-actions"><button type="button" class="primary" id="ed-save">保存</button>
-      <button type="button" id="ed-cancel">取消</button> <span id="ed-msg"></span></p>
-    <div id="ed-findings"></div>`;
-  host.prepend(sec);
-  sec.querySelector("#ed-cancel").addEventListener("click", () => sec.remove());
-  sec.querySelector("#ed-save").addEventListener("click", async () => {
-    const title = sec.querySelector("#ed-title").value.trim();
-    const body = sec.querySelector("#ed-body").value;
-    const msg = sec.querySelector("#ed-msg");
-    const updates = {};
-    if (title && title !== (data.entry.title || "")) updates.title = title;
-    if (body.trim() !== bodyText) updates.body = body;
-    if (!Object.keys(updates).length) { msg.innerHTML = `<span class="muted">没有改动。</span>`; return; }
-    const res = await postJSON("/api/entry/" + encodeURIComponent(id), {updates, confirm_legs: true});
-    const out = await res.json().catch(() => ({}));
-    if (res.ok) {
-      await reloadWorld();
-      const inSide = !!document.querySelector("#side-detail #entry-editor");
-      if (inSide) loadSideEntry(id); else loadEntryDetail(id, null);
-    } else {
-      msg.innerHTML = `<span style="color:var(--red)">${esc(out.error || ("请求失败（" + res.status + "）"))}</span>`;
-      sec.querySelector("#ed-findings").innerHTML = (out.findings || []).map(f =>
-        `<p><span class="badge ${f.level}">${esc(f.rule)}</span> ${esc(f.message)}</p>`).join("");
-    }
+  const baseBody = editorBodyOf(raw);
+  const bare = host.id === "side-detail";
+  EDITOR = {id, host, data, baselineRaw: raw || null, baseTitle: data.entry.title || "",
+            baseBody, saving: false, savedAt: null};
+  const entriesLayout = host.closest(".entries-layout");
+  if (entriesLayout) entriesLayout.classList.add("editing");
+  host.innerHTML = `<section class="entry-editor${bare ? " bare" : ""}" data-editor-id="${esc(id)}">
+    <div class="entry-editor-head">
+      <p class="muted">编辑卡片</p>
+      <div class="ed-titlebar">
+        <input id="ed-title" class="ed-title" aria-label="标题" value="${esc(data.entry.title || "")}">
+      </div>
+      <p>${entryBadgesHTML(data.entry)} <span class="muted">只改标题与正文；腿、时间、排序号走时间轴或文件，关系只读。</span></p>
+    </div>
+    <div class="entry-editor-grid">
+      <div class="ed-main">
+        <div class="ed-tools">
+          <button type="button" class="ed-mode-btn active" data-ed-mode="edit">编辑</button>
+          <button type="button" class="ed-mode-btn" data-ed-mode="preview">预览</button>
+          <button type="button" class="linklike" id="ed-toggle-rail"${bare ? " hidden" : ""}>收起上下文</button>
+        </div>
+        <textarea id="ed-body" class="ed-body" aria-label="正文">${esc(baseBody)}</textarea>
+        <div id="ed-preview" class="ed-preview" hidden></div>
+        <div id="ed-conflict"></div>
+        <div id="ed-findings" class="ed-findings"></div>
+      </div>
+      <aside class="ed-context" id="ed-context">${entryContextHTML(data)}</aside>
+    </div>
+    <div class="ed-footer">
+      <span class="muted" id="ed-count"></span>
+      <span class="muted" id="ed-modified">最后改动：${esc(data.last_change || "—")}</span>
+      <span class="ed-status" id="ed-status" aria-live="polite"></span>
+      <span class="ed-actions">
+        <button type="button" id="ed-done">完成</button>
+        <button type="button" class="primary" id="ed-save">保存（Ctrl+S）</button>
+      </span>
+    </div>
+  </section>`;
+  const q = (sel) => host.querySelector(sel);
+  const titleEl = q("#ed-title"), bodyEl = q("#ed-body"), previewEl = q("#ed-preview");
+  const railBtn = q("#ed-toggle-rail");
+  editorTouch(host);
+  titleEl.addEventListener("input", () => editorTouch(host));
+  bodyEl.addEventListener("input", () => editorTouch(host));
+  host.querySelectorAll("[data-ed-mode]").forEach(btn =>
+    btn.addEventListener("click", () => {
+      const preview = btn.dataset.edMode === "preview";
+      host.querySelectorAll("[data-ed-mode]").forEach(b => b.classList.toggle("active", b === btn));
+      bodyEl.hidden = preview;
+      previewEl.hidden = !preview;
+      if (preview) previewEl.innerHTML = paragraphsHTML(bodyEl.value);
+    }));
+  if (railBtn) railBtn.addEventListener("click", () => {
+    const sec = host.querySelector(".entry-editor");
+    sec.classList.toggle("rail-collapsed");
+    railBtn.textContent = sec.classList.contains("rail-collapsed") ? "展开上下文" : "收起上下文";
   });
+  q("#ed-done").addEventListener("click", () => {
+    if (!EDITOR || EDITOR.saving) return;
+    if (editorDirty() && !confirm("还有未保存的改动，确定放弃并返回阅读？")) return;
+    const backId = EDITOR.id;
+    EDITOR = null;
+    if (host.id === "side-detail") loadSideEntry(backId);
+    else loadEntryDetail(backId, null);
+  });
+  q("#ed-save").addEventListener("click", () => saveEntryEditor());
+  titleEl.focus();
+}
+
+async function saveEntryEditor(force = false) {
+  if (!EDITOR || EDITOR.saving) return;
+  const ed = EDITOR;
+  const {host, id} = ed;
+  const titleEl = host.querySelector("#ed-title");
+  const bodyEl = host.querySelector("#ed-body");
+  const conflictEl = host.querySelector("#ed-conflict");
+  const findingsEl = host.querySelector("#ed-findings");
+  const saveBtn = host.querySelector("#ed-save");
+  const doneBtn = host.querySelector("#ed-done");
+  if (!titleEl || !bodyEl || !conflictEl || !findingsEl) return;
+  const title = titleEl.value.trim();
+  const body = bodyEl.value;
+  findingsEl.innerHTML = "";
+  if (!title) {
+    editorStatus(host, "err", "标题不能为空");
+    titleEl.focus();
+    return;
+  }
+  const updates = {};
+  if (title !== ed.baseTitle) updates.title = title;
+  if (body.trim() !== ed.baseBody) updates.body = body;
+  if (!Object.keys(updates).length) {
+    editorStatus(host, "", "没有改动");
+    return;
+  }
+  if (!force && ed.baselineRaw !== null) {
+    let fresh = null;
+    try {
+      const rr = await fetch("/api/raw/" + String(ed.data.entry.path).split("/").map(encodeURIComponent).join("/"));
+      if (rr.ok) fresh = await rr.text();
+    } catch (e) { fresh = null; }
+    if (fresh === null) {
+      editorStatus(host, "err", "读不到磁盘原文，先不保存；确认服务正常后再试。");
+      return;
+    }
+    if (fresh !== ed.baselineRaw) {
+      conflictEl.innerHTML = `<div class="ed-conflict">
+        <p>磁盘上的文件在你编辑期间变过了。选一个：</p>
+        <p><button type="button" id="ed-force-save">仍然覆盖保存</button>
+        <button type="button" id="ed-reload-disk">重载磁盘版本</button></p></div>`;
+      conflictEl.querySelector("#ed-force-save").addEventListener("click", () => {
+        conflictEl.innerHTML = "";
+        saveEntryEditor(true);
+      });
+      conflictEl.querySelector("#ed-reload-disk").addEventListener("click", () => {
+        conflictEl.innerHTML = "";
+        EDITOR = null;
+        openEntryEditor(id);
+      });
+      editorStatus(host, "err", "磁盘原文已变，请先选覆盖或重载");
+      return;
+    }
+  }
+  conflictEl.innerHTML = "";
+  ed.saving = true;
+  saveBtn.disabled = true;
+  doneBtn.disabled = true;
+  editorStatus(host, "", "保存中…");
+  let res, out;
+  try {
+    res = await postJSON("/api/entry/" + encodeURIComponent(id), {updates, confirm_legs: true});
+    out = await res.json().catch(() => ({}));
+  } catch (e) {
+    ed.saving = false;
+    saveBtn.disabled = false;
+    doneBtn.disabled = false;
+    editorStatus(host, "err", "保存失败：" + e.message);
+    return;
+  }
+  if (!res.ok) {
+    ed.saving = false;
+    saveBtn.disabled = false;
+    doneBtn.disabled = false;
+    editorStatus(host, "err", out.error || ("请求失败（" + res.status + "）"));
+    findingsEl.innerHTML = (out.findings || []).map(f =>
+      `<p><span class="badge ${f.level}">${esc(f.rule)}</span> ${esc(f.message)}</p>`).join("");
+    return;
+  }
+  try {
+    await reloadWorld();
+    const r = await fetch("/api/entry/" + encodeURIComponent(id));
+    const freshData = await r.json();
+    if (r.ok) ed.data = freshData;
+    const rr = await fetch("/api/raw/" + String(ed.data.entry.path).split("/").map(encodeURIComponent).join("/"));
+    ed.baselineRaw = rr.ok ? await rr.text() : null;
+  } catch (e) {
+    ed.baselineRaw = null;
+  }
+  ed.baseTitle = title;
+  ed.baseBody = body.trim();
+  ed.savedAt = new Date().toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit", hour12: false});
+  ed.saving = false;
+  syncCardTabTitle(id, title);
+  if (EDITOR === ed) {
+    const ctx = host.querySelector("#ed-context");
+    if (ctx) ctx.innerHTML = entryContextHTML(ed.data);
+    const modified = host.querySelector("#ed-modified");
+    if (modified) modified.textContent = "最后改动：" + (ed.data.last_change || "刚刚");
+    saveBtn.disabled = false;
+    doneBtn.disabled = false;
+    editorTouch(host);
+  }
 }
 
 function relationTable(data) {
@@ -1210,21 +1934,309 @@ function relatedEvents(id) {
   }));
 }
 
-function bodyParagraphs(rawText) {
-  const m = rawText.match(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/);
-  const body = (m ? rawText.slice(m[0].length) : rawText).trim();
+function paragraphsHTML(bodyText) {
+  const body = String(bodyText || "").trim();
   if (!body) return `<p class="muted">（正文为空）</p>`;
   return body.split(/\r?\n{2,}/).map(p =>
     `<p>${esc(p).replace(/\r?\n/g, "<br>")}</p>`).join("");
 }
 
-function showEntry(id, findingIdx) {
-  if (CURRENT_VIEW && CURRENT_VIEW !== "entries") DETAIL_RETURN = CURRENT_VIEW;
+function bodyParagraphs(rawText) {
+  const m = rawText.match(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  return paragraphsHTML(m ? rawText.slice(m[0].length) : rawText);
+}
+
+let TABS = [], ACTIVE_TAB_ID = null, tabSeq = 0;
+const TAB_STATE_KEY = "wgp-tabs-v1";
+const SIDE_SELECTED = {findings: null, ledger: null, tickets: null};
+
+function defaultViewState() {
+  return {tlKind: "", tlStatus: "", tlEntity: "",
+          ENTRY_FILTER: null, ENTRY_STATUS: null, ENTRY_QUERY: "",
+          CURRENT_ENTRY: null, DETAIL_RETURN: null,
+          FINDING_PACK: "", FINDING_LEVEL: "", ledgerView: "all"};
+}
+
+function activeTab() {
+  return TABS.find(t => t.id === ACTIVE_TAB_ID) || null;
+}
+
+const SKIP_FORM_IDS = new Set(["entry-search", "tl-entity"]);
+
+function captureFormState() {
+  const root = $("#main");
+  if (!root) return {};
+  const forms = {};
+  root.querySelectorAll("input[id], select[id], textarea[id]").forEach(el => {
+    if (String(el.id).startsWith("ed-") || SKIP_FORM_IDS.has(el.id)) return;
+    forms[el.id] = el.type === "checkbox" ? {checked: el.checked} : {value: el.value};
+  });
+  root.querySelectorAll("[data-leg]").forEach(el => {
+    forms["leg:" + el.dataset.leg] = {value: el.value};
+  });
+  return forms;
+}
+
+function restoreFormState(forms) {
+  if (!forms) return;
+  const root = $("#main");
+  if (!root) return;
+  root.querySelectorAll("input[id], select[id], textarea[id]").forEach(el => {
+    if (String(el.id).startsWith("ed-") || SKIP_FORM_IDS.has(el.id)) return;
+    const v = forms[el.id];
+    if (!v) return;
+    if (el.type === "checkbox") el.checked = !!v.checked;
+    else if (typeof v.value === "string") el.value = v.value;
+  });
+  const cType = root.querySelector("#c-type");
+  if (cType && forms["c-type"]) cType.dispatchEvent(new Event("change"));
+  const cLoad = root.querySelector("#c-load");
+  if (cLoad && forms["c-load"]) cLoad.dispatchEvent(new Event("change"));
+  const fKind = root.querySelector("#f-kind");
+  if (fKind && forms["f-kind"]) {
+    fKind.dispatchEvent(new Event("change"));
+    root.querySelectorAll("[data-leg]").forEach(el => {
+      const v = forms["leg:" + el.dataset.leg];
+      if (v) el.value = v.value;
+    });
+  }
+  if (root.querySelector("#f-when-sort") && forms["f-when-sort"]) renderEventSide();
+}
+
+function captureActiveTabState() {
+  const tab = activeTab();
+  if (!tab) return;
+  tab.scrollY = window.scrollY || 0;
+  if (tab.kind !== "view") return;
+  tab.state = Object.assign({}, tab.state || defaultViewState(), {
+    tlKind, tlStatus, tlEntity,
+    ENTRY_FILTER, ENTRY_STATUS, ENTRY_QUERY, CURRENT_ENTRY, DETAIL_RETURN,
+    FINDING_PACK, FINDING_LEVEL, ledgerView,
+    forms: captureFormState(),
+  });
+  delete tab.state.EVENT_PREFILL;
+}
+
+function saveTabsToSession() {
+  try {
+    sessionStorage.setItem(TAB_STATE_KEY, JSON.stringify({tabs: TABS, active: ACTIVE_TAB_ID, seq: tabSeq}));
+  } catch (e) { /* 存不下就只在本次会话里留着 */ }
+}
+
+function restoreTabs() {
+  try {
+    const raw = sessionStorage.getItem(TAB_STATE_KEY);
+    if (!raw) return false;
+    const data = JSON.parse(raw);
+    if (!data || !Array.isArray(data.tabs)) return false;
+    TABS = data.tabs.filter(t => t && t.id && (
+      (t.kind === "view" && VIEW_LABEL[t.view]) ||
+      (t.kind === "card" && typeof t.entryId === "string" && t.entryId)
+    )).map(t => {
+      if (t.kind === "view") t.state = Object.assign(defaultViewState(), t.state || {});
+      return t;
+    });
+    if (!TABS.length) return false;
+    tabSeq = Math.max(Number(data.seq) || 0, TABS.length);
+    const tab = TABS.find(t => t.id === data.active) || TABS[0];
+    ACTIVE_TAB_ID = tab.id;
+    renderTabContent(tab);
+    renderTabbar();
+    updateNavActive(tab);
+    writeHash(tabHash(tab));
+    return true;
+  } catch (e) { TABS = []; return false; }
+}
+
+function applyViewState(st) {
+  const s = Object.assign(defaultViewState(), st || {});
+  tlKind = s.tlKind; tlStatus = s.tlStatus; tlEntity = s.tlEntity;
+  ENTRY_FILTER = s.ENTRY_FILTER; ENTRY_STATUS = s.ENTRY_STATUS; ENTRY_QUERY = s.ENTRY_QUERY;
+  CURRENT_ENTRY = s.CURRENT_ENTRY; DETAIL_RETURN = s.DETAIL_RETURN;
+  FINDING_PACK = s.FINDING_PACK; FINDING_LEVEL = s.FINDING_LEVEL;
+  ledgerView = s.ledgerView;
+  EVENT_PREFILL = s.EVENT_PREFILL || null;
+  if (st) delete st.EVENT_PREFILL;
+  return s.forms || null;
+}
+
+function leaveEditorOk() {
+  if (!EDITOR) return true;
+  if (!editorDiscardOk()) return false;
+  EDITOR = null;
+  return true;
+}
+
+function tabHash(tab) {
+  return tab.kind === "card" ? "entry/" + encodeURIComponent(tab.entryId) : tab.view;
+}
+
+function writeHash(h) {
+  const target = h ? "#" + h : "#";
+  if (location.hash !== target) history.replaceState(null, "", target);
+}
+
+function updateNavActive(tab) {
+  const view = tab.kind === "card" ? "entries" : tab.view;
   document.querySelectorAll("nav button").forEach(b =>
-    b.classList.toggle("active", b.dataset.view === "entries"));
-  CURRENT_VIEW = "entries";
-  renderEntries(ENTRY_FILTER, id, findingIdx);
+    b.classList.toggle("active", b.dataset.view === view));
+}
+
+function renderTabbar() {
+  const bar = $("#tabbar");
+  if (!bar) return;
+  bar.innerHTML = TABS.map(t => `<div class="tab${t.id === ACTIVE_TAB_ID ? " active" : ""}" role="tab" aria-selected="${t.id === ACTIVE_TAB_ID}">
+    <button type="button" class="tab-label" data-tab-activate="${esc(t.id)}" title="${esc(t.label)}">${esc(t.label)}</button>
+    <button type="button" class="tab-close" data-tab-close="${esc(t.id)}" aria-label="关闭标签 ${esc(t.label)}">×</button></div>`).join("");
+  bar.querySelectorAll("[data-tab-activate]").forEach(b =>
+    b.addEventListener("click", () => activateTabById(b.dataset.tabActivate)));
+  bar.querySelectorAll("[data-tab-close]").forEach(b =>
+    b.addEventListener("click", (ev) => { ev.stopPropagation(); closeTab(b.dataset.tabClose); }));
+}
+
+function restoreSideSelection(view) {
+  if (!sideBox()) return;
+  const id = SIDE_SELECTED[view];
+  if (!id) return;
+  if (view === "findings") loadSideEntry(id);
+  else if (view === "ledger") loadSideChain(id);
+  else if (view === "tickets") renderTicketSide(id);
+}
+
+function renderTabContent(tab) {
+  const main = $("#main");
+  if (!main) return;
+  if (tab.kind === "card") {
+    CURRENT_VIEW = "entries";
+    DETAIL_RETURN = null;
+    CURRENT_ENTRY = tab.entryId;
+    main.innerHTML = `<div class="card-page" id="entry-detail"></div>`;
+    loadEntryDetail(tab.entryId, tab.findingIdx ?? null).then(() => {
+      if (activeTab() === tab) window.scrollTo(0, tab.scrollY || 0);
+    });
+    enterView();
+    return;
+  }
+  const forms = applyViewState(tab.state);
+  const view = tab.view;
+  CURRENT_VIEW = view;
+  const result = render(view);
+  const after = () => {
+    if (activeTab() !== tab) return;
+    restoreFormState(forms);
+    restoreSideSelection(view);
+    window.scrollTo(0, tab.scrollY || 0);
+  };
+  if (result && typeof result.then === "function") result.then(after); else after();
   enterView();
+}
+
+function activateTab(tab) {
+  if (!tab || tab.id === ACTIVE_TAB_ID) return;
+  const cur = activeTab();
+  if (cur) captureActiveTabState();
+  ACTIVE_TAB_ID = tab.id;
+  renderTabContent(tab);
+  renderTabbar();
+  writeHash(tabHash(tab));
+  updateNavActive(tab);
+  saveTabsToSession();
+}
+
+function activateTabById(id) {
+  const tab = TABS.find(t => t.id === id);
+  if (!tab || tab.id === ACTIVE_TAB_ID) return;
+  if (!leaveEditorOk()) return;
+  activateTab(tab);
+}
+
+function closeTab(id) {
+  const idx = TABS.findIndex(t => t.id === id);
+  if (idx < 0) return;
+  const closing = TABS[idx];
+  if (closing.id === ACTIVE_TAB_ID && !leaveEditorOk()) return;
+  TABS.splice(idx, 1);
+  if (closing.id !== ACTIVE_TAB_ID) { renderTabbar(); saveTabsToSession(); return; }
+  ACTIVE_TAB_ID = null;
+  if (!TABS.length) {
+    const home = {id: "tab-" + (++tabSeq), kind: "view", view: "home", label: VIEW_LABEL.home,
+                  state: defaultViewState(), scrollY: 0};
+    TABS.push(home);
+    ACTIVE_TAB_ID = home.id;
+    renderTabContent(home);
+    renderTabbar(); writeHash("home"); updateNavActive(home); saveTabsToSession();
+    return;
+  }
+  const next = TABS[Math.min(idx, TABS.length - 1)];
+  ACTIVE_TAB_ID = next.id;
+  renderTabContent(next);
+  renderTabbar(); writeHash(tabHash(next)); updateNavActive(next); saveTabsToSession();
+}
+
+function openViewTab(view, overrides) {
+  if (!VIEW_LABEL[view]) view = "home";
+  const cur = activeTab();
+  let tab = TABS.find(t => t.kind === "view" && t.view === view);
+  if (tab && tab.id === ACTIVE_TAB_ID) {
+    if (!overrides) return true;
+    captureActiveTabState();
+  } else {
+    if (!leaveEditorOk()) return false;
+    if (cur) captureActiveTabState();
+  }
+  if (!tab) {
+    tab = {id: "tab-" + (++tabSeq), kind: "view", view, label: VIEW_LABEL[view] || view,
+           state: defaultViewState(), scrollY: 0};
+    TABS.push(tab);
+  }
+  if (overrides) tab.state = Object.assign({}, tab.state || defaultViewState(), overrides);
+  ACTIVE_TAB_ID = tab.id;
+  renderTabContent(tab);
+  renderTabbar();
+  writeHash(view);
+  updateNavActive(tab);
+  saveTabsToSession();
+  return true;
+}
+
+function openEntryTab(id, findingIdx) {
+  if (!id) return false;
+  const cur = activeTab();
+  let tab = TABS.find(t => t.kind === "card" && t.entryId === id);
+  const hasFinding = findingIdx !== null && findingIdx !== undefined;
+  if (tab && tab.id === ACTIVE_TAB_ID) {
+    if (!hasFinding) return true;
+    if (!leaveEditorOk()) return false;
+    tab.findingIdx = findingIdx;
+    renderTabContent(tab);
+    return true;
+  }
+  if (!leaveEditorOk()) return false;
+  if (cur) captureActiveTabState();
+  noteRecentCard(id);
+  if (!tab) {
+    const e = (WORLD.entries || []).find(x => x.id === id);
+    tab = {id: "tab-" + (++tabSeq), kind: "card", entryId: id,
+           label: e ? (e.title || id) : id, findingIdx: hasFinding ? findingIdx : null, scrollY: 0};
+    TABS.push(tab);
+  } else if (hasFinding) {
+    tab.findingIdx = findingIdx;
+  }
+  ACTIVE_TAB_ID = tab.id;
+  renderTabContent(tab);
+  renderTabbar();
+  writeHash("entry/" + encodeURIComponent(id));
+  updateNavActive(tab);
+  saveTabsToSession();
+  return true;
+}
+
+function syncCardTabTitle(id, label) {
+  let changed = false;
+  TABS.forEach(t => {
+    if (t.kind === "card" && t.entryId === id && t.label !== label) { t.label = label; changed = true; }
+  });
+  if (changed) { renderTabbar(); saveTabsToSession(); }
 }
 
 function enterView() {
@@ -1239,12 +2251,7 @@ function route() {
   const h = location.hash.slice(1);
   if (h.startsWith("finding/")) {
     const idx = h.slice(8);
-    FINDING_PACK = ""; FINDING_LEVEL = "";
-    document.querySelectorAll("nav button").forEach(b =>
-      b.classList.toggle("active", b.dataset.view === "findings"));
-    CURRENT_VIEW = "findings";
-    renderFindings();
-    enterView();
+    if (!openViewTab("findings", {FINDING_PACK: "", FINDING_LEVEL: ""})) return;
     const row = document.querySelector(`[data-finding="${idx}"]`);
     if (row) {
       row.scrollIntoView({block: "center"});
@@ -1256,15 +2263,12 @@ function route() {
     const rest = h.slice(6);
     const sep = rest.indexOf("/finding-");
     const id = decodeURIComponent(sep >= 0 ? rest.slice(0, sep) : rest);
-    showEntry(id, sep >= 0 ? rest.slice(sep + 9) : null);
+    openEntryTab(id, sep >= 0 ? Number(rest.slice(sep + 9)) : null);
     return;
   }
   const valid = [...document.querySelectorAll("nav button")].filter(b => !b.hidden).map(b => b.dataset.view);
   const view = valid.includes(h) ? h : "home";
-  document.querySelectorAll("nav button").forEach(b =>
-    b.classList.toggle("active", b.dataset.view === view));
-  render(view);
-  enterView();
+  openViewTab(view);
 }
 
 
@@ -1279,13 +2283,17 @@ function bindSidePicks(attr, loader) {
     tr.addEventListener("click", (ev) => {
       const id = tr.getAttribute(attr);
       if (!id || ev.target.closest("a")) return;
+      if (EDITOR && EDITOR.host === sideBox() && !editorDiscardOk()) return;
+      if (EDITOR && EDITOR.host === sideBox()) EDITOR = null;
       pickRow(tr);
+      if (SIDE_SELECTED[CURRENT_VIEW] !== undefined) SIDE_SELECTED[CURRENT_VIEW] = id;
       loader(id);
     }));
 }
 async function loadSideEntry(id) {
   const box = sideBox();
   if (!box) return;
+  if (EDITOR && EDITOR.host === box) EDITOR = null;
   const seq = ++SIDE_SEQ;
   box.innerHTML = `<div class="empty loading">加载中…</div>`;
   try {
@@ -1792,6 +2800,7 @@ function renderTickets() {
 function updateGitChip() {
   const el = $("#git-chip");
   if (!el) return;
+  updateStatusbar();
   if (!GIT || !GIT.repo) {
     el.textContent = "尚未初始化版本库";
     el.classList.remove("dirty");
@@ -1835,6 +2844,8 @@ async function reloadWorld() {
   const c = WORLD.counts;
   $("#meta").textContent =
     `${c.entries} 条目 | ${c.errors} 错误 | ${c.warnings} 警告 | 协议 ${WORLD.protocol_version} / 契约 ${WORLD.contract_version}`;
+  renderTree();
+  updateStatusbar();
 }
 
 async function renderGit() {
@@ -1997,13 +3008,14 @@ git commit -m "初始世界"</pre>
 
 function render(view) {
   CURRENT_VIEW = view;
+  if (EDITOR) EDITOR = null;
   if (view === "home") renderHome();
   else if (view === "timeline") renderTimeline();
-  else if (view === "entries") renderEntries(ENTRY_FILTER, CURRENT_ENTRY);
+  else if (view === "entries") renderEntries();
   else if (view === "findings") renderFindings();
   else if (view === "ledger") renderLedger();
   else if (view === "tickets") renderTickets();
-  else if (view === "git") renderGit();
+  else if (view === "git") return renderGit();
   else if (view === "event") renderEventForm();
   else if (view === "card") renderCardForm();
 }

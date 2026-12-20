@@ -570,7 +570,11 @@ def check_只读界面被伺候且指向数据源():
     text = page.read_text(encoding="utf-8")
     for marker in ("/api/world", "/api/timeline", "时间轴", "renderTimeline",
                    "台账", "审计", "流水", "派生状态", "certainty", "未定序",
-                   "版本", "提交选中", "/api/git/status"):
+                   "版本", "提交选中", "/api/git/status",
+                   "entry-editor", "ed-body", "ed-preview", "ed-context",
+                   "saveEntryEditor", "重载磁盘版本", "tabbar", "openViewTab", "openEntryTab",
+                   "wgp-tabs-v1", "CERTAINTY_LABEL", "sidebar-tree", "renderTree",
+                   "search-results", "paletteSections", "openPalette", "statusbar", "updateStatusbar"):
         assert marker in text, f"web/index.html 少了 {marker!r}"
     fallback_match = re.search(r"const REQUIRED_FALLBACK = (\{.*\});", text)
     assert fallback_match, "web/index.html 缺少可解析的 REQUIRED_FALLBACK"
