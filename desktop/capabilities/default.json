@@ -1,0 +1,9 @@
+{
+  "identifier": "default",
+  "description": "canonlint desktop default capability",
+  "windows": ["library", "world", "world-*"],
+  "permissions": [
+    "core:default",
+    "dialog:default"
+  ]
+}

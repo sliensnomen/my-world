@@ -6,3 +6,8 @@ AGENTS.md
 .review-scratch/
 # 项目级 agent 技能正文由 npx skills 生成，本机可用即可；来源与哈希锁在 skills-lock.json
 .agents/skills/
+# 桌面壳生成物（便携运行时与 Rust 编译产物）
+desktop/runtime/
+desktop/target/
+desktop/.cache/
+desktop/gen/
