@@ -701,6 +701,15 @@
   [data-theme="light"] main .side-tools button:focus-visible,
   [data-theme="light"] main .filters button:focus-visible {
     outline: 2px solid var(--rubric); outline-offset: 2px; }
+  /* 触控目标至少 24×24 */
+  .side-same, .side-slot, .side-tools button, .tl-slot button, #menu-toggle, .top-kbd,
+  .search-foot .linklike { min-block-size: 24px; min-inline-size: 24px; }
+  /* 强制颜色模式：靠背景表示的选中态补上边框 */
+  @media (forced-colors: active) {
+    .sidebar nav button.active { border-left-color: CanvasText; }
+    .tab.active, .search-item.active, .palette-item.active, .badge, .seal,
+    .entry-row.active, tr.is-selected td { outline: 1px solid CanvasText; }
+  }
   @media print { body { background-image: none; }
     table, details, .git-box { box-shadow: none; } }
 </style>
