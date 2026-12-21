@@ -688,6 +688,13 @@
     .tl-when { position: static; width: auto; text-align: left; margin-bottom: 4px; }
     .tl-item::before { left: -21px; }
   }
+  /* 亮色主题下这几类按钮把 outline 关掉了，焦点环要在样式表最后补回来 */
+  [data-theme="light"] main .linklike:focus-visible,
+  [data-theme="light"] main .side-same:focus-visible,
+  [data-theme="light"] main .side-slot:focus-visible,
+  [data-theme="light"] main .side-tools button:focus-visible,
+  [data-theme="light"] main .filters button:focus-visible {
+    outline: 2px solid var(--rubric); outline-offset: 2px; }
   @media print { body { background-image: none; }
     table, details, .git-box { box-shadow: none; } }
 </style>
