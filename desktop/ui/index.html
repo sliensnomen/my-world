@@ -4,17 +4,29 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>canonlint · 世界库</title>
+<script>
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem("wgp-theme"); } catch (e) { t = null; }
+    if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  })();
+</script>
 <style>
   :root {
     --paper: #f0e6d0; --ink: #3d2b1f; --gold: #c9a74e; --rubric: #8b1a1a;
     --stone: #6f5d4a; --pale: #e6dabb; --line: rgba(61,43,31,.25);
+    --seal: #8b1a1a; --seal-ink: #f0e6d0;
     --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", Georgia, serif;
   }
   @media (prefers-color-scheme: dark) {
-    :root {
+    :root:not([data-theme="light"]) {
       --paper: #3d2b1f; --ink: #f5f0e1; --gold: #8b7355; --rubric: #f0a79a;
       --stone: #b7a48f; --pale: #5c4033; --line: rgba(139,115,85,.45);
     }
+  }
+  :root[data-theme="dark"] {
+    --paper: #3d2b1f; --ink: #f5f0e1; --gold: #8b7355; --rubric: #f0a79a;
+    --stone: #b7a48f; --pale: #5c4033; --line: rgba(139,115,85,.45);
   }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 32px clamp(20px, 6vw, 72px) 48px; background: var(--paper); color: var(--ink);
@@ -26,12 +38,14 @@
   button { font: inherit; cursor: pointer; padding: 8px 18px; border-radius: 2px;
     border: 1px solid var(--ink); background: transparent; color: var(--ink); letter-spacing: .06em; }
   button:hover:not(:disabled) { border-color: var(--gold); color: var(--rubric); }
-  button.primary { background: var(--rubric); color: #f0e6d0; border: 2px double var(--gold); padding: 10px 24px; }
+  button.primary { background: var(--seal); color: var(--seal-ink); border: 2px double var(--gold); padding: 10px 24px; }
+  button.primary:hover:not(:disabled) { color: var(--seal-ink); border-color: var(--gold); }
   button:disabled { opacity: .5; cursor: not-allowed; }
+  :where(button, input):focus-visible { outline: 2px solid var(--rubric); outline-offset: 2px; }
   input { font: inherit; padding: 8px 12px; border: 1px solid var(--line); border-radius: 2px;
     background: var(--pale); color: var(--ink); width: 100%; }
   .panel { border: 1px solid var(--line); padding: 16px 20px; margin: 12px 0 20px; }
-  .panel p { margin: 8px 0; }
+  .panel p, .panel .field { margin: 8px 0; }
   .panel label { display: block; font-size: .8125rem; color: var(--stone); margin-bottom: 4px; letter-spacing: .06em; }
   .row { display: flex; gap: 8px; }
   .row input { flex: 1; }
@@ -59,12 +73,12 @@
 </div>
 <section id="new-panel" class="panel" hidden>
   <h2>新建世界</h2>
-  <p><label for="new-parent">父目录</label>
+  <div class="field"><label for="new-parent">父目录</label>
     <div class="row"><input id="new-parent" readonly placeholder="选一个目录">
-      <button id="pick-parent" type="button">选目录…</button></div></p>
+      <button id="pick-parent" type="button">选目录…</button></div></div>
   <p><label for="new-name">世界目录名</label><input id="new-name" placeholder="例如 grey-harbor"></p>
   <p><button id="create-btn" class="primary" type="button">创建并打开</button>
-    <span id="new-msg" class="msg"></span></p>
+    <span id="new-msg" class="msg" role="status" aria-live="polite"></span></p>
 </section>
 <section>
   <h2>最近的世界</h2>
