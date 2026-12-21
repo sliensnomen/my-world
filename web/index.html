@@ -727,7 +727,8 @@
     <button type="button" id="menu-toggle" aria-label="打开视图目录" aria-controls="sidebar" aria-expanded="false">目录</button>
     <div class="search-wrap">
       <input type="search" id="global-search" aria-label="全局搜索卡片"
-        placeholder="搜卡片；回车打开 · Ctrl+K 命令" autocomplete="off">
+        placeholder="搜卡片；回车打开 · Ctrl+K 命令" autocomplete="off"
+        role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list">
       <div id="search-results" class="search-results" role="listbox" hidden></div>
     </div>
     <button type="button" id="palette-open" class="top-kbd" title="打开命令面板 (Ctrl+K)">Ctrl+K</button>
@@ -737,14 +738,15 @@
   <footer class="statusbar" id="statusbar" aria-label="状态栏">
     <button type="button" class="linklike" id="sb-audit" title="打开审计">审计 —</button>
     <button type="button" class="linklike" id="sb-git" title="打开版本">未提交 —</button>
-    <span id="sb-mode"></span>
-    <span id="sb-conn"></span>
+    <span id="sb-mode" aria-live="polite"></span>
+    <span id="sb-conn" aria-live="polite"></span>
   </footer>
 </div>
 </div>
 <div id="palette-backdrop" class="palette-backdrop" hidden>
   <div class="palette" role="dialog" aria-modal="true" aria-label="命令面板">
-    <input id="palette-input" type="text" placeholder="跳到视图 / 卡片 / 类型，或执行动作" autocomplete="off" aria-controls="palette-list">
+    <input id="palette-input" type="text" placeholder="跳到视图 / 卡片 / 类型，或执行动作" autocomplete="off"
+      role="combobox" aria-expanded="false" aria-controls="palette-list" aria-autocomplete="list">
     <div id="palette-list" class="palette-list" role="listbox"></div>
     <div class="palette-foot muted">↑↓ 选择 · Enter 执行 · Esc 关闭 · Ctrl+K 打开</div>
   </div>
@@ -899,6 +901,7 @@ async function boot() {
   if (pinp) {
     pinp.addEventListener("input", () => { PALETTE_INDEX = 0; renderPalette(); });
     pinp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Tab") { ev.preventDefault(); return; }
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
         if (PALETTE_ITEMS.length) { PALETTE_INDEX = (PALETTE_INDEX + 1) % PALETTE_ITEMS.length; renderPalette(); }
@@ -1356,12 +1359,17 @@ function renderSearchResults() {
   const input = $("#global-search");
   if (!box || !input) return;
   const q = (input.value || "").trim();
-  if (!q) { box.hidden = true; box.innerHTML = ""; SEARCH_RESULTS = []; return; }
+  if (!q) {
+    box.hidden = true; box.innerHTML = ""; SEARCH_RESULTS = [];
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+    return;
+  }
   SEARCH_RESULTS = searchCards(q, 8);
   if (SEARCH_INDEX >= SEARCH_RESULTS.length) SEARCH_INDEX = Math.max(0, SEARCH_RESULTS.length - 1);
   let html = "";
   if (SEARCH_RESULTS.length) {
-    html += SEARCH_RESULTS.map((e, i) => `<button type="button" class="search-item${i === SEARCH_INDEX ? " active" : ""}" role="option" aria-selected="${i === SEARCH_INDEX}" data-search-idx="${i}">
+    html += SEARCH_RESULTS.map((e, i) => `<button type="button" class="search-item${i === SEARCH_INDEX ? " active" : ""}" role="option" id="search-opt-${i}" aria-selected="${i === SEARCH_INDEX}" data-search-idx="${i}">
       <span class="search-title">${esc(e.title || e.id)}</span>
       <span class="search-meta muted">${esc(e.id)} · ${esc(e.type || "")}${e.status ? " · " + esc(e.status) : ""}</span></button>`).join("");
   } else {
@@ -1370,6 +1378,9 @@ function renderSearchResults() {
   html += `<div class="search-foot"><button type="button" class="linklike" data-search-ledger="${esc(q)}">在台账里筛选「${esc(q)}」→</button></div>`;
   box.innerHTML = html;
   box.hidden = false;
+  input.setAttribute("aria-expanded", "true");
+  if (SEARCH_RESULTS.length) input.setAttribute("aria-activedescendant", "search-opt-" + SEARCH_INDEX);
+  else input.removeAttribute("aria-activedescendant");
   box.querySelectorAll("[data-search-idx]").forEach(b => b.addEventListener("click", () => {
     const e = SEARCH_RESULTS[Number(b.dataset.searchIdx)];
     hideSearchResults();
@@ -1385,6 +1396,8 @@ function renderSearchResults() {
 function hideSearchResults() {
   const box = $("#search-results");
   if (box) { box.hidden = true; box.innerHTML = ""; }
+  const input = $("#global-search");
+  if (input) { input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); }
   SEARCH_RESULTS = [];
   SEARCH_INDEX = 0;
 }
@@ -1449,7 +1462,7 @@ function renderPalette() {
     for (const it of sec.items) {
       const idx = PALETTE_ITEMS.length;
       PALETTE_ITEMS.push(it);
-      html += `<button type="button" class="palette-item${idx === PALETTE_INDEX ? " active" : ""}" role="option" aria-selected="${idx === PALETTE_INDEX}" data-palette-idx="${idx}">
+      html += `<button type="button" class="palette-item${idx === PALETTE_INDEX ? " active" : ""}" role="option" id="palette-opt-${idx}" aria-selected="${idx === PALETTE_INDEX}" data-palette-idx="${idx}">
         <span>${esc(it.label)}</span><span class="muted palette-hint">${esc(it.hint || "")}</span></button>`;
     }
   }
@@ -1458,6 +1471,8 @@ function renderPalette() {
   if (PALETTE_INDEX >= PALETTE_ITEMS.length) PALETTE_INDEX = Math.max(0, PALETTE_ITEMS.length - 1);
   list.querySelectorAll("[data-palette-idx]").forEach(b => b.addEventListener("click", () =>
     runPaletteItem(Number(b.dataset.paletteIdx))));
+  if (PALETTE_ITEMS.length) input.setAttribute("aria-activedescendant", "palette-opt-" + PALETTE_INDEX);
+  else input.removeAttribute("aria-activedescendant");
 }
 
 function openPalette() {
@@ -1469,6 +1484,7 @@ function openPalette() {
   PALETTE_INDEX = 0;
   bd.hidden = false;
   input.value = "";
+  input.setAttribute("aria-expanded", "true");
   renderPalette();
   input.focus();
 }
@@ -1477,6 +1493,8 @@ function closePalette() {
   const bd = $("#palette-backdrop");
   if (!bd || bd.hidden) return;
   bd.hidden = true;
+  const pin = $("#palette-input");
+  if (pin) pin.setAttribute("aria-expanded", "false");
   if (PALETTE_LAST_FOCUS && PALETTE_LAST_FOCUS.focus) PALETTE_LAST_FOCUS.focus();
   PALETTE_LAST_FOCUS = null;
 }
@@ -2085,13 +2103,29 @@ function updateNavActive(tab) {
 function renderTabbar() {
   const bar = $("#tabbar");
   if (!bar) return;
-  bar.innerHTML = TABS.map(t => `<div class="tab${t.id === ACTIVE_TAB_ID ? " active" : ""}" role="tab" aria-selected="${t.id === ACTIVE_TAB_ID}">
-    <button type="button" class="tab-label" data-tab-activate="${esc(t.id)}" title="${esc(t.label)}">${esc(t.label)}</button>
+  bar.innerHTML = TABS.map(t => `<div class="tab${t.id === ACTIVE_TAB_ID ? " active" : ""}" role="presentation">
+    <button type="button" class="tab-label" role="tab" id="tab-${esc(t.id)}" aria-selected="${t.id === ACTIVE_TAB_ID}"
+      tabindex="${t.id === ACTIVE_TAB_ID ? "0" : "-1"}" data-tab-activate="${esc(t.id)}" title="${esc(t.label)}">${esc(t.label)}</button>
     <button type="button" class="tab-close" data-tab-close="${esc(t.id)}" aria-label="关闭标签 ${esc(t.label)}">×</button></div>`).join("");
   bar.querySelectorAll("[data-tab-activate]").forEach(b =>
     b.addEventListener("click", () => activateTabById(b.dataset.tabActivate)));
   bar.querySelectorAll("[data-tab-close]").forEach(b =>
     b.addEventListener("click", (ev) => { ev.stopPropagation(); closeTab(b.dataset.tabClose); }));
+  bar.onkeydown = (ev) => {
+    if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
+    const labels = [...bar.querySelectorAll(".tab-label")];
+    const i = labels.indexOf(document.activeElement);
+    if (i < 0) return;
+    ev.preventDefault();
+    const next = labels[(i + (ev.key === "ArrowRight" ? 1 : -1) + labels.length) % labels.length];
+    bar.dataset.keepFocus = "1";
+    next.click();
+    delete bar.dataset.keepFocus;
+  };
+  if (bar.dataset.keepFocus) {
+    const active = bar.querySelector('.tab-label[aria-selected="true"]');
+    if (active) active.focus();
+  }
 }
 
 function restoreSideSelection(view) {
