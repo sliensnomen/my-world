@@ -52,6 +52,7 @@
     --texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E");
     --red: #b3261e; --yellow: #8a6d00; --green: #1e7b34; --gray: var(--stone);
     --radius: 0; --ease: 250ms ease-out; --ease-slow: 250ms ease-out;
+    --muted-on-pale: #6f5d4a;
     --frame-ink: #3d2b1f;
     --font-display: 'UnifrakturMaguntia','Noto Serif SC','Noto Serif CJK SC','Songti SC','SimSun',serif;
     --plus-dim: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M8 2 V14 M2 8 H14' stroke='%238b1a1a' stroke-width='1.5' opacity='0.6'/%3E%3C/svg%3E");
@@ -64,6 +65,7 @@
   /* 深色主题（暗黑学院）：深棕皮革底、奶白纸面、暗金烫印、墨绿次级面 */
   [data-theme="dark"] {
     --radius: 2px; --ease: 700ms ease-in-out; --ease-slow: 1000ms ease-in-out;
+    --muted-on-pale: #e3d6c3;
     --fleuron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='12'%3E%3Cpath d='M20 1 L26 6 L20 11 L14 6 Z' fill='%238b7355'/%3E%3Ccircle cx='6' cy='6' r='2' fill='%238b7355'/%3E%3Ccircle cx='34' cy='6' r='2' fill='%238b7355'/%3E%3C/svg%3E");
     --paper: #3d2b1f; --ink: #f5f0e1; --gold: #8b7355; --gold-deep: #e3cfa6;
     --stone: #b7a48f; --pale: #5c4033; --rubric: #f0a79a;
@@ -572,6 +574,8 @@
   .search-meta { font-size: .75rem; }
   .search-empty { padding: 10px; font-size: .875rem; }
   .search-foot { padding: 6px 8px 2px; border-top: 1px solid var(--line); margin-top: 4px; font-size: .8125rem; }
+  .search-results .search-item:hover .search-meta, .search-results .search-item.active .search-meta,
+  .palette-item:hover .palette-hint, .palette-item.active .palette-hint { color: var(--muted-on-pale); }
   .search-foot .linklike { font-size: .8125rem; }
   /* 侧栏分类树：按数据里的 type 现算 */
   .sidebar-tree { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
