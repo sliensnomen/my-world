@@ -700,15 +700,15 @@
     <span class="meta" id="meta">加载中…</span>
   </div>
   <nav aria-label="视图">
-    <button data-view="home">总览</button>
-    <button data-view="timeline">时间轴</button>
-    <button data-view="entries" class="active">台账</button>
-    <button data-view="findings">审计</button>
-    <button data-view="ledger">流水</button>
-    <button data-view="tickets">工单</button>
-    <button data-view="git">版本</button>
-    <button data-view="card" id="nav-card" hidden>建卡</button>
-    <button data-view="event" id="nav-event" hidden>记账</button>
+    <button type="button" data-view="home">总览</button>
+    <button type="button" data-view="timeline">时间轴</button>
+    <button type="button" data-view="entries" class="active">台账</button>
+    <button type="button" data-view="findings">审计</button>
+    <button type="button" data-view="ledger">流水</button>
+    <button type="button" data-view="tickets">工单</button>
+    <button type="button" data-view="git">版本</button>
+    <button type="button" data-view="card" id="nav-card" hidden>建卡</button>
+    <button type="button" data-view="event" id="nav-event" hidden>记账</button>
   </nav>
   <section class="sidebar-tree" id="sidebar-tree" aria-label="条目树">
     <div class="tree-head">
@@ -718,7 +718,7 @@
     <div class="tree-body" id="tree-body"></div>
   </section>
   <div class="sidebar-foot">
-    <button class="git-chip" id="git-chip" title="版本管理">版本库加载中…</button>
+    <button type="button" class="git-chip" id="git-chip" title="版本管理">版本库加载中…</button>
     <button type="button" class="git-chip" id="theme-toggle" aria-label="切换深浅主题">切到深色</button>
   </div>
 </aside>
@@ -2598,7 +2598,7 @@ function renderCardForm() {
     <tr><td>正文（可空）</td><td><textarea id="c-body" rows="5"
       placeholder="卡片的正文；不填就留占位提示（正文 200 字起步）"></textarea></td></tr>
   </table>
-  <p><button id="c-submit" class="primary">建卡</button> <span id="c-msg" style="margin-left:8px"></span></p>
+  <p><button type="button" id="c-submit" class="primary">建卡</button> <span id="c-msg" style="margin-left:8px"></span></p>
   <div id="c-findings"></div>`;
   $("#c-type").addEventListener("change", () => {
     $("#c-type-other").hidden = $("#c-type").value !== "__other__";
@@ -2665,7 +2665,7 @@ function renderEventForm() {
       placeholder="卡片的正文；不填就留占位提示（正文 200 字起步）"></textarea></td></tr>
   </table>
   <div id="f-legs"></div>
-  <p><button id="f-submit" class="primary">提交</button>
+  <p><button type="button" id="f-submit" class="primary">提交</button>
   <span id="f-msg" style="margin-left:8px"></span></p>
   <div id="f-findings"></div></div>
   <aside class="git-box event-side" id="event-side"></aside></div>`;
@@ -2896,7 +2896,7 @@ git commit -m "初始世界"</pre>
     html += `</table>
       <div class="git-actions">
         <input type="text" id="git-message" maxlength="500" placeholder="这次改了什么（提交说明，必填）">
-        <button class="primary" id="git-commit" ${writable ? "" : "disabled"}>提交选中</button>
+        <button type="button" class="primary" id="git-commit" ${writable ? "" : "disabled"}>提交选中</button>
       </div>
       <div class="git-msg" id="git-msg"></div>`;
   }
@@ -2909,12 +2909,12 @@ git commit -m "初始世界"</pre>
     html += `<tr><td>${b.current ? "●" : ""}</td><td>${esc(b.name)}</td>
       <td>${esc(b.head || "")}</td>
       <td>${b.current ? `<span class="muted">当前</span>` :
-        `<button data-branch="${esc(b.name)}" ${disabled ? "disabled" : ""}>切到</button>`}</td></tr>`;
+        `<button type="button" data-branch="${esc(b.name)}" ${disabled ? "disabled" : ""}>切到</button>`}</td></tr>`;
   }
   html += `</table>
     <div class="git-actions">
       <input type="text" id="git-new-branch" placeholder="新分支名，例如 feat/chapter-2">
-      <button id="git-create" ${(!writable || GIT.dirty) ? "disabled" : ""}>建分支并切过去</button>
+      <button type="button" id="git-create" ${(!writable || GIT.dirty) ? "disabled" : ""}>建分支并切过去</button>
     </div>
     ${GIT.dirty ? `<p class="muted">有未提交改动时不能切分支；先提交，避免把改动带到别的分支。</p>` : ""}
   </section>`;
