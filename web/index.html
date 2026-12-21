@@ -586,6 +586,8 @@
   .tree-group { margin: 2px 0; }
   .tree-group summary { padding: 4px 2px; display: flex; align-items: center; gap: 6px; cursor: pointer;
     font-size: .875rem; }
+  .tree-tools { padding: 0 2px 4px 12px; }
+  .sidebar .tree-tools .tree-type { font-size: .75rem; color: var(--stone); }
   .sidebar .tree-type { font: inherit; font-size: .875rem; background: none; border: none; padding: 0;
     color: var(--ink); cursor: pointer; letter-spacing: 0; text-align: left; }
   .sidebar .tree-type:hover { color: var(--rubric); }
@@ -1326,8 +1328,9 @@ function renderTree() {
       [e.id, e.title, e.type, e.status].filter(Boolean).join(" ").toLowerCase().includes(q)) : all;
     if (!items.length) continue;
     html += `<details class="tree-group" open>
-      <summary><button type="button" class="tree-type" data-tree-type="${esc(t)}" title="在台账里只看 ${esc(t)}">${esc(TYPE_LABEL_ZH[t] || t)}</button>
+      <summary><span class="tree-name">${esc(TYPE_LABEL_ZH[t] || t)}</span>
       <span class="muted tree-count">${all.length}</span></summary>
+      <div class="tree-tools"><button type="button" class="tree-type" data-tree-type="${esc(t)}">在台账里只看它 →</button></div>
       <div class="tree-items">${items.map(e =>
         `<button type="button" class="tree-item" data-tree-entry="${esc(e.id)}" title="${esc(e.id)}">${esc(e.title || e.id)}</button>`).join("")}</div>
     </details>`;
