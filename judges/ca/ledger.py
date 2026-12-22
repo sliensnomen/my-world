@@ -135,11 +135,15 @@ def check_ca716(world: dict, emit) -> None:
             for j in range(i + 1, len(events)):
                 ts_a, when_a, ev_a, _ = events[i]
                 ts_b, when_b, ev_b, _ = events[j]
+                # 同刻没有先后（协议 1.8 / 修订第 27 条）：when_sort 相等就不比较，
+                # 判语也不许声称谁排在谁前面（协议 1.38）。
+                if ts_a == ts_b:
+                    continue
                 if when_a > when_b:
                     emit("warning", ev_b.rel,
                          f"when 与 when_sort 反向：`{obj}` 的事件 `{ev_a.id}`"
-                         f"（when={when_a:g}，when_sort={ts_a:g}）排在 `{ev_b.id}`"
-                         f"（when={when_b:g}，when_sort={ts_b:g}）之前，故事时间却更晚"
+                         f"（when={when_a:g}，when_sort={ts_a:g}）的 when_sort 更小（严格），"
+                         f"`{ev_b.id}`（when={when_b:g}，when_sort={ts_b:g}）的 when 却更小"
                          "——排序号与 when 相反，请对齐两者")
                     break
             else:
