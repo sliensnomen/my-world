@@ -8,7 +8,8 @@
 
 - `src/main.rs`：壳逻辑——世界校验、便携/开发运行时解析、起停 sidecar（`--host 127.0.0.1 --port 17800... --writable --quiet`）、最近世界（app config 的 `worlds.json`）、`--self-test-world` 无界面烟测。
 - `ui/index.html`：世界库界面（无构建链，`window.__TAURI__` + dialog 插件）。
-- `capabilities/default.json`：只放行核心权限与 dialog。
+- `capabilities/default.json`：世界库窗口——核心权限 + dialog。
+- `capabilities/world.json`：世界窗口——只有核心权限，没有原生对话框。
 - `scripts/prepare_runtime.py`：生成 `runtime/`（python-build-standalone 便携 CPython 3.12 + `app/` 源码 + `site-packages` 里的 pyyaml）。
 - `icons/`：占位图标。
 
@@ -23,6 +24,14 @@ cargo run
 
 ```bash
 CANONLINT_PYTHON=/usr/bin/python3 cargo run
+```
+
+本地验证（改动壳之后跑）：
+
+```bash
+cargo fmt -- --check
+cargo clippy -- -D warnings
+cargo test
 ```
 
 无界面自检（起 sidecar → GET `/api/health` → 杀进程）：
@@ -47,8 +56,20 @@ npx @tauri-apps/cli@2.13.1 build --bundles deb
 `desktop/runtime` 约 75 MB（磁盘），`.deb` 约 48 MiB，release 二进制约 12 MB；无显示会话下用
 `--self-test-world` 验证了开发运行时与打包运行时各一次。
 
+## 端口
+
+世界服务固定用 `127.0.0.1:17800–17819` 里第一个能绑的端口（探测时开 `SO_REUSEADDR`，
+所以刚停掉的世界不会因为 `TIME_WAIT` 把端口挤走）。端口一漂移就是新 origin，主题和标签状态会丢，
+所以区间占满时直接报错，不退到随机端口。
+
 ## 已知边界
 
 - 没做自动更新/签名/公证；Windows/macOS 运行时资产需要在对应平台运行 `prepare_runtime.py` 后再打包。
 - 世界库只做最近世界、打开目录与新建（调 `canonlint init`）；一次只开一个世界，切换会先停旧 sidecar。
 - 没有 GUI 的机器上只能跑 `--self-test-world` 与 `cargo test`，世界窗口需要桌面会话。
+- **关世界窗口不会弹「未保存」确认**：壳直接关窗并停服务，编辑器里没保存的内容会丢。
+  正确做法要跨源（`http://127.0.0.1`）向网页要一次确认，需要给远程 origin 加能力并在真实窗口上验证；目前请先保存再关窗或切世界。
+- CSP 仍是 `null`：两份网页都用内联脚本与样式，收紧 CSP 需要在有显示会话的机器上验证不会把页面打坏。
+- 桌面壳没有进 CI（runner 需要 webkit2gtk 等系统依赖）；改动后按上面的本地验证命令跑。
+- `prepare_runtime.py` 默认取 python-build-standalone 的 latest；正式打包请用 `--pbs-tag` 固定发行、
+  `--sha256` 校验下载资产（不给 `--sha256` 时脚本会打印实际哈希，但不做校验）。

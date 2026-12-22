@@ -21,7 +21,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import hashlib
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -63,9 +65,13 @@ def target_triple() -> str:
     return TARGET_TRIPLES[key]
 
 
-def latest_pbs_asset(triple: str, py_series: str = "3.12") -> tuple[str, str]:
+def latest_pbs_asset(triple: str, py_series: str = "3.12", tag: str = "") -> tuple[str, str]:
+    """tag 为空时取 latest（不做版本固定）；给定 tag 时只认那个发行。"""
+    api = ("https://api.github.com/repos/astral-sh/python-build-standalone/releases/tags/" + tag
+           if tag else
+           "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest")
     req = urllib.request.Request(
-        "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
+        api,
         headers={"User-Agent": "canonlint-desktop-prepare-runtime"},
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
@@ -87,12 +93,26 @@ def latest_pbs_asset(triple: str, py_series: str = "3.12") -> tuple[str, str]:
     return name, url
 
 
-def download(url: str, dest: Path) -> None:
+def download(url: str, dest: Path, sha256: str = "") -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     print(f"下载 {url}")
     req = urllib.request.Request(url, headers={"User-Agent": "canonlint-desktop-prepare-runtime"})
+    digest = hashlib.sha256()
     with urllib.request.urlopen(req, timeout=600) as resp, open(dest, "wb") as out:
-        shutil.copyfileobj(resp, out)
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+            out.write(chunk)
+    got = digest.hexdigest()
+    if sha256:
+        if got.lower() != sha256.strip().lower():
+            dest.unlink(missing_ok=True)
+            raise SystemExit(f"SHA256 不符：期望 {sha256}，实际 {got}；已删除下载文件")
+        print(f"SHA256 校验通过：{got}")
+    else:
+        print(f"注意：未提供 --sha256，本次不做完整性校验（实际 {got}）")
 
 
 def extract_python(archive: Path, runtime: Path) -> Path:
@@ -106,7 +126,7 @@ def extract_python(archive: Path, runtime: Path) -> Path:
                 zf.extractall(tmp)
         else:
             with tarfile.open(archive) as tf:
-                tf.extractall(tmp)
+                _safe_extract(tf, tmp)
         roots = [p for p in tmp.iterdir() if p.is_dir()]
         src = None
         for cand in roots:
@@ -123,6 +143,21 @@ def extract_python(archive: Path, runtime: Path) -> Path:
     if not exe.exists():
         raise SystemExit(f"解压后找不到 Python 可执行文件：{exe}")
     return exe
+
+
+def _safe_extract(tf: "tarfile.TarFile", dest: Path) -> None:
+    """优先用 3.12+ 的 data 过滤器；旧版退回逐条检查越界路径与链接条目。"""
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(dest, filter="data")
+        return
+    root = dest.resolve()
+    for member in tf.getmembers():
+        target = (root / member.name).resolve()
+        if not str(target).startswith(str(root)):
+            raise SystemExit(f"压缩包里有越界路径：{member.name}")
+        if member.issym() or member.islnk():
+            raise SystemExit(f"压缩包里有链接条目：{member.name}")
+    tf.extractall(dest)
 
 
 def python_exe(runtime: Path) -> Path:
@@ -166,19 +201,14 @@ def copy_app(runtime: Path) -> None:
 def prune_runtime(runtime: Path) -> None:
     """去掉桌面壳用不到的开发件（pip/tk/idle/头文件/测试），压体积。"""
     py = runtime / "python"
-    targets = [
-        py / "include", py / "share",
-        py / "lib" / "python3.12" / "site-packages",
-        py / "lib" / "python3.12" / "ensurepip",
-        py / "lib" / "python3.12" / "idlelib",
-        py / "lib" / "python3.12" / "tkinter",
-        py / "lib" / "python3.12" / "turtledemo",
-        py / "lib" / "python3.12" / "test",
-        py / "lib" / "python3.12" / "pydoc_data",
-        py / "lib" / "python3.12" / "turtle.py",
-    ]
+    targets = [py / "include", py / "share"]
     lib = py / "lib"
     if lib.is_dir():
+        # 按实际版本目录推导，升级 Python 系列时不会漏裁
+        for lp in lib.glob("python3.*"):
+            targets += [lp / name for name in (
+                "site-packages", "ensurepip", "idlelib", "tkinter",
+                "turtledemo", "test", "pydoc_data", "turtle.py")]
         for p in lib.iterdir():
             n = p.name.lower()
             if any(k in n for k in ("tcl", "tk", "itcl", "pkgconfig")):
@@ -230,6 +260,10 @@ def main(argv=None) -> int:
     ap.add_argument("--from-local-python", default="",
                     help="开发兜底：不下载便携 Python，复用本机 Python（生成结构相同的 runtime，仅本机可用）")
     ap.add_argument("--cache-dir", type=Path, default=DESKTOP / ".cache")
+    ap.add_argument("--pbs-tag", default=os.environ.get("CANONLINT_PBS_TAG", ""),
+                    help="固定 python-build-standalone 的发行 tag（默认取 latest）")
+    ap.add_argument("--sha256", default="",
+                    help="下载资产的期望 SHA256；不给就不做完整性校验（会打印实际值）")
     ap.add_argument("--skip-python", action="store_true", help="只更新 app/ 与 site-packages")
     args = ap.parse_args(argv)
 
@@ -246,10 +280,14 @@ def main(argv=None) -> int:
             # 仅本机开发用：放一个指向本机 Python 的包装脚本
             py_exe.parent.mkdir(parents=True, exist_ok=True)
             if platform.system() == "Windows":
+                if any(ch in args.from_local_python for ch in '"%&^<>'):
+                    raise SystemExit("本机 Python 路径含批处理特殊字符，包装脚本不安全；请换一个路径")
                 py_exe = runtime / "python" / "python.exe"
                 py_exe.write_text(f'@echo off\r\n"{args.from_local_python}" %*\r\n', encoding="utf-8")
             else:
-                py_exe.write_text(f'#!/bin/sh\nexec "{args.from_local_python}" "$@"\n', encoding="utf-8")
+                py_exe.write_text(
+                    "#!/bin/sh\nexec " + shlex.quote(args.from_local_python) + ' "$@"\n',
+                    encoding="utf-8")
                 py_exe.chmod(0o755)
             print(f"使用本机 Python 包装：{py_exe} -> {args.from_local_python}")
         else:
@@ -257,12 +295,16 @@ def main(argv=None) -> int:
             if args.asset_url:
                 name, url = args.asset_url.rsplit("/", 1)[-1], args.asset_url
             else:
-                name, url = latest_pbs_asset(triple)
+                name, url = latest_pbs_asset(triple, tag=args.pbs_tag)
             archive = args.cache_dir / name
             if not archive.is_file():
-                download(url, archive)
+                download(url, archive, args.sha256)
             else:
                 print(f"复用缓存：{archive}")
+                if args.sha256:
+                    got = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    if got.lower() != args.sha256.strip().lower():
+                        raise SystemExit(f"缓存文件 SHA256 不符：期望 {args.sha256}，实际 {got}")
             py_exe = extract_python(archive, runtime)
             print(f"便携 Python 已就绪：{py_exe}")
 

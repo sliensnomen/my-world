@@ -819,7 +819,10 @@ code{{background:#f2f2f2;padding:.1em .3em;border-radius:3px}}td{{padding:.2rem 
 <p>协议 <code>{data['protocol_version']}</code>，数据合同 <code>{data['contract_version']}</code></p>
 <table>{rows}</table>
 <p>默认只读；<code>--writable</code> 时额外开放 <code>POST /api/entry</code>（写卡）、
-<code>POST /api/event</code>（记账）、<code>POST /api/status</code>（升格/降级），
+<code>POST /api/event</code>（记账）、<code>POST /api/status</code>（升格/降级）；
+统一世界另有 <code>POST /api/entry/&lt;id&gt;</code>（字段与正文更新）；
+<code>POST /api/git/commit</code>、<code>/api/git/branch</code>、<code>/api/git/checkout</code> 只写本地版本库、不推送。
+<code>/api/health</code> 里的 <code>unified</code> 表示这是不是统一世界。
 写请求只接受同源页面的 <code>application/json</code>。</p>
 <p>这不是界面 —— 界面由前端写。前端文件放进仓库根的 <code>web/</code>（与 <code>serve.py</code> 同级），然后用
 <code>/web/index.html</code> 打开，和接口同源。</p>

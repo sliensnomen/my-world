@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -23,6 +24,8 @@ struct DesktopState {
     port: Mutex<Option<u16>>,
     world_label: Mutex<Option<String>>,
     seq: Mutex<u64>,
+    /// 串行化「打开 / 停止世界」，防止并发调用交错留下孤儿 sidecar。
+    opening: Mutex<()>,
 }
 
 struct RuntimePaths {
@@ -141,17 +144,57 @@ fn validate_world_path(path: &Path) -> Result<String, String> {
     Ok(name)
 }
 
-fn pick_port() -> u16 {
+/// 在固定区间里挑一个能绑的端口。探测时开 `SO_REUSEADDR`，
+/// 否则刚停掉的世界留在 `TIME_WAIT` 的端口会被误判成占用，端口一漂移就是新 origin，
+/// 主题、`localStorage`、标签页状态全丢。区间占满就报错，不悄悄退到随机端口。
+fn pick_port() -> Result<u16, String> {
     for p in 17800u16..17820 {
-        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
-            return p;
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{p}")
+            .parse()
+            .map_err(|e| format!("端口地址非法：{e}"))?;
+        let Ok(sock) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) else {
+            continue;
+        };
+        if sock.set_reuse_address(true).is_err() {
+            continue;
+        }
+        if sock.bind(&addr.into()).is_ok() {
+            return Ok(p);
         }
     }
-    0
+    Err("17800–17819 都被占用：请先关掉占着这些端口的程序，再打开世界。".to_string())
+}
+
+/// 世界目录名：跨平台都安全的白名单 + Windows 保留设备名黑名单。
+fn validate_world_name(name: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("世界名不能为空。".to_string());
+    }
+    if n.chars().any(|c| c.is_control()) {
+        return Err("世界名不能含控制字符。".to_string());
+    }
+    if n.chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err("世界名不能带路径分隔符或 <>:\"|?* 这些字符。".to_string());
+    }
+    if n.ends_with('.') || n.ends_with(' ') {
+        return Err("世界名不能以点或空格结尾。".to_string());
+    }
+    let stem = n.split('.').next().unwrap_or(n).to_ascii_uppercase();
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.as_str()) {
+        return Err("这个名字是 Windows 保留的设备名，换一个。".to_string());
+    }
+    Ok(())
 }
 
 fn spawn_world_server(paths: &RuntimePaths, world: &Path) -> Result<(Child, u16, String), String> {
-    let port = pick_port();
+    let port = pick_port()?;
     let mut cmd = Command::new(&paths.python);
     cmd.arg(&paths.serve)
         .arg(world)
@@ -291,6 +334,7 @@ fn open_world(
     state: tauri::State<'_, DesktopState>,
     path: String,
 ) -> Result<serde_json::Value, String> {
+    let _opening = state.opening.lock().map_err(|_| "状态锁坏了".to_string())?;
     let world_path = PathBuf::from(&path);
     let name = validate_world_path(&world_path)?;
     stop_child(&state);
@@ -349,6 +393,7 @@ fn open_world(
 
 #[tauri::command]
 fn stop_world(app: tauri::AppHandle, state: tauri::State<'_, DesktopState>) -> Result<(), String> {
+    let _opening = state.opening.lock().map_err(|_| "状态锁坏了".to_string())?;
     stop_child(&state);
     if let Ok(mut label) = state.world_label.lock() {
         *label = None;
@@ -363,10 +408,8 @@ fn stop_world(app: tauri::AppHandle, state: tauri::State<'_, DesktopState>) -> R
 
 #[tauri::command]
 fn create_world(app: tauri::AppHandle, parent: String, name: String) -> Result<String, String> {
+    validate_world_name(&name)?;
     let name = name.trim();
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
-        return Err("世界名不能为空，也不能带路径分隔符。".to_string());
-    }
     let parent_path = PathBuf::from(&parent);
     if !parent_path.is_dir() {
         return Err(format!("父目录不存在：{parent}"));
@@ -475,6 +518,50 @@ fn self_test(world_arg: Option<String>) -> i32 {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_name_rejects_unsafe_names() {
+        for bad in [
+            "", "   ", ".", "..", "a/b", "a\\b", "a:b", "con", "NUL.txt", "lpt1", "尾.", "a\u{0}b",
+        ] {
+            assert!(validate_world_name(bad).is_err(), "应拒绝：{bad:?}");
+        }
+    }
+
+    #[test]
+    fn world_name_accepts_normal_names() {
+        for ok in ["grey-harbor", "灰港", "world_2", "My World", "  灰港  "] {
+            assert!(validate_world_name(ok).is_ok(), "应接受：{ok:?}");
+        }
+    }
+
+    #[test]
+    fn world_path_must_look_like_world() {
+        let dir = std::env::temp_dir().join(format!(
+            "canonlint-desktop-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(validate_world_path(&dir).is_err(), "空目录不该被当成世界");
+        fs::create_dir(dir.join("entries")).unwrap();
+        let name = validate_world_path(&dir).unwrap();
+        assert_eq!(name, dir.file_name().unwrap().to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_port_stays_in_range() {
+        if let Ok(p) = pick_port() {
+            assert!((17800..17820).contains(&p), "端口越界：{p}");
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--self-test-world") {
@@ -496,16 +583,32 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 let label = window.label().to_string();
+                let app = window.app_handle();
                 let state = window.state::<DesktopState>();
+                let is_world = |l: &str| l == "world" || l.starts_with("world-");
                 if label == "library" {
+                    // 库窗口关了：把还开着的世界窗口一起关掉，再停 sidecar，
+                    // 否则会留下一个服务已死、页面报错的僵尸窗口。
+                    for (l, win) in app.webview_windows() {
+                        if is_world(&l) {
+                            let _ = win.close();
+                        }
+                    }
                     stop_child(&state);
-                } else if label.starts_with("world-") {
+                    if let Ok(mut cur) = state.world_label.lock() {
+                        *cur = None;
+                    }
+                } else if is_world(&label) {
                     let is_current = state
                         .world_label
                         .lock()
                         .map(|g| g.as_deref() == Some(label.as_str()))
                         .unwrap_or(false);
-                    if is_current {
+                    let others = app
+                        .webview_windows()
+                        .keys()
+                        .any(|l| l != &label && is_world(l));
+                    if is_current && !others {
                         stop_child(&state);
                         if let Ok(mut cur) = state.world_label.lock() {
                             *cur = None;
