@@ -97,5 +97,5 @@
 | [docs/设计路线/superpowers/plans/2026-11-04-conclusion-assertions.md](设计路线/superpowers/plans/2026-11-04-conclusion-assertions.md) | 设计路线 | 历史 | 结论断言与干净所有权模型（B 方案）的分期实施计划（已完成） | 执行时逐项勾选，完成后转为历史；对应 GitHub issue #10 的后续部分 |
 | [docs/设计路线/superpowers/specs/2026-12-05-unified-world-design.md](设计路线/superpowers/specs/2026-12-05-unified-world-design.md) | 设计路线 | 现行 | canonlint/classlint 统一世界、双视图、Registry、迁移与写事务设计 | 已实施；后续统一入口、写门禁或迁移语义变化时同步 |
 | [docs/设计路线/superpowers/plans/2026-12-05-unified-world.md](设计路线/superpowers/plans/2026-12-05-unified-world.md) | 设计路线 | 历史 | 统一世界的 17 项逐测试、逐提交实施计划 | 已执行完毕，保留红绿验证与验收记录 |
-| [docs/设计路线/superpowers/specs/2026-12-22-write-path-unify-design.md](设计路线/superpowers/specs/2026-12-22-write-path-unify-design.md) | 设计路线 | 草案 | 写完即审、红则回滚下沉到 `store/write.py` 单一写入口的设计（#77、#70） | 待作者过目后实施；实施完成转现行 |
-| [docs/设计路线/superpowers/plans/2026-12-22-write-path-unify.md](设计路线/superpowers/plans/2026-12-22-write-path-unify.md) | 设计路线 | 草案 | 写路径收口的六步实施计划（逐任务红绿测试与提交划分） | 待作者过目后执行；执行完毕转历史 |
+| [docs/设计路线/superpowers/specs/2026-12-22-write-path-unify-design.md](设计路线/superpowers/specs/2026-12-22-write-path-unify-design.md) | 设计路线 | 现行 | 写完即审、红则回滚下沉到 `store/write.py` 单一写入口的设计（#77、#70） | 已实施；新增写命令或改判红口径时同步 |
+| [docs/设计路线/superpowers/plans/2026-12-22-write-path-unify.md](设计路线/superpowers/plans/2026-12-22-write-path-unify.md) | 设计路线 | 历史 | 写路径收口的六步实施计划（逐任务红绿测试与提交划分） | 已执行完毕，保留红绿验证与验收记录 |

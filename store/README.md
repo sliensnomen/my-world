@@ -9,7 +9,7 @@
 | `store/model.py` | 条目模型（`Entry`）、字段表、从 `RawEntry` 长成 `Entry`（挂上 `edges` 视图） |
 | `store/policy.py` | **判定口径**：各引擎的 `JudgmentPolicy` 显式常量（depends_on 注解严格度、近失换名建边） |
 | `store/layout.py` | 目录布局（`ENTRY_DIRS`/`SKIP_DIRS`/`TYPE_DIRS`）、扫描与 id 索引 |
-| `store/write.py` | 写入命令：`init` / `new` / `link`（结构级最小改动 + 写完自检，见下） |
+| `store/write.py` | 写入命令：`init` / `new` / `link`（结构级最小改动 + 写完自检，见下）；写盘唯一入口 `commit_write`（写前基线 → 原子写 → 写后审计 → 红则回滚，见下） |
 
 **读卡代码只有一份**（`store/parse.py`）。`canonlint.py` 与 `classlint/classlint.py` 都只
 转发，谁都不许自己 `compile` 正则、自己切 frontmatter、或自己抄一份契约词表——
@@ -113,10 +113,9 @@ python3 classlint/tests/run_tests.py  # classlint 的 31 个夹具世界
 理论词表（八层名、五种 `kind`、PE 规则号、政治经济学术语）。这条检查会失败，
 说明有理论漏进了存储层。
 
-唯一的例外是四条**已经发出去的老提示语**（`ALLOWED_SNIPPETS`，写在
-`tests/test_store.py` 里）：`cmd_new` 的交互提示与错误提示、打印的连线示例
-（`--kind fiscal`），以及 `cmd_link` 结尾那句「记得跑 canonlint 检查这条边是否合法
-（层级方向/环/状态）」。改动它们等于改工具输出，所以留在原地；**新的理论措辞一律
+唯一的例外是三条**已经发出去的老提示语**（`ALLOWED_SNIPPETS`，写在
+`tests/test_store.py` 里）：`cmd_new` 的交互提示、错误提示，以及打印的连线示例
+（`--kind fiscal`）。改动它们等于改工具输出，所以留在原地；**新的理论措辞一律
 不许住进 `store/`**——要表达理论，去判定层。
 
 ## 写卡的三条规矩（`store/write.py`）
@@ -131,6 +130,22 @@ python3 classlint/tests/run_tests.py  # classlint 的 31 个夹具世界
 3. **不动不属于自己的东西**：保留文件模式（临时文件是 0600，不能顶掉原来的 0644）、
    保留 CRLF/CR、顺着符号链接写真正的文件、只读文件直说拒绝、写前拒绝有重复键的文件
    （重复键会让前面的边静默消失，见 CA112）。
+
+## 写完即审（`store/write.py` 的 `commit_write`）
+
+写盘只有一个入口：`commit_write(root, path, data, *, created, audit=None, entry_id=None)`。
+它按顺序做四件事：取写前基线 → 原子写 → 写后审计 → 红则回滚，全程在世界锁里。
+
+- **审计是注入的**：`audit` 是判定层给的回调（`canonlint.write_audit(...)`），存储层只读
+  findings 的 `rule` / `level` / `entry` / `message` 四个属性，所以 `store/` 仍然不认识理论。
+  `audit=None` 时不审，库调用方的旧行为不变。
+- **判红只看新增**：写前记下当时所有 error 的签名，写后只拦不在基线里的新增 error；
+  审计自己抛异常也算红。
+- **回滚不覆盖别人**：新建的卡用 `unlink_if_unchanged` 删，改动过的卡用
+  `restore_if_unchanged` 还原；文件在审计窗口里被第三方改过就不动，报 `rollback_conflict`。
+- **结果只有一份**：三条写命令（`cmd_new` / `cmd_link` / `set_fields`）都返回
+  `WriteOutcome`（`kind` 情形、`code` 退出码、`message`、`findings`），CLI 打印与 HTTP
+  映射状态码共用它；它仍可按 `(退出码, 消息)` 解包，旧的调用方一行不改。
 
 ## 已知漂移
 
