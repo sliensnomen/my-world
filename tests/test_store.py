@@ -1684,6 +1684,31 @@ def check_commit_write_refuses_to_clobber_third_party():
         assert a.read_bytes() == b"third-party", "覆盖了第三方的更新"
 
 
+def check_commit_write_refuses_to_delete_third_party():
+    """#77：新建的卡在审计窗口里被第三方改过 → 不删，报 rollback_conflict。"""
+    from store import write as store_write
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        (root / "entries").mkdir(parents=True)
+        b = root / "entries" / "b.md"
+        calls = {"n": 0}
+
+        def audit_tamper(_r):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return []
+            b.write_bytes(b"third-party")  # 审计窗口里有人改了这张新卡
+            return [_red("CA999", "entries/b.md", "红")]
+
+        out = store_write.commit_write(
+            root, b, entry_text("b").encode("utf-8"),
+            created=True, audit=audit_tamper)
+        assert out.kind == "rollback_conflict" and out.code == 3, out
+        assert out.conflict_path == b, out
+        assert b.read_bytes() == b"third-party", "把第三方改过的新卡删掉了"
+
+
 def check_commit_write_rolls_back_only_its_own_file():
     """#77：两个写事务交错，红的那笔只删自己写的文件。"""
     from store import write as store_write
@@ -1853,6 +1878,7 @@ CHECKS = (
     ("世界事务锁可重入/串行化，回滚删除前校验内容（#11）", check_world_transaction_is_reentrant_and_guarded),
     ("写盘唯一入口：写前基线 + 写后审计 + 红则回滚（#77）", check_commit_write_audits_and_rolls_back),
     ("审计窗口里第三方改过文件就不覆盖（#77）", check_commit_write_refuses_to_clobber_third_party),
+    ("审计窗口里第三方改过的新卡就不删（#77）", check_commit_write_refuses_to_delete_third_party),
     ("并发写事务只回滚自己写的文件（#77）", check_commit_write_rolls_back_only_its_own_file),
     ("cmd_new 返回 WriteOutcome，旧 verify 口径不变（#77）", check_cmd_new_keeps_verify_and_rejects_both_audits),
     ("link 写完即审、红则回滚（#70）", check_cmd_link_rolls_back_when_audit_goes_red),
