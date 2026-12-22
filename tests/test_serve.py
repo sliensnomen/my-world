@@ -1175,6 +1175,41 @@ def check_网页_git_状态提交分支与安全边界():
         assert code == 409 and json.loads(body)["code"] == "not_a_repo", body
 
 
+def check_回滚冲突回_409_且不覆盖第三方():
+    """#77：审计窗口里第三方改过文件 → HTTP 409 + hint，磁盘保留第三方的内容。
+
+    退出码与状态码的对照表是公开契约：存储层测过退出码 3，HTTP 这一面也要钉住。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        world = Path(td) / "w"
+        (world / "entries").mkdir(parents=True)
+        base = server_for(world, writable=True)
+        card = world / "entries" / "locations" / "tampered.md"
+        real = canonlint.write_audit
+
+        def fake_factory(*_a, **_k):
+            def audit(_root):
+                # 写后审计那一次：有人改了这张新卡，再报一条新增 error
+                if card.exists() and card.read_bytes() != b"third-party":
+                    card.write_bytes(b"third-party")
+                    return [canonlint.Finding("CA999", "error",
+                                               "entries/locations/tampered.md", "红")]
+                return []
+            return audit
+
+        canonlint.write_audit = fake_factory
+        try:
+            code, body, _ = post(f"{base}/api/entry",
+                                 {"type": "location", "title": "被改的卡",
+                                  "id": "tampered"})
+        finally:
+            canonlint.write_audit = real
+        assert code == 409, f"回滚冲突应 409，实际 {code}：{body[:300]}"
+        data = json.loads(body)
+        assert "hint" in data and "tampered" in data["hint"], data
+        assert card.read_bytes() == b"third-party", "覆盖或删掉了第三方的更新"
+
+
 CHECKS = [
     ("接口给的数据 = CLI 导出的数据", check_world_同_CLI_导出),
     ("两次请求一致，且不漏绝对路径", check_两次请求一致_且没有绝对路径),
@@ -1213,6 +1248,7 @@ CHECKS = [
     ("写端点要 token、预检允许 Authorization", check_写入口_token),
     ("慢请求体不挡写（读 body 在锁外）", check_慢请求体不挡写),
     ("写审计日志（成功与回滚都记）", check_写审计日志),
+    ("回滚冲突回 409 且不覆盖第三方（#77）", check_回滚冲突回_409_且不覆盖第三方),
 ]
 
 
