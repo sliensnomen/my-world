@@ -549,8 +549,11 @@ def _insert_dep(fm_text: str, dep: dict, nl: str):
 
 
 def cmd_link(root: Path, src: str, dst: str, kind: str, critical: bool,
-             *, kind_choices: Container[str]) -> int:
-    """连线：给 src 的 depends_on 追加一条供养边。**改结构，不塞文本**（见模块 docstring）。"""
+             *, kind_choices: Container[str], audit=None) -> WriteOutcome:
+    """连线：给 src 的 depends_on 追加一条供养边。**改结构，不塞文本**（见模块 docstring）。
+
+    写盘走 `commit_write`：`audit` 是注入的写后审计回调（红则回滚，#70）。返回
+    `WriteOutcome`；边已存在时是 `noop`（不写盘、不审）。"""
     all_entries, index, _ = collect(root)
 
     def find(eid: str) -> str | None:
@@ -567,12 +570,10 @@ def cmd_link(root: Path, src: str, dst: str, kind: str, critical: bool,
     for eid in (src, dst):
         err = find(eid)
         if err:
-            print(f"error: {err}", file=sys.stderr)
-            return 1
+            return WriteOutcome("not_found", 1, err)
     if kind not in kind_choices and not kind.startswith("x-"):
-        print(f"error: kind={kind!r} 须在 {sorted(kind_choices)} 内或带 x- 前缀",
-              file=sys.stderr)
-        return 2
+        return WriteOutcome("invalid", 2,
+                            f"kind={kind!r} 须在 {sorted(kind_choices)} 内或带 x- 前缀")
 
     dep = {"id": dst, "kind": kind, "critical": bool(critical)}
 
@@ -582,23 +583,22 @@ def cmd_link(root: Path, src: str, dst: str, kind: str, critical: bool,
         text, bom, nl = _read_file(e.path)
         m = FRONTMATTER_RE.match(text)
         if m is None:
-            print("error: 该条目没有可解析的 frontmatter，无法连线，请手动编辑",
-                  file=sys.stderr)
-            return 2
+            return WriteOutcome("invalid", 2,
+                                "该条目没有可解析的 frontmatter，无法连线，请手动编辑")
         before = parse_text(text, e.rel)
         if before.duplicate_keys:
-            print(f"error: 这张卡的 frontmatter 有重复字段 "
-                  f"{sorted(set(before.duplicate_keys))}：YAML 只保留最后一个，"
-                  f"先修掉重复再连线（否则边可能写进被覆盖的那一个）", file=sys.stderr)
-            return 2
+            return WriteOutcome("invalid", 2,
+                                f"这张卡的 frontmatter 有重复字段 "
+                                f"{sorted(set(before.duplicate_keys))}：YAML 只保留最后一个，"
+                                f"先修掉重复再连线（否则边可能写进被覆盖的那一个）")
 
         entry = before.as_entry(Entry)
         # 去重要按**规范化后的边**判：只查 depends_on 具名字段会漏掉规范形
         # `relations: [{type: depends_on, target: …}]` 里已经写下的同一条边。
         if any(r.target == dst and r.attrs.get("kind") == kind
                for r in entry.edges_of("depends_on")):
-            print(f"边已存在: {src} --{kind}--> {dst}，不重复添加")
-            return 0
+            return WriteOutcome("noop", 0,
+                                f"边已存在: {src} --{kind}--> {dst}，不重复添加")
         if entry.depends_on_requires_annotations is False:
             # classlint 口径下 depends_on 可以只写 id，但 canonlint 侧要求 kind/critical
             # 齐全，所以写入端一律写全三项——两种口径都合法。
@@ -620,21 +620,19 @@ def cmd_link(root: Path, src: str, dst: str, kind: str, critical: bool,
             candidate = _splice(text, m, new_fm)
             how = "整块重排"
             if not _verify(candidate, e.rel, want_meta, dep):
-                print("error: 写入自检失败（重排后的内容与预期不一致），拒绝写入磁盘；"
-                      "请手动编辑这条边", file=sys.stderr)
-                return 2
+                return WriteOutcome("invalid", 2,
+                                    "写入自检失败（重排后的内容与预期不一致），拒绝写入磁盘；"
+                                    "请手动编辑这条边")
 
-        try:
-            _atomic_write(e.path, bom + candidate)
-        except OSError as err:
-            print(f"error: 写入失败：{err}", file=sys.stderr)
-            return 2
-    print(f"已连线: {src} --{kind}{'(critical)' if critical else ''}--> {dst}")
-    if how == "整块重排":
-        print("注意: 这张卡的 frontmatter 形态不支持原地插入，已整块重排"
-              "（注释与键序可能变化）")
-    print("记得跑 canonlint 检查这条边是否合法（层级方向/环/状态）")
-    return 0
+        outcome = commit_write(root, e.path, (bom + candidate).encode("utf-8"),
+                               created=False, audit=audit, entry_id=src)
+        if outcome.kind != "ok":
+            return outcome
+    notes = (("注意: 这张卡的 frontmatter 形态不支持原地插入，已整块重排"
+              "（注释与键序可能变化）",) if how == "整块重排" else ())
+    return WriteOutcome("ok", 0,
+                        f"已连线: {src} --{kind}{'(critical)' if critical else ''}--> {dst}",
+                        notes=notes, entry_id=src, path=e.path)
 
 
 STATUS_TRANSITIONS: dict[str, frozenset[str]] = {

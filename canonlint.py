@@ -466,17 +466,6 @@ def run(root: Path, dup_threshold: float, impact_ids: list[str],
     return all_entries, index, findings, reports
 
 
-def _post_write_problems(root: Path, path: Path, packs) -> list[str]:
-    """写后审计：新卡本身（按相对路径）的 error 级发现。"""
-    rel = path.relative_to(root).as_posix()
-    try:
-        _, _, findings, _ = run(root, 0.85, [], packs=packs)
-    except Exception as e:  # 自检失败也必须拒绝落盘，不能静默
-        return [f"写后自检失败：{e}"]
-    return [f"{f.rule} {f.level} {f.entry}: {f.message}"
-            for f in findings if f.level == "error" and f.entry == rel]
-
-
 def write_audit(packs=None, extra_known=frozenset(), dup_threshold: float = 0.85):
     """写后审计回调工厂（#77）：收世界根，返回 findings 列表。
 
@@ -725,8 +714,11 @@ def main() -> int:
 
                 result = link_entry(a.root, a.src, a.dst, a.kind, a.critical)
                 return _print_write_result(result, "已连线 `{entry_id}`")
-            return store.cmd_link(a.root, a.src, a.dst, a.kind, a.critical,
-                                  kind_choices=KIND_INITIAL_SET)
+            packs, _ = _load_packs([])
+            outcome = store.cmd_link(a.root, a.src, a.dst, a.kind, a.critical,
+                                     kind_choices=KIND_INITIAL_SET,
+                                     audit=write_audit(packs=packs))
+            return _print_outcome(outcome)
         if cmd == "export":
             root = (a.root_pos or a.root).resolve()
             if not root.is_dir():
@@ -782,14 +774,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description=f"canonlint — WGP 协议参考实现 v{PROTOCOL_VERSION}",
         epilog=(
-            "人类工作流子命令（不走审计路径）：\n"
+            "人类工作流子命令（写完即审、红则回滚）：\n"
             "  canonlint init [目录]                          新建世界仓库\n"
             "                                                 （entries/ + 模板 + pre-commit 钩子）\n"
             "  canonlint new <type> <标题> [--id ID]          新建一个草稿条目\n"
             "  canonlint link <源id> <目标id> --kind K        添加一条依赖边\n"
-            "  canonlint export [目录] [--out 文件]           导出数据集（前端/其他出口用，不判定）\n"
-            "  canonlint ledger [目录]                          事件流水：派生状态与没算平的（只读报告）\n"
             "  canonlint event <kind> --by X --to Y ...         一行记一笔流水（事件卡，等价 new event）\n"
+            "只读与导出子命令（不判定、不写盘）：\n"
+            "  canonlint export [目录] [--out 文件]           导出数据集（前端/其他出口用）\n"
+            "  canonlint ledger [目录]                          事件流水：派生状态与没算平的（只读报告）\n"
+            "审计：\n"
             "  canonlint <仓库根> --strict                    审计（error 与 warning 都拦）\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter)

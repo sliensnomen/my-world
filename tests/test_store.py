@@ -300,7 +300,6 @@ ALLOWED_SNIPPETS = (
     "承重墙条目？[y/N]",            # cmd_new 的交互提示
     "承重墙条目必须给 layer",       # cmd_new 的错误提示
     "--kind fiscal 连线",          # cmd_new 打印的连线示例
-    "层级方向/环/状态",             # cmd_link 打印的收尾提示
     # 契约声明的关系名。名字里带理论词是历史包袱（它从 `depends_on` 的某个 kind 值搬出来），
     # 但存储在**名字**上认识它，不解释它的含义——名字由 world.schema.json 定义，理论在判定层。
     "derives_legitimacy_from",
@@ -1748,6 +1747,34 @@ def check_cmd_new_keeps_verify_and_rejects_both_audits():
         assert out.path.exists()
 
 
+def check_cmd_link_rolls_back_when_audit_goes_red():
+    """#70：link 写完即审——自指边红则回滚，磁盘一个字节不动。"""
+    with tempfile.TemporaryDirectory() as td:
+        world = make_world(Path(td), {"jia": entry_text("jia")})
+        path = world / "entries" / "jia.md"
+        before = path.read_bytes()
+
+        out = store.cmd_link(world, "jia", "jia", "resource", False,
+                             kind_choices=("resource",),
+                             audit=canonlint.write_audit())
+        assert out.kind == "audit_failed" and out.code == 1, out
+        assert any(f[0] == "CA109" for f in out.findings), out.findings
+        assert path.read_bytes() == before, "红了的边留在了磁盘上"
+
+        # 合法边：写盘成功，审计不拦
+        world2 = make_world(Path(td) / "b", {"jia": entry_text("jia"),
+                                             "yi": entry_text("yi")})
+        out = store.cmd_link(world2, "jia", "yi", "resource", False,
+                             kind_choices=("resource",),
+                             audit=canonlint.write_audit())
+        assert out.kind == "ok" and out.code == 0, out
+        # 重复边：不写盘、不审
+        again = store.cmd_link(world2, "jia", "yi", "resource", False,
+                               kind_choices=("resource",),
+                               audit=canonlint.write_audit())
+        assert again.kind == "noop" and again.code == 0, again
+
+
 CHECKS = (
     ("规范形与旧写法等价（三种关系）", check_canonical_equals_legacy),
     ("规范形的形状错误会出现在报告里", check_shape_errors_reach_the_report),
@@ -1788,6 +1815,7 @@ CHECKS = (
     ("审计窗口里第三方改过文件就不覆盖（#77）", check_commit_write_refuses_to_clobber_third_party),
     ("并发写事务只回滚自己写的文件（#77）", check_commit_write_rolls_back_only_its_own_file),
     ("cmd_new 返回 WriteOutcome，旧 verify 口径不变（#77）", check_cmd_new_keeps_verify_and_rejects_both_audits),
+    ("link 写完即审、红则回滚（#70）", check_cmd_link_rolls_back_when_audit_goes_red),
 )
 
 
