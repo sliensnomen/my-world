@@ -652,6 +652,57 @@ def check_econ_figures_are_shape_checked() -> list[str]:
     return problems
 
 
+def check_econ_justification_must_be_a_non_empty_string() -> list[str]:
+    """#66：justification 存在但不是非空字符串 → CA601 error，且不叠 CA602（不双报）。
+
+    协议 2.0 / econ v0.4：justification 是文字理由（设定资产），不是布尔开关；每个 figure
+    都查，不论它是否越界、是否被参数表引用。形状坏归 CA601（结构问题），CA602 不再拿它
+    消音，也不因为同一个坏字段再报一次越界。
+    """
+    problems = []
+
+    def run(extra: str) -> str:
+        tmp, world = _temp_world("canonlint-econ-just-",
+                                 {"a-node": _card("a-node", extra)})
+        with tmp:
+            _, out, err = _judge(world, "--pack", "econ")
+            if err:
+                problems.append(f"traceback 写到了 stderr：\n{err.strip()}")
+            return out
+
+    def over(just: str) -> str:
+        """越界（50% > 2%）的 figures；just 为空串表示不写 justification。"""
+        line = f"    justification: {just}\n" if just else ""
+        return ("figures:\n  population:\n    value: 100\n    unit: 人\n"
+                "  military_size:\n    value: 50\n    unit: 人\n" + line)
+
+    for label, just in (("true", "true"), ("数字", "123"), ("空白串", '"   "'),
+                        ("列表", "[]"), ("映射", "{}")):
+        out = run(over(just))
+        if "CA601" not in out or "必须是非空字符串" not in out:
+            problems.append(f"justification={label}：应报 CA601（含「必须是非空字符串」）"
+                            f"\n{out.strip()}")
+        if "CA602" in out:
+            problems.append(f"justification={label}：形状坏已归 CA601，不该再叠 CA602"
+                            f"\n{out.strip()}")
+
+    out = run("figures:\n  annual_revenue:\n    value: 100\n    unit: gold_mark\n"
+              "    justification: 5\n")
+    if "CA601" not in out or "必须是非空字符串" not in out:
+        problems.append(f"未越界、非参数表主体的坏 justification：也应报 CA601\n{out.strip()}")
+
+    out = run(over('"含走私罚金，账面外收入"'))
+    if "CA601" in out or "CA602" in out:
+        problems.append(f"真字符串 justification：不该报 CA601/CA602\n{out.strip()}")
+
+    out = run(over(""))
+    if "CA602" not in out or "且无 justification" not in out:
+        problems.append(f"越界且不写 justification：应照报 CA602\n{out.strip()}")
+    if "CA601" in out:
+        problems.append(f"越界且不写 justification：不该报 CA601\n{out.strip()}")
+    return problems
+
+
 def check_econ_food_chain() -> list[str]:
     """1.4 econ 食物链（CA603）：缺口只报告、不写回卡；import/justification 放行。
 
@@ -4776,6 +4827,8 @@ def main() -> int:
      check_near_miss_names_are_judged_under_the_canonical_name),
     ("econ 的 figures 形状（非映射 / unit 非字符串）都报 CA601", check_econ_figures_are_shape_checked),
     ("econ 食物链缺口只报告（CA603），import/justification 放行", check_econ_food_chain),
+    ("econ 的 justification 必须是非空字符串（#66）",
+     check_econ_justification_must_be_a_non_empty_string),
         ("--dup-threshold 越界是用法错误（不退化成静默关规则）", check_dup_threshold_range_is_usage_error),
         ("--impact 从不把主体列进自己的下游", check_impact_never_lists_the_subject),
         ("提示性规则不阻断 draft（CA301 只对定档条目报）", check_advisory_rules_do_not_gate_drafts),

@@ -1,4 +1,4 @@
-"""WGP-econ 扩展包 v0.3 —— 数值系统审计（CA6xx）。
+"""WGP-econ 扩展包 v0.4 —— 数值系统审计（CA6xx）。
 
 由 canonlint --pack econ 启用。core 不依赖本模块。
 """
@@ -10,7 +10,7 @@ from pathlib import Path
 import yaml
 
 PACK_NAME = "econ"
-PACK_VERSION = "0.3"
+PACK_VERSION = "0.4"
 
 # 启用本包时注入 core 的合法字段集
 KNOWN_FIELDS = {"figures"}
@@ -50,10 +50,24 @@ def check_entry(meta: dict, rel: str, add) -> None:
         return
 
     parsed: dict[str, float] = {}
+    justified: set[str] = set()      # 有有效理由（偏差合法化）的 figure
+    bad_justified: set[str] = set()  # 理由形状坏、已由 CA601 报过的 figure
     for name, f in figs.items():
         if not isinstance(f, dict):
             add("CA601", "error", f"figures.{name} 必须是对象 {{value, unit}}")
             continue
+        if "justification" in f:
+            j = f["justification"]
+            if isinstance(j, str) and j.strip():
+                justified.add(name)
+            else:
+                # 协议 2.0 / econ v0.4：justification 是文字理由（设定资产），不是开关。
+                # 形状坏归 CA601（结构问题，与是否越界无关），且不认它作原因——
+                # CA602 既不拿它消音，也不再为同一个坏字段叠一条越界。
+                bad_justified.add(name)
+                add("CA601", "error",
+                    f"figures.{name}.justification={j!r} 必须是非空字符串"
+                    f"（设定资产是文字理由，不是开关）")
         v, u = f.get("value"), f.get("unit")
         if u is None:
             add("CA601", "error", f"figures.{name} 缺 unit")
@@ -89,12 +103,12 @@ def check_entry(meta: dict, rel: str, add) -> None:
             continue
         ratio = parsed[s] / parsed[b]
         if ratio > rule["max_ratio"]:
-            just = figs.get(s, {}).get("justification") if isinstance(figs.get(s), dict) else None
-            if not just:
-                add("CA602", "warning",
-                    f"{s}={parsed[s]:g} / {b}={parsed[b]:g} = {ratio:.1%}，"
-                    f"越参数表 {rule['id']} 上界 {rule['max_ratio']:.0%}"
-                    f"（{rule['source']}），且无 justification")
+            if s in justified or s in bad_justified:
+                continue  # 有有效理由就放行；理由形状坏已由 CA601 报过，不双报
+            add("CA602", "warning",
+                f"{s}={parsed[s]:g} / {b}={parsed[b]:g} = {ratio:.1%}，"
+                f"越参数表 {rule['id']} 上界 {rule['max_ratio']:.0%}"
+                f"（{rule['source']}），且无 justification")
 
 
 def _figure_value(figs: dict, name: str) -> float | None:
