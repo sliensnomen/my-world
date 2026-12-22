@@ -680,6 +680,32 @@ def check_写入口的正文落盘():
         assert code == 400, f"body 不是字符串应 400，实际 {code}：{body[:200]}"
 
 
+def check_健康接口的_unified_与字体类型():
+    """前端依赖两条契约：`/api/health` 要报 `unified`（决定编辑入口）；
+    `web/fonts/*.woff2` 要以 `font/woff2` 发送（否则浏览器不用字体）。"""
+    with tempfile.TemporaryDirectory() as td:
+        legacy = Path(td) / "legacy"
+        (legacy / "entries").mkdir(parents=True)
+        code, body, _ = get(f"{server_for(legacy)}/api/health")
+        assert code == 200, f"health 应 200，实际 {code}"
+        health = json.loads(body)
+        assert "unified" in health, f"health 少了 unified：{sorted(health)}"
+        assert health["unified"] is False, f"旧格式世界的 unified 应为 False：{health['unified']!r}"
+        unified = Path(td) / "unified"
+        (unified / "entries").mkdir(parents=True)
+        (unified / "world.yaml").write_text(
+            "model: unified\nlayout: entries\npacks:\n- core-ca\n- core-cl\n- pe\nrules: {}\n",
+            encoding="utf-8")
+        code, body, _ = get(f"{server_for(unified)}/api/health")
+        assert code == 200, f"统一世界的 health 应 200，实际 {code}：{body[:200]}"
+        health = json.loads(body)
+        assert health.get("unified") is True, f"统一世界的 unified 应为 True：{health.get('unified')!r}"
+        code, body, headers = get(f"{server_for(legacy)}/web/fonts/eb-garamond.woff2")
+        assert code == 200, f"字体文件应 200，实际 {code}"
+        assert headers.get("Content-Type") == "font/woff2", \
+            f"woff2 的类型应为 font/woff2，实际 {headers.get('Content-Type')!r}"
+
+
 def check_已有错误不阻塞无关写入():
     """#11：回滚只拒绝本次写入新增的 error——世界已有坏卡时，好的写入照样落盘。"""
     with tempfile.TemporaryDirectory() as td:
@@ -1178,6 +1204,7 @@ CHECKS = [
     ("可写模式的写入与审计回滚（Phase 2）", check_可写模式的写入与审计回滚),
     ("治理端点的升格降级与回滚（Phase 3）", check_治理端点的升格降级与回滚),
     ("写入口的正文落盘", check_写入口的正文落盘),
+    ("健康接口的 unified 与字体类型", check_健康接口的_unified_与字体类型),
     ("回滚只拒绝本次新增错误（#11）", check_已有错误不阻塞无关写入),
     ("--pack econ 的读/写同一口径（Phase 2）", check_写路径与读路径同口径),
     ("跨源写被挡、同源放行、预检列 POST", check_跨源写被挡_同源放行),

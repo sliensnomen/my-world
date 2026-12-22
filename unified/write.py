@@ -87,6 +87,9 @@ def create_entry(root: Path, type_: str | None, title: str | None,
                 + "---\n")
         if isinstance(body, str) and body.strip():
             text += "\n" + body.strip() + "\n"
+        else:
+            # 与旧格式建卡一致：不传正文就留占位提示
+            text += "\n（正文 200 字起步）\n"
 
         written = text.encode("utf-8")
         created = False
@@ -266,13 +269,13 @@ def update_entry(root: Path, entry_id: str, updates: dict,
                         return WriteResult(2, entry_id, [], f"写入失败：{exc}")
         if body_given:
             try:
-                text, bom, _nl = store_write._read_file(entry.path)
+                text, bom, nl = store_write._read_file(entry.path)
                 match = FRONTMATTER_RE.match(text)
                 if match is None:
                     return WriteResult(2, entry_id, [], "该条目没有可解析的 frontmatter，请手动编辑")
                 before_meta = parse_text(text, entry.rel).meta
-                body_text = (new_body or "").strip()
-                candidate = text[:match.end()] + (("\n" + body_text + "\n") if body_text else "\n")
+                body_text = (new_body or "").strip().replace("\r\n", "\n").replace("\n", nl)
+                candidate = text[:match.end()] + ((nl + body_text + nl) if body_text else nl)
                 parsed = parse_text(candidate, entry.rel)
                 if parsed.meta != before_meta or parsed.body.strip() != body_text:
                     return WriteResult(2, entry_id, [], "写入自检失败（改后的内容与预期不一致），拒绝写入磁盘")

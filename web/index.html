@@ -940,6 +940,8 @@ async function boot() {
     });
   }
   document.addEventListener("keydown", (ev) => {
+    if (ev.target && ev.target.closest &&
+        ev.target.closest(".entry-editor input, .entry-editor textarea, [contenteditable='true']")) return;
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "k") {
       ev.preventDefault();
       const bd = $("#palette-backdrop");
@@ -1723,7 +1725,7 @@ function entryDetailHTML(data, rawText) {
 let EDITOR = null;
 
 function editorBodyOf(raw) {
-  const m = (raw || "").match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  const m = (raw || "").match(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/);
   return (m ? raw.slice(m[0].length) : raw || "").trim();
 }
 
@@ -1983,7 +1985,7 @@ function paragraphsHTML(bodyText) {
 }
 
 function bodyParagraphs(rawText) {
-  const m = rawText.match(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  const m = rawText.match(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/);
   return paragraphsHTML(m ? rawText.slice(m[0].length) : rawText);
 }
 
@@ -2307,7 +2309,8 @@ function enterView() {
 function route() {
   const h = location.hash.slice(1);
   if (h.startsWith("finding/")) {
-    const idx = h.slice(8);
+    const idx = Number(h.slice(8));
+    if (!Number.isInteger(idx) || idx < 0) return;
     if (!openViewTab("findings", {FINDING_PACK: "", FINDING_LEVEL: ""})) return;
     const row = document.querySelector(`[data-finding="${idx}"]`);
     if (row) {
@@ -2773,7 +2776,15 @@ function renderEventForm() {
     if ($("#f-id").value.trim()) payload.id = $("#f-id").value.trim();
     if ($("#f-title").value.trim()) payload.title = $("#f-title").value.trim();
     if ($("#f-when").value.trim()) payload.when = $("#f-when").value.trim();
-    if ($("#f-when-sort").value !== "") payload.when_sort = Number($("#f-when-sort").value);
+    const sortRaw = $("#f-when-sort").value;
+    if (sortRaw !== "") {
+      const sortNum = Number(sortRaw);
+      if (!Number.isFinite(sortNum)) {
+        $("#f-msg").innerHTML = `<span style="color:var(--red)">排序键要填数字；不填就留空。</span>`;
+        return;
+      }
+      payload.when_sort = sortNum;
+    }
     if ($("#f-body").value.trim()) payload.body = $("#f-body").value;
     const unknown = [];
     document.querySelectorAll("[data-leg]").forEach(inp => {
