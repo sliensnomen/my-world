@@ -864,6 +864,7 @@ def check_unified_write_transactions():
     assert ok.code == 0, (ok.code, ok.error, ok.findings)
     assert (root / "entries/flow/flow-grain.md").is_file()
 
+
     before = (root / "entries/a.md").read_bytes()
     loop = link_entry(root, "a", "a", "fiscal")
     assert loop.code == 1 and loop.findings
@@ -1376,7 +1377,57 @@ def check_disabled_rules():
         raise AssertionError("非法规则值应报 ConfigError")
 
 
+def check_unified_create_entry_body():
+    """create_entry 带 body：正文写在 frontmatter 之后；不带 body 则只有 frontmatter。"""
+    from unified.write import create_entry
+
+    root = make_unified_root()
+    with_body = create_entry(root, "faction", "带正文", "with-body", body="第一段。\n\n第二段。")
+    assert with_body.code == 0, (with_body.code, with_body.error, with_body.findings)
+    text = (root / "entries/faction/with-body.md").read_text(encoding="utf-8")
+    assert text.rstrip().endswith("第二段。"), text[-200:]
+    plain = create_entry(root, "faction", "无正文", "no-body")
+    assert plain.code == 0, (plain.code, plain.error, plain.findings)
+    plain_text = (root / "entries/faction/no-body.md").read_text(encoding="utf-8")
+    assert "（正文 200 字起步）" in plain_text, plain_text[-200:]
+
+
+def check_unified_update_entry_keeps_line_endings():
+    """update_entry 改 body：保持文件原有行尾（CRLF 文件不能被写成混合行尾）。"""
+    from unified.write import update_entry
+
+    root = make_unified_root()
+    meta = required_ca_meta(id="crlf", type="faction")
+    text = "---\r\n" + yaml.safe_dump(meta, allow_unicode=True).replace("\n", "\r\n") + "---\r\n\r\n旧正文。\r\n"
+    path = root / "entries" / "faction" / "crlf.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+    updated = update_entry(root, "crlf", {"body": "新正文。\n\n第二段。"})
+    assert updated.code == 0, (updated.code, updated.error, updated.findings)
+    raw = path.read_bytes()
+    assert b"\n" not in raw.replace(b"\r\n", b""), "出现了裸 LF：行尾被改坏"
+    assert "新正文。" in raw.decode("utf-8") and "第二段。" in raw.decode("utf-8")
+
+
+def check_unified_update_entry_body():
+    """update_entry 改 body：只换正文、frontmatter 不动；body 非字符串拒绝。"""
+    from unified.write import create_entry, update_entry
+
+    root = make_unified_root()
+    made = create_entry(root, "faction", "改正文", "edit-body", body="旧正文。")
+    assert made.code == 0, (made.code, made.error, made.findings)
+    updated = update_entry(root, "edit-body", {"body": "新正文。\n\n第二段。"})
+    assert updated.code == 0, (updated.code, updated.error, updated.findings)
+    text = (root / "entries/faction/edit-body.md").read_text(encoding="utf-8")
+    assert "新正文。" in text and "第二段。" in text and "旧正文。" not in text, text[-200:]
+    bad = update_entry(root, "edit-body", {"body": 123})
+    assert bad.code == 2, (bad.code, bad.error)
+
+
 CHECKS = (
+    ("统一建卡正文落盘", check_unified_create_entry_body),
+    ("统一更新正文落盘", check_unified_update_entry_body),
+    ("统一更新正文保持行尾", check_unified_update_entry_keeps_line_endings),
     ("manifest 解析与 profile 识别", check_manifest_and_profiles),
     ("无 manifest 时的 legacy 识别", check_legacy_detection_without_manifest),
     ("codex/ 单独存在时报配置错误", check_codex_without_classlint_yaml_raises),

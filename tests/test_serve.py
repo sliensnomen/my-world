@@ -563,13 +563,18 @@ def check_时间轴接口_按when_sort排序且不丢未定序():
 def check_只读界面被伺候且指向数据源():
     """web/index.html（人机交互 Phase 1）：只读界面真实存在、从 /api/world 取数。
 
-    六个视图（时间轴/台账/审计/流水/工单/记账）的关键字样都在；界面不引构建链。
+    七个视图（时间轴/台账/审计/流水/工单/版本/记账）的关键字样都在；界面不引构建链。
     """
     page = ROOT / "web" / "index.html"
     assert page.is_file(), "web/index.html 不存在"
     text = page.read_text(encoding="utf-8")
     for marker in ("/api/world", "/api/timeline", "时间轴", "renderTimeline",
-                   "台账", "审计", "流水", "派生状态", "certainty", "未定序"):
+                   "台账", "审计", "流水", "派生状态", "certainty", "未定序",
+                   "版本", "提交选中", "/api/git/status",
+                   "entry-editor", "ed-body", "ed-preview", "ed-context",
+                   "saveEntryEditor", "重载磁盘版本", "tabbar", "openViewTab", "openEntryTab",
+                   "wgp-tabs-v1", "CERTAINTY_LABEL", "sidebar-tree", "renderTree",
+                   "search-results", "paletteSections", "openPalette", "statusbar", "updateStatusbar"):
         assert marker in text, f"web/index.html 少了 {marker!r}"
     fallback_match = re.search(r"const REQUIRED_FALLBACK = (\{.*\});", text)
     assert fallback_match, "web/index.html 缺少可解析的 REQUIRED_FALLBACK"
@@ -637,6 +642,68 @@ def check_可写模式的写入与审计回滚():
         got = json.loads(body).get("id")
         assert isinstance(got, str) and got.startswith("location-"), \
             f"自动起名后响应里的 id 不对：{got!r}"
+
+
+def check_写入口的正文落盘():
+    """POST /api/event 带 body：正文写进卡里，/api/entry 的 body_excerpt 读得到；
+    不带 body 仍是占位提示；body 不是字符串给 400。"""
+    with tempfile.TemporaryDirectory() as td:
+        world = Path(td) / "w"
+        (world / "entries").mkdir(parents=True)
+        base = server_for(world, writable=True)
+        code, body, _ = post(f"{base}/api/entry",
+                             {"type": "item", "title": "潮汐灯", "id": "tide-lamp"})
+        assert code == 201, f"先建客体失败：{code} {body[:300]}"
+        text = "灰港的第七盏潮汐灯在这一夜铸成。\n\n灯芯取自鲸油。"
+        code, body, _ = post(f"{base}/api/event", {
+            "event_kind": "create", "id": "ev-lamp", "title": "铸灯",
+            "object": ["tide-lamp"], "when": "元年", "when_sort": 1,
+            "body": text})
+        assert code == 201, f"带正文记账应 201，实际 {code}：{body[:300]}"
+        lamp = next(world.glob("entries/*/ev-lamp.md"), None)
+        assert lamp is not None, "事件卡没落盘"
+        raw = lamp.read_text(encoding="utf-8")
+        assert "灯芯取自鲸油。" in raw, f"正文没落盘：{raw[:300]}"
+        code, body, _ = get(f"{base}/api/entry/ev-lamp")
+        entry = json.loads(body)["entry"]
+        assert entry["body_excerpt"].startswith("灰港的第七盏潮汐灯"), entry["body_excerpt"]
+        code, body, _ = post(f"{base}/api/event", {
+            "event_kind": "create", "id": "ev-nobody", "object": ["tide-lamp"]})
+        assert code == 201, f"不带正文记账应 201，实际 {code}：{body[:300]}"
+        nobody = next(world.glob("entries/*/ev-nobody.md"), None)
+        assert nobody is not None, "不带正文的事件卡没落盘"
+        raw2 = nobody.read_text(encoding="utf-8")
+        assert "（正文 200 字起步）" in raw2, f"不带正文应留占位提示：{raw2[:300]}"
+        code, body, _ = post(f"{base}/api/event", {
+            "event_kind": "create", "id": "ev-bad-body", "object": ["tide-lamp"],
+            "body": 123})
+        assert code == 400, f"body 不是字符串应 400，实际 {code}：{body[:200]}"
+
+
+def check_健康接口的_unified_与字体类型():
+    """前端依赖两条契约：`/api/health` 要报 `unified`（决定编辑入口）；
+    `web/fonts/*.woff2` 要以 `font/woff2` 发送（否则浏览器不用字体）。"""
+    with tempfile.TemporaryDirectory() as td:
+        legacy = Path(td) / "legacy"
+        (legacy / "entries").mkdir(parents=True)
+        code, body, _ = get(f"{server_for(legacy)}/api/health")
+        assert code == 200, f"health 应 200，实际 {code}"
+        health = json.loads(body)
+        assert "unified" in health, f"health 少了 unified：{sorted(health)}"
+        assert health["unified"] is False, f"旧格式世界的 unified 应为 False：{health['unified']!r}"
+        unified = Path(td) / "unified"
+        (unified / "entries").mkdir(parents=True)
+        (unified / "world.yaml").write_text(
+            "model: unified\nlayout: entries\npacks:\n- core-ca\n- core-cl\n- pe\nrules: {}\n",
+            encoding="utf-8")
+        code, body, _ = get(f"{server_for(unified)}/api/health")
+        assert code == 200, f"统一世界的 health 应 200，实际 {code}：{body[:200]}"
+        health = json.loads(body)
+        assert health.get("unified") is True, f"统一世界的 unified 应为 True：{health.get('unified')!r}"
+        code, body, headers = get(f"{server_for(legacy)}/web/fonts/eb-garamond.woff2")
+        assert code == 200, f"字体文件应 200，实际 {code}"
+        assert headers.get("Content-Type") == "font/woff2", \
+            f"woff2 的类型应为 font/woff2，实际 {headers.get('Content-Type')!r}"
 
 
 def check_已有错误不阻塞无关写入():
@@ -1017,6 +1084,97 @@ def check_写审计日志():
         assert "CA401" in bad[-1].get("rules", []), f"回滚日志没记规则：{bad[-1]}"
 
 
+def _git(world: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(world), *args], capture_output=True, text=True,
+                       timeout=30)
+    assert r.returncode == 0, f"git {' '.join(args)} 失败：{r.stderr}"
+    return r.stdout
+
+
+def check_网页_git_状态提交分支与安全边界():
+    """版本页的读/写接口：状态、历史、diff、按文件提交、建/切分支、拒绝越界。"""
+    if not shutil.which("git"):
+        return "没装 git"
+    with tempfile.TemporaryDirectory() as tmp:
+        world = Path(tmp) / "world"
+        shutil.copytree(WORLD, world)
+        _git(world, "init", "-q")
+        _git(world, "config", "user.name", "Test")
+        _git(world, "config", "user.email", "test@example.com")
+        _git(world, "add", "-A")
+        _git(world, "commit", "-qm", "init")
+        base = server_for(world, writable=True)
+
+        code, body, _ = get(base + "/api/git/status")
+        assert code == 200, f"git status 返回 {code}"
+        st = json.loads(body)
+        assert st["repo"] and not st["dirty"] and st["head"], f"初始状态不对：{st}"
+        branch = st["branch"]
+
+        # 重命名解析：-z 的字段顺序是 `XY 新路径\0旧路径`
+        _git(world, "mv", "entries/fremen.md", "entries/fremen-renamed.md")
+        code, body, _ = get(base + "/api/git/status")
+        change = json.loads(body)["changes"][0]
+        assert change["path"] == "entries/fremen-renamed.md", change
+        assert change["orig_path"] == "entries/fremen.md", change
+        _git(world, "mv", "entries/fremen-renamed.md", "entries/fremen.md")
+
+        code, body, _ = get(base + "/api/git/log")
+        commits = json.loads(body)["commits"]
+        assert code == 200 and len(commits) == 1 and commits[0]["subject"] == "init", commits
+        code, body, _ = get(base + "/api/git/branches")
+        br = json.loads(body)
+        assert br["current"] == branch and br["branches"][0]["name"] == branch, br
+
+        # 改两个文件，只提交一个：另一个必须留在工作区（A/A 的“可取消部分文件”）
+        one = world / "entries" / "arrakis.md"
+        two = world / "entries" / "fremen.md"
+        one.write_text(one.read_text(encoding="utf-8") + "\n<!-- one -->\n", encoding="utf-8")
+        two.write_text(two.read_text(encoding="utf-8") + "\n<!-- two -->\n", encoding="utf-8")
+        code, body, _ = get(base + "/api/git/status")
+        st = json.loads(body)
+        assert st["dirty_count"] == 2, st
+        code, body, _ = post(base + "/api/git/commit",
+                             {"message": "只提交 arrakis", "paths": ["entries/arrakis.md"]})
+        assert code == 200, f"提交失败：{code} {body[:200]}"
+        assert json.loads(body)["status"]["dirty_count"] == 1, body
+        code, body, _ = get(base + "/api/git/log")
+        assert json.loads(body)["commits"][0]["subject"] == "只提交 arrakis", body
+
+        code, body, _ = get(base + "/api/git/diff?commit=" + commits[0]["hash"][:8])
+        assert code == 200 and "arrakis.md" in json.loads(body)["diff"], body[:300]
+
+        # 脏工作区不能切分支；提交后可以建/切
+        code, body, _ = post(base + "/api/git/branch", {"name": "feat/test"})
+        assert code == 409 and json.loads(body)["code"] == "working_tree_dirty", body
+        code, body, _ = post(base + "/api/git/commit", {"message": "收尾"})
+        assert code == 200, body
+        code, body, _ = post(base + "/api/git/branch", {"name": "feat/test"})
+        assert code == 200 and json.loads(body)["status"]["branch"] == "feat/test", body
+        code, body, _ = post(base + "/api/git/checkout", {"name": branch})
+        assert code == 200 and json.loads(body)["status"]["branch"] == branch, body
+
+        # 越界与非法参数
+        code, body, _ = post(base + "/api/git/branch", {"name": "../escape"})
+        assert code == 400 and json.loads(body)["code"] == "bad_branch", body
+        code, body, _ = post(base + "/api/git/commit",
+                             {"message": "越界", "paths": ["../outside.md"]})
+        assert code == 400 and json.loads(body)["code"] == "bad_path", body
+
+        # 只读模式不开放 Git 写
+        ro = server_for(world, writable=False)
+        code, body, _ = post(ro + "/api/git/commit", {"message": "x"})
+        assert code == 405, f"只读模式应该 405，实际 {code} {body[:200]}"
+
+        # 不是 Git 仓库时状态可读、写入口说清原因
+        nope = server_for(WORLD)
+        code, body, _ = get(nope + "/api/git/status")
+        assert code == 200 and json.loads(body)["repo"] is False, body
+        code, body, _ = post(server_for(WORLD, writable=True) + "/api/git/commit",
+                             {"message": "x"})
+        assert code == 409 and json.loads(body)["code"] == "not_a_repo", body
+
+
 CHECKS = [
     ("接口给的数据 = CLI 导出的数据", check_world_同_CLI_导出),
     ("两次请求一致，且不漏绝对路径", check_两次请求一致_且没有绝对路径),
@@ -1041,9 +1199,12 @@ CHECKS = [
     ("字段说明覆盖真实导出的每个字段", check_字段说明覆盖真实导出的每个字段),
     ("导出透出事件字段与派生状态（B6）", check_导出透出事件字段与派生状态),
     ("时间轴接口按 when_sort 排序且不丢未定序", check_时间轴接口_按when_sort排序且不丢未定序),
+    ("网页 Git 状态/提交/分支与安全边界", check_网页_git_状态提交分支与安全边界),
     ("只读界面被伺候且指向数据源（Phase 1）", check_只读界面被伺候且指向数据源),
     ("可写模式的写入与审计回滚（Phase 2）", check_可写模式的写入与审计回滚),
     ("治理端点的升格降级与回滚（Phase 3）", check_治理端点的升格降级与回滚),
+    ("写入口的正文落盘", check_写入口的正文落盘),
+    ("健康接口的 unified 与字体类型", check_健康接口的_unified_与字体类型),
     ("回滚只拒绝本次新增错误（#11）", check_已有错误不阻塞无关写入),
     ("--pack econ 的读/写同一口径（Phase 2）", check_写路径与读路径同口径),
     ("跨源写被挡、同源放行、预检列 POST", check_跨源写被挡_同源放行),
