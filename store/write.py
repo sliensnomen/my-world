@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Container, Sequence
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -51,6 +52,15 @@ _TMP_STALE_SECONDS = 3600
 def _atomic_write(path: Path, text: str) -> None:
     """同目录临时文件 + `os.replace`：写到一半被杀不会留下半个条目。
 
+    文本版只把字节版包一层：写进去的字节就是 `text.encode("utf-8")`（原来用
+    `newline=""` 是为了不做行尾翻译，按字节写同样不做）。
+    """
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """按字节原子写：写到一半被杀不会留下半个条目。
+
     三件以前会静默做错的事：**写穿符号链接**（`os.replace(tmp, link)` 会把链接换成
     普通文件，世界外的目标留在旧内容，两份分叉）、**保留文件模式**（mkstemp 建的是
     0600，一次 link 把 0644/0755 全改掉）、**只读文件要说出来**（Unix 允许「目录可写」
@@ -70,9 +80,8 @@ def _atomic_write(path: Path, text: str) -> None:
     except OSError as e:
         raise OSError(f"{target.parent}: 无法在此目录建临时文件（{e}）") from e
     try:
-        # newline="" —— 不做行尾翻译，写进去的字节就是我们要的字节
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
         os.chmod(tmp, stat.S_IMODE(st.st_mode))
         os.replace(tmp, target)
     except BaseException:
@@ -738,3 +747,145 @@ def unlink_if_unchanged(path: Path, written: bytes) -> bool:
         return True
     except OSError:
         return False
+
+
+# ---- 写盘的唯一入口：写 → 审 → 红则回滚（#77） ---------------------------
+
+
+@dataclass(frozen=True)
+class WriteOutcome:
+    """一次写入的结果。CLI 打印与 HTTP 映射共用这一份，两边不再各写一套。
+
+    `kind` 是情形，`code` 是 CLI 退出码：
+    ok 0 / noop 0 / audit_failed 1 / exists 1 / not_found 1 / invalid 2 / rollback_conflict 3。
+    """
+    kind: str
+    code: int
+    message: str
+    findings: tuple = ()          # ((rule, level, entry, message), ...) 本次新增的 error
+    notes: tuple = ()             # 成功时的补充提示，一行一条
+    entry_id: str | None = None
+    path: Path | None = None
+    conflict_path: Path | None = None
+
+
+_FINDING_FIELDS = ("rule", "level", "entry", "message")
+
+
+def _signature(finding) -> tuple:
+    return tuple(getattr(finding, name, "") for name in _FINDING_FIELDS)
+
+
+def _error_signatures(findings) -> frozenset:
+    return frozenset(_signature(f) for f in findings
+                     if getattr(f, "level", "") == "error")
+
+
+class _AuditFailure:
+    """审计自己抛异常时顶上的那条发现：四个属性够 `_signature` 读。"""
+
+    def __init__(self, entry: str, message: str) -> None:
+        self.rule = "audit"
+        self.level = "error"
+        self.entry = entry
+        self.message = message
+
+
+def _create_file(path: Path, data: bytes) -> None:
+    """新建文件：同目录临时文件 + `os.replace`，权限交给 umask（与 `write_text` 一致）。
+
+    不走 `_atomic_write_bytes`：那张函数要先 `stat` 目标（存在才保模式），新卡还没有目标。
+    """
+    parent = path.parent
+    _sweep_stale_tmp(parent)
+    tmp = None
+    fd = None
+    for _ in range(100):
+        cand = parent / (f"{_TMP_PREFIX}{os.getpid()}-{threading.get_ident()}-"
+                         f"{time.monotonic_ns()}{_TMP_SUFFIX}")
+        try:
+            fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            continue
+        tmp = cand
+        break
+    if tmp is None:
+        raise OSError(f"{parent}: 无法在此目录建临时文件")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def commit_write(root: Path, path: Path, data: bytes, *, created: bool,
+                 audit=None, entry_id: str | None = None) -> WriteOutcome:
+    """写盘的唯一入口：取基线 → 原子写 → 写后审计 → 红则回滚。
+
+    `audit` 是注入的判定回调：收世界根，返回 findings。本层只读 rule/level/entry/message
+    四个属性，不认识判定层的类型。`audit=None` 时不审，库调用方的旧行为不变。
+
+    整个事务在世界锁里：基线、写入、审计、回滚之间没有别人的写入插进来。回滚前仍用
+    `unlink_if_unchanged` / `restore_if_unchanged` 确认文件仍是本事务写下的——拿不到
+    文件锁的平台上仍有外部改动，撞上就不覆盖，报 `rollback_conflict`。
+    """
+    with _world_lock(root):
+        baseline: frozenset = frozenset()
+        if audit is not None:
+            try:
+                baseline = _error_signatures(audit(root))
+            except Exception as e:  # noqa: BLE001 —— 基线取不到就不能写
+                return WriteOutcome("audit_failed", 1,
+                                    f"写前基线审计失败：{e}，拒绝写入",
+                                    entry_id=entry_id, path=path)
+        old: bytes | None = None
+        if not created:
+            try:
+                old = path.read_bytes()
+            except OSError as err:
+                return WriteOutcome("invalid", 2, f"读取失败：{err}",
+                                    entry_id=entry_id, path=path)
+        try:
+            if created:
+                _create_file(path, data)
+            else:
+                _atomic_write_bytes(path, data)
+        except OSError as err:
+            return WriteOutcome("invalid", 2, f"写入失败：{err}",
+                                entry_id=entry_id, path=path)
+        try:
+            written = path.read_bytes()
+        except OSError as err:
+            return WriteOutcome("invalid", 2, f"写入后读不回：{err}",
+                                entry_id=entry_id, path=path)
+        if audit is None:
+            return WriteOutcome("ok", 0, "已写入", entry_id=entry_id, path=path)
+        try:
+            findings = list(audit(root))
+        except Exception as e:  # noqa: BLE001 —— 自检失败也必须回滚，不能静默放行
+            rel = (path.relative_to(root).as_posix()
+                   if path.is_relative_to(root) else str(path))
+            findings = [_AuditFailure(rel, f"写后自检失败：{e}")]
+        new_errors = tuple(sorted(_error_signatures(findings) - baseline))
+        if not new_errors:
+            return WriteOutcome("ok", 0, "已写入", entry_id=entry_id, path=path)
+        if created:
+            if not unlink_if_unchanged(path, written):
+                return WriteOutcome(
+                    "rollback_conflict", 3,
+                    "审计不通过，但文件已被外部修改——未删除第三方更新",
+                    findings=new_errors, entry_id=entry_id, path=path,
+                    conflict_path=path)
+        elif not restore_if_unchanged(path, written, old):
+            return WriteOutcome(
+                "rollback_conflict", 3,
+                "审计不通过，但文件已被外部修改——未覆盖第三方更新",
+                findings=new_errors, entry_id=entry_id, path=path,
+                conflict_path=path)
+        return WriteOutcome("audit_failed", 1, "写后审计不通过，已回滚",
+                            findings=new_errors, entry_id=entry_id, path=path)

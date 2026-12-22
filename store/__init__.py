@@ -45,6 +45,7 @@ _LAZY = {
     "cmd_new": "write", "restore_bytes": "write", "set_fields": "write",
     "world_transaction": "write", "restore_if_unchanged": "write",
     "unlink_if_unchanged": "write",
+    "WriteOutcome": "write", "commit_write": "write",
     "slugify": "write",
     # 判定口径（#14）
     "JudgmentPolicy": "policy", "CANONLINT_POLICY": "policy", "CLASSLINT_POLICY": "policy",
@@ -62,7 +63,7 @@ __all__ = [
     "Relation", "SchemaError", "ShapeIssue", "canonical_relation_name",
     "nearest_relation_name", "parse_entry", "salvage_id",
     "CONSTITUTION_SKELETON", "cmd_init", "cmd_link", "cmd_new", "restore_bytes",
-    "set_fields", "slugify",
+    "set_fields", "slugify", "WriteOutcome", "commit_write",
     "ContractError", "contract_status", "get_contract",
 ]
 

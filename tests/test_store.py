@@ -1580,6 +1580,145 @@ def check_judgment_policies_are_explicit():
         assert [r.target for r in parsed(root, "near-miss").edges_of("depends_on")] == ["plain"]
 
 
+# ---- 10. 写盘唯一入口：写 → 审 → 红则回滚（#77） ------------------------
+
+
+def _red(rule: str, entry: str, message: str):
+    return canonlint.Finding(rule, "error", entry, message)
+
+
+def check_commit_write_audits_and_rolls_back():
+    """#77：写盘只留一个入口——写前基线、原子写、写后审计、红则回滚。"""
+    from store import write as store_write
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        (root / "entries").mkdir(parents=True)
+        good = entry_text("a").encode("utf-8")
+
+        # 1) audit=None：只写不审（库调用方的旧行为）
+        a = root / "entries" / "a.md"
+        out = store_write.commit_write(root, a, good, created=True)
+        assert out.kind == "ok" and out.code == 0, out
+        assert a.read_bytes() == good, "audit=None 时应当原样落盘"
+
+        # 2) 新建卡写后新增 error → 删掉，findings 是结构化四元组
+        b = root / "entries" / "b.md"
+        out = store_write.commit_write(
+            root, b, entry_text("b").encode("utf-8"), created=True,
+            audit=lambda _r: ([_red("CA999", "entries/b.md", "故意红")]
+                              if b.exists() else []))
+        assert out.kind == "audit_failed" and out.code == 1, out
+        assert out.findings == (("CA999", "error", "entries/b.md", "故意红"),), out
+        assert not b.exists(), "红了的卡没删掉"
+
+        # 3) 基线里的旧 error 不算本次的账
+        c = root / "entries" / "c.md"
+        out = store_write.commit_write(
+            root, c, entry_text("c").encode("utf-8"), created=True,
+            audit=lambda _r: [_red("CA001", "entries/a.md", "旧错")])
+        assert out.kind == "ok" and c.exists(), out
+
+        # 4) 改动的卡红 → 旧字节一个不差地回来（audit 第一次是基线，第二次才是写后）
+        calls = {"n": 0}
+
+        def audit_after_write(_r):
+            calls["n"] += 1
+            return [] if calls["n"] == 1 else [_red("CA999", "entries/a.md", "红")]
+
+        out = store_write.commit_write(
+            root, a, entry_text("a", extra="x-z: 1\n").encode("utf-8"),
+            created=False, audit=audit_after_write)
+        assert out.kind == "audit_failed" and out.code == 1, out
+        assert a.read_bytes() == good, "回滚后不是旧字节"
+
+        # 5) 审计自己抛异常 → 拒绝写入，不静默放行
+        d = root / "entries" / "d.md"
+
+        def boom(_r):
+            raise RuntimeError("判定器炸了")
+
+        out = store_write.commit_write(root, d, entry_text("d").encode("utf-8"),
+                                       created=True, audit=boom)
+        assert out.kind == "audit_failed" and out.code == 1, out
+        assert not d.exists(), "审计抛异常还把卡留在磁盘"
+
+        # 5b) 写后审计抛异常（基线取到了，写完才炸）→ 同样回滚，findings 记一条 audit
+        e = root / "entries" / "e.md"
+        calls2 = {"n": 0}
+
+        def boom_after_write(_r):
+            calls2["n"] += 1
+            if calls2["n"] == 1:
+                return []
+            raise RuntimeError("写后才炸")
+
+        out = store_write.commit_write(root, e, entry_text("e").encode("utf-8"),
+                                       created=True, audit=boom_after_write)
+        assert out.kind == "audit_failed" and out.code == 1, out
+        assert out.findings and out.findings[0][0] == "audit", out
+        assert not e.exists(), "写后审计抛异常还把卡留在磁盘"
+
+
+def check_commit_write_refuses_to_clobber_third_party():
+    """#77：审计窗口里第三方改过文件 → 不覆盖，报 rollback_conflict（退出码 3）。"""
+    from store import write as store_write
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        (root / "entries").mkdir(parents=True)
+        a = root / "entries" / "a.md"
+        a.write_bytes(entry_text("a").encode("utf-8"))
+        calls = {"n": 0}
+
+        def audit_tamper(_r):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return []
+            a.write_bytes(b"third-party")  # 审计窗口里有人改了
+            return [_red("CA999", "entries/a.md", "红")]
+
+        out = store_write.commit_write(
+            root, a, entry_text("a", extra="x-z: 1\n").encode("utf-8"),
+            created=False, audit=audit_tamper)
+        assert out.kind == "rollback_conflict" and out.code == 3, out
+        assert out.conflict_path == a, out
+        assert a.read_bytes() == b"third-party", "覆盖了第三方的更新"
+
+
+def check_commit_write_rolls_back_only_its_own_file():
+    """#77：两个写事务交错，红的那笔只删自己写的文件。"""
+    from store import write as store_write
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        (root / "entries").mkdir(parents=True)
+        good_path = root / "entries" / "good.md"
+        bad_path = root / "entries" / "bad.md"
+
+        def audit(_r):
+            return ([_red("CA999", "entries/bad.md", "红")]
+                    if bad_path.exists() else [])
+
+        results = {}
+
+        def write(name: str, path: Path):
+            results[name] = store_write.commit_write(
+                root, path, entry_text(name).encode("utf-8"),
+                created=True, audit=audit)
+
+        t1 = threading.Thread(target=write, args=("good", good_path))
+        t2 = threading.Thread(target=write, args=("bad", bad_path))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert results["good"].kind == "ok", results["good"]
+        assert results["bad"].kind == "audit_failed", results["bad"]
+        assert good_path.exists(), "好的那笔被误删"
+        assert not bad_path.exists(), "红的那笔没删"
+
+
 CHECKS = (
     ("规范形与旧写法等价（三种关系）", check_canonical_equals_legacy),
     ("规范形的形状错误会出现在报告里", check_shape_errors_reach_the_report),
@@ -1616,6 +1755,9 @@ CHECKS = (
      check_judgment_policies_are_explicit),
     ("§3.2 状态迁移在写路径有门（#51）", check_status_transitions_are_guarded),
     ("世界事务锁可重入/串行化，回滚删除前校验内容（#11）", check_world_transaction_is_reentrant_and_guarded),
+    ("写盘唯一入口：写前基线 + 写后审计 + 红则回滚（#77）", check_commit_write_audits_and_rolls_back),
+    ("审计窗口里第三方改过文件就不覆盖（#77）", check_commit_write_refuses_to_clobber_third_party),
+    ("并发写事务只回滚自己写的文件（#77）", check_commit_write_rolls_back_only_its_own_file),
 )
 
 
