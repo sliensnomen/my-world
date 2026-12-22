@@ -202,7 +202,7 @@ def check_tool_output_conforms_without_normalizing(problems):
             return
         if store.cmd_new(world, "location", "契约检查", "probe-entry",
                          "tester", False, None,
-                         layer_choices=canonlint.LAYERS) != 0:
+                         layer_choices=canonlint.LAYERS).code != 0:
             problems.append("cmd_new 失败，这条检查没法跑")
             return
         card = world / "entries" / "locations" / "probe-entry.md"

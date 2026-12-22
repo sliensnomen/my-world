@@ -890,7 +890,7 @@ def check_status_transitions_are_guarded():
         world = Path(td) / "w"
         assert store.cmd_init(world, exe="canonlint") == 0
         assert store.cmd_new(world, "location", "灰港", "grey-harbor",
-                             layer_choices=()) == 0
+                             layer_choices=()).code == 0
         path = world / "entries/locations/grey-harbor.md"
         before = path.read_bytes()
 
@@ -958,7 +958,7 @@ def check_broken_yaml_is_a_finding_not_a_traceback():
         assert "CA100" in out and "嵌套过深" in out, out
         # new / link 也要能给出一句话的结论，而不是崩掉（它们都要先扫全库）
         assert store.cmd_new(world, "location", "新卡", "new-card", None,
-                             layer_choices=canonlint.LAYERS) in (0, 1, 2)
+                             layer_choices=canonlint.LAYERS).code in (0, 1, 2)
 
     with tempfile.TemporaryDirectory() as td:
         world = Path(td) / "w"
@@ -1421,17 +1421,16 @@ def check_cmd_new_interactive_false_never_asks():
         real_stdin = sys.stdin
         try:
             sys.stdin = fake_stdin  # 模拟「服务器从终端启动」：isatty() 为真
-            out: dict = {}
-            rc = store.cmd_new(world, "location", "灰港新港", None,
-                               author=None, fields={},
-                               layer_choices=canonlint.LAYERS,
-                               interactive=False, out=out)
+            outcome = store.cmd_new(world, "location", "灰港新港", None,
+                                    author=None, fields={},
+                                    layer_choices=canonlint.LAYERS,
+                                    interactive=False)
         finally:
             sys.stdin = real_stdin
             write_mod._ask = old
-        assert rc == 0, f"interactive=False 建卡失败 rc={rc}"
-        assert out.get("id") == "location-1", f"自动起名不对：{out.get('id')}"
-        assert Path(out["path"]).is_file(), "建卡成功却没文件"
+        assert outcome.code == 0, f"interactive=False 建卡失败 rc={outcome.code}"
+        assert outcome.entry_id == "location-1", f"自动起名不对：{outcome.entry_id}"
+        assert Path(outcome.path).is_file(), "建卡成功却没文件"
 
 
 def _standalone_copy(tmp: Path) -> Path:
@@ -1719,6 +1718,36 @@ def check_commit_write_rolls_back_only_its_own_file():
         assert not bad_path.exists(), "红的那笔没删"
 
 
+def check_cmd_new_keeps_verify_and_rejects_both_audits():
+    """#77：cmd_new 返回 WriteOutcome；旧 verify= 语义不变；verify 与 audit 同时给就拒绝。"""
+    with tempfile.TemporaryDirectory() as td:
+        world = Path(td) / "w"
+        assert store.cmd_init(world, exe="canonlint") == 0
+
+        # verify 与 audit 同时给 → invalid，不写盘
+        out = store.cmd_new(world, "location", "灰港", "both",
+                            layer_choices=(), verify=lambda _p: [],
+                            audit=lambda _r: [])
+        assert out.kind == "invalid" and out.code == 2, out
+        assert not (world / "entries/locations/both.md").exists()
+
+        # 旧 verify 口径：非空即回滚，findings 的 rule 记成 verify
+        out = store.cmd_new(world, "location", "灰港", "legacy",
+                            layer_choices=(),
+                            verify=lambda _p: ["CA104 error x.md: 正文太短"])
+        assert out.kind == "audit_failed" and out.code == 1, out
+        assert out.findings == (("verify", "error", "entries/locations/legacy.md",
+                                 "CA104 error x.md: 正文太短"),), out
+        assert not (world / "entries/locations/legacy.md").exists()
+
+        # 不给任何审计 → 与今天一样写盘成功
+        out = store.cmd_new(world, "location", "灰港", "plain", layer_choices=())
+        assert out.kind == "ok" and out.code == 0, out
+        assert out.entry_id == "plain"
+        assert out.path == world / "entries/locations/plain.md"
+        assert out.path.exists()
+
+
 CHECKS = (
     ("规范形与旧写法等价（三种关系）", check_canonical_equals_legacy),
     ("规范形的形状错误会出现在报告里", check_shape_errors_reach_the_report),
@@ -1758,6 +1787,7 @@ CHECKS = (
     ("写盘唯一入口：写前基线 + 写后审计 + 红则回滚（#77）", check_commit_write_audits_and_rolls_back),
     ("审计窗口里第三方改过文件就不覆盖（#77）", check_commit_write_refuses_to_clobber_third_party),
     ("并发写事务只回滚自己写的文件（#77）", check_commit_write_rolls_back_only_its_own_file),
+    ("cmd_new 返回 WriteOutcome，旧 verify 口径不变（#77）", check_cmd_new_keeps_verify_and_rejects_both_audits),
 )
 
 

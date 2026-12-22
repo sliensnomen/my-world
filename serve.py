@@ -32,9 +32,7 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hmac
-import io
 import json
 import os
 import sys
@@ -523,6 +521,25 @@ class Handler(BaseHTTPRequestHandler):
                              for f in errors]})
         return self._finish(action, 200, {"ok": True, "id": entry_id, "updates": updates})
 
+    def _write_outcome(self, action: str, outcome, ok_code: int):
+        """store 的 WriteOutcome → HTTP 响应（与 CLI 退出码同一张表）。"""
+        if outcome.kind == "ok":
+            return self._finish(action, ok_code, {"ok": True, "id": outcome.entry_id})
+        if outcome.kind == "audit_failed":
+            return self._finish(action, 422, {
+                "error": outcome.message,
+                "findings": [{"rule": r, "level": l, "entry": e, "message": m}
+                             for r, l, e, m in outcome.findings]})
+        if outcome.kind == "rollback_conflict":
+            return self._finish(action, 409, {
+                "error": outcome.message,
+                "hint": f"请手工检查 {outcome.conflict_path}"})
+        if outcome.kind == "exists":
+            return self._finish(action, 409, {"error": outcome.message})
+        if outcome.kind == "not_found":
+            return self._finish(action, 404, {"error": outcome.message})
+        return self._finish(action, 400, {"error": outcome.message})
+
     def _post_card(self, event: bool, data, action: str):
         root = self.server.wgp_root
         legs = ("when", "when_sort", "by", "to", "object", "from", "result",
@@ -556,41 +573,17 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(type_, str) or not isinstance(title, str) or not type_ or not title:
                 return self._finish(action, 400, {"error": "写卡必须给字符串 type 与 title"})
             fields = {k: data[k] for k in legs + ("event_kind",) if k in data}
-        baseline = self._error_signatures()
-        out: dict = {}
-        # cmd_new 会往 stdout 打「已建卡: …」；HTTP 客户端看不到服务器屏幕，
-        # 别让它混进 serve 的日志（那是给终端用户看的）。
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = canonlint.store.cmd_new(
-                root, type_, title, entry_id,
-                author=author, fields=fields, body=card_body,
-                layer_choices=canonlint.LAYERS,
+        outcome = canonlint.store.cmd_new(
+            root, type_, title, entry_id,
+            author=author, fields=fields, body=card_body,
+            layer_choices=canonlint.LAYERS,
             # 一次 HTTP 请求没有「问用户」这回事：stdin 可能是终端，但这里必须不问，
             # 否则服务器终端挂着 `承重墙条目？[y/N]:`，浏览器那头超时。
-                interactive=False, out=out)
-        if rc == 1:
-            return self._finish(action, 409, {"error": f"id `{entry_id}` 已存在"})
-        if rc != 0:
-            return self._finish(action, 400, {"error": "参数非法（type/id 缺失或不合法）"})
-        created = [out["path"]] if out.get("path") else []
-        written = {p: p.read_bytes() for p in created}
-        _all, _idx, findings, _reports = self._audit()
-        errors = [f for f in findings if f.level == "error"
-                  and (f.rule, f.level, f.entry, f.message) not in baseline]
-        if errors:
-            # 只删这一次请求自己建的文件（写锁保证没有别人的新文件混进来），
-            # #11：只删仍是本事务写下的卡；外部改过就不删，回 409 让人工看。
-            for p in created:
-                if not canonlint.store.unlink_if_unchanged(p, written.get(p, b"")):
-                    return self._finish(action, 409, {
-                        "error": "审计不通过，但文件已被外部修改——未删除第三方更新",
-                        "hint": f"请手工检查 {p}"})
-            return self._finish(action, 422, {
-                "error": "审计不通过，已回滚",
-                "findings": [{"rule": f.rule, "level": f.level,
-                              "entry": f.entry, "message": f.message}
-                             for f in errors]})
-        return self._finish(action, 201, {"ok": True, "id": out.get("id", entry_id)})
+            interactive=False,
+            audit=canonlint.write_audit(
+                packs=getattr(self.server, "wgp_packs", ()),
+                extra_known=self.server.wgp_extra_known))
+        return self._write_outcome(action, outcome, ok_code=201)
 
     # ---- 统一世界写路径 -------------------------------------------------
 

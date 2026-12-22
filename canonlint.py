@@ -477,6 +477,33 @@ def _post_write_problems(root: Path, path: Path, packs) -> list[str]:
             for f in findings if f.level == "error" and f.entry == rel]
 
 
+def write_audit(packs=None, extra_known=frozenset(), dup_threshold: float = 0.85):
+    """写后审计回调工厂（#77）：收世界根，返回 findings 列表。
+
+    store 的 commit_write 只读 rule/level/entry/message 四个属性，不认识 Finding。
+    packs / extra_known 由调用方按自己的入口给：CLI 固定 core-ca，HTTP 跟服务器参数。
+    """
+    def audit(root: Path):
+        _all, _idx, findings, _reports = run(root, dup_threshold, [],
+                                             extra_known=extra_known,
+                                             packs=() if packs is None else packs)
+        return findings
+    return audit
+
+
+def _print_outcome(outcome) -> int:
+    """store 的 WriteOutcome → 终端输出与退出码（与 HTTP 同一张表）。"""
+    for rule, level, entry, message in outcome.findings:
+        print(f"{rule} {level} {entry}: {message}", file=sys.stderr)
+    if outcome.code == 0:
+        print(outcome.message)
+        for note in outcome.notes:
+            print(note)
+    else:
+        print(f"error: {outcome.message}", file=sys.stderr)
+    return outcome.code
+
+
 def _event_fields_from_args(a) -> dict | None:
     """把 new/event 子命令的事件与断言标志收成 fields 字典（None 表示没带任何字段）。
 
@@ -670,11 +697,12 @@ def main() -> int:
                     author=a.author, load_bearing=a.load_bearing, layer=a.layer)
                 return _print_write_result(result, "已写入 `{entry_id}`")
             packs, _ = _load_packs([])
-            return store.cmd_new(
+            outcome = store.cmd_new(
                 a.root, a.type, a.title, a.id,
                 author=a.author, load_bearing=a.load_bearing,
                 layer=a.layer, layer_choices=LAYERS, fields=fields,
-                verify=lambda path: _post_write_problems(a.root, path, packs))
+                audit=write_audit(packs=packs))
+            return _print_outcome(outcome)
         if cmd == "event":
             fields = _event_fields_from_args(a) or {}
             fields["event_kind"] = a.kind
@@ -686,11 +714,11 @@ def main() -> int:
                                       fields=fields, author=a.author)
                 return _print_write_result(result, "已写入 `{entry_id}`")
             packs, _ = _load_packs([])
-            return store.cmd_new(
+            outcome = store.cmd_new(
                 a.root, "event", title, a.id,
                 author=a.author, layer_choices=LAYERS,
-                fields=fields,
-                verify=lambda path: _post_write_problems(a.root, path, packs))
+                fields=fields, audit=write_audit(packs=packs))
+            return _print_outcome(outcome)
         if cmd == "link":
             if (a.root / "world.yaml").is_file():
                 from unified.write import link_entry

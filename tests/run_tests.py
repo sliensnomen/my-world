@@ -3874,16 +3874,15 @@ def check_auto_id_when_slug_is_empty() -> list[str]:
     with tmp:
         ids = []
         for _ in range(2):
-            out: dict = {}
-            rc = store.cmd_new(world, "location", "灰港新港", None,
-                               author="t", fields={}, layer_choices=canonlint.LAYERS,
-                               interactive=False, out=out)
-            if rc != 0:
-                problems.append(f"中文标题 + 无 id 应自动起名，实际 rc={rc}")
+            outcome = store.cmd_new(world, "location", "灰港新港", None,
+                                    author="t", fields={}, layer_choices=canonlint.LAYERS,
+                                    interactive=False)
+            if outcome.code != 0:
+                problems.append(f"中文标题 + 无 id 应自动起名，实际 rc={outcome.code}")
                 break
-            ids.append(out.get("id"))
-            if not out.get("path") or not Path(out["path"]).exists():
-                problems.append(f"自动起名没回传真实路径：{out}")
+            ids.append(outcome.entry_id)
+            if not outcome.path or not Path(outcome.path).exists():
+                problems.append(f"自动起名没回传真实路径：{outcome}")
                 break
         if ids != ["location-1", "location-2"]:
             problems.append(f"自动起名的序号不对：{ids}")

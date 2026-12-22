@@ -321,8 +321,8 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
             *, layer_choices: Sequence[str], fields: dict | None = None,
             body: str | None = None,
             interactive: bool | None = None,
-            out: dict | None = None,
-            verify: "Callable[[Path], list[str]] | None" = None) -> int:
+            verify: "Callable[[Path], list[str]] | None" = None,
+            audit=None) -> WriteOutcome:
     """建卡：生成合法 frontmatter，用户只管写正文。交互问答仅在 TTY 下启用。
 
     `fields` 是事件流水与断言字段（when/event_kind/腿/owns 等），白名单
@@ -330,7 +330,12 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
 
     `interactive` 给调用方一个明确开关（serve 的 HTTP 处理器必须传 False：进程的
     stdin 可能是终端，但一次 HTTP 请求没有「问用户」这回事，问了就是挂死）。
-    `out` 非空时带回最终 id 与实际写出的路径——自动起名之后调用方才知道 id。"""
+
+    写盘走 `commit_write`：`audit` 是注入的写后审计回调（红则回滚）；`verify` 是旧的
+    「只看新卡自身」口径，留给外部嵌入方，两者不能同时给。返回 `WriteOutcome`，最终
+    id 与实际写出的路径在 `entry_id` / `path` 上——自动起名之后调用方才知道 id。"""
+    if verify is not None and audit is not None:
+        return WriteOutcome("invalid", 2, "verify 与 audit 不能同时给")
     tty = sys.stdin.isatty() if interactive is None else bool(interactive)
 
     def ask(prompt: str, default: str = "") -> str:
@@ -340,14 +345,14 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
         type_ = ask(f"类型 {sorted(TYPE_DIRS)}: ")
 
     if type_ not in TYPE_DIRS:
-        print(f"error: type={type_!r} 非法（非交互环境请传位置参数：canonlint new <type> <title>）",
-              file=sys.stderr)
-        return 2
+        return WriteOutcome("invalid", 2,
+                            f"type={type_!r} 非法（非交互环境请传位置参数："
+                            f"canonlint new <type> <title>）")
     if title is None:
         title = ask("标题: ")
     if not title:
-        print("error: 缺少标题（非交互环境请传：canonlint new <type> <title>）", file=sys.stderr)
-        return 2
+        return WriteOutcome("invalid", 2,
+                            "缺少标题（非交互环境请传：canonlint new <type> <title>）")
 
     _, index, _ = collect(root)
     if entry_id is None:
@@ -355,12 +360,13 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
         entry_id = ask(f"id（小写字母/数字/连字符）{f'[{guess}]' if guess else ''}: ",
                        guess)
     if not entry_id or not ID_RE.match(entry_id):
-        print(f"error: id={entry_id!r} 非法或缺失（中文标题请用 --id 指定）", file=sys.stderr)
-        return 2
+        return WriteOutcome("invalid", 2,
+                            f"id={entry_id!r} 非法或缺失（中文标题请用 --id 指定）")
 
     if entry_id in index:
-        print(f"error: id `{entry_id}` 已存在（{index[entry_id].rel}）", file=sys.stderr)
-        return 1
+        return WriteOutcome("exists", 1,
+                            f"id `{entry_id}` 已存在（{index[entry_id].rel}）",
+                            entry_id=entry_id)
 
     if tty and not load_bearing:
         load_bearing = ask("承重墙条目？[y/N]: ").lower() == "y"
@@ -369,8 +375,8 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
     if load_bearing and layer is None and layer_choices:
         layer = ask(f"层级 {list(layer_choices)}: ")
     if load_bearing and layer not in layer_choices:
-        print(f"error: 承重墙条目必须给 layer（{list(layer_choices)}）", file=sys.stderr)
-        return 2
+        return WriteOutcome("invalid", 2,
+                            f"承重墙条目必须给 layer（{list(layer_choices)}）")
 
     # 用 YAML 序列化，不用字符串拼接：标题里的 `#` 之后会被无声吃掉、冒号会直接产出
     # 一张坏卡（`title: 灰港：北方` 就是非法 YAML）。yaml 会自己把这类值加引号。
@@ -388,9 +394,9 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
         allowed = set(EVENT_FIELDS) | {"owns"}
         unknown = sorted(set(fields) - allowed)
         if unknown:
-            print(f"error: 不认识的字段 {unknown}（事件/断言字段只有 {sorted(allowed)}）",
-                  file=sys.stderr)
-            return 2
+            return WriteOutcome("invalid", 2,
+                                f"不认识的字段 {unknown}（事件/断言字段只有 "
+                                f"{sorted(allowed)}）")
         meta.update(fields)
     meta.update({"canon_refs": [], "conflicts_with": [], "depends_on": [],
                  "superseded_by": None, "ai_assisted": False})
@@ -404,37 +410,36 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
     # `lexists` 而不是 `exists`：悬空的符号链接 also counts——顺着它写会把卡建到世界外。
     if os.path.lexists(path):
         if path.is_symlink() and not path.exists():
-            print(f"error: {path.relative_to(root)} 是一个**悬空的符号链接**，"
-                  f"顺着它写会把卡建到世界外面去；请先删掉这个链接", file=sys.stderr)
-            return 1
-        print(f"error: {path.relative_to(root)} 已存在，拒绝覆盖"
-              f"（若那是同一条目请换 id，或先确认它该不该留）", file=sys.stderr)
-        return 1
-    try:
-        text_body = body.strip() if isinstance(body, str) and body.strip() else "（正文 200 字起步）"
-        path.write_text(f"---\n{fm}---\n\n{text_body}\n", encoding="utf-8")
-    except OSError as e:
-        print(f"error: 建卡失败：{e}", file=sys.stderr)
-        return 2
-    if verify is not None:
-        # 写后自检：与 HTTP 写端点同纪律——红则不落盘（issue #52）。
+            return WriteOutcome("exists", 1,
+                                f"{path.relative_to(root)} 是一个**悬空的符号链接**，"
+                                f"顺着它写会把卡建到世界外面去；请先删掉这个链接",
+                                entry_id=entry_id, path=path)
+        return WriteOutcome("exists", 1,
+                            f"{path.relative_to(root)} 已存在，拒绝覆盖"
+                            f"（若那是同一条目请换 id，或先确认它该不该留）",
+                            entry_id=entry_id, path=path)
+
+    text_body = body.strip() if isinstance(body, str) and body.strip() else "（正文 200 字起步）"
+    outcome = commit_write(root, path, f"---\n{fm}---\n\n{text_body}\n".encode("utf-8"),
+                           created=True, audit=audit, entry_id=entry_id)
+    if outcome.kind != "ok":
+        return outcome
+    if verify is not None:  # 兼容旧口径：只看新卡自身，不取基线
         problems = verify(path)
         if problems:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            print("error: 写后审计不通过，已回滚", file=sys.stderr)
-            for line in problems:
-                print(f"  {line}", file=sys.stderr)
-            return 1
-    print(f"已建卡: {path.relative_to(root)}（draft）")
-    if out is not None:
-        out["id"] = entry_id
-        out["path"] = path
-    if load_bearing:
-        print(f"提示: 用 canonlint link {entry_id} <它靠谁养> --kind fiscal 连线")
-    return 0
+            rel = path.relative_to(root).as_posix()
+            findings = tuple(("verify", "error", rel, line) for line in problems)
+            if not unlink_if_unchanged(path, path.read_bytes()):
+                return WriteOutcome("rollback_conflict", 3,
+                                    "写后自检不通过，但文件已被外部修改——未删除第三方更新",
+                                    findings=findings, entry_id=entry_id, path=path,
+                                    conflict_path=path)
+            return WriteOutcome("audit_failed", 1, "写后审计不通过，已回滚",
+                                findings=findings, entry_id=entry_id, path=path)
+    notes = ((f"提示: 用 canonlint link {entry_id} <它靠谁养> --kind fiscal 连线",)
+             if load_bearing else ())
+    return WriteOutcome("ok", 0, f"已建卡: {path.relative_to(root)}（draft）",
+                        notes=notes, entry_id=entry_id, path=path)
 
 
 # ---- 连线：结构级最小改动 ----------------------------------------------------
