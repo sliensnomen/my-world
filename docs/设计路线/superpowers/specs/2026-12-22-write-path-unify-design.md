@@ -65,10 +65,11 @@ def commit_write(root: Path, path: Path, data: bytes, *,
 
 | 字段 | 含义 |
 |---|---|
-| `kind` | 情形：`ok`（成功）、`audit_failed`（审计不通过已回滚）、`invalid`（参数非法、写入失败、非法状态迁移）、`exists`（id 已存在）、`noop`（边已存在，没写盘）、`rollback_conflict`（要回滚但文件已被外部改过，没覆盖） |
+| `kind` | 情形：`ok`（成功）、`noop`（边已存在，没写盘）、`audit_failed`（审计不通过已回滚）、`invalid`（参数非法、写入失败、非法状态迁移）、`exists`（id 已存在）、`not_found`（条目不存在）、`rollback_conflict`（要回滚但文件已被外部改过，没覆盖） |
 | `code` | CLI 退出码 |
-| `message` | 一句人读的话 |
+| `message` | 一句人读的话（成功时就是原来那句「已建卡: …」「已连线: …」） |
 | `findings` | 本次写入新增的 error，结构化四元组 |
+| `notes` | 成功时的补充提示（整块重排、承重墙连线建议），一行一条 |
 | `entry_id` | 条目 id（`cmd_new` 自动起名后才知道的 id 从这里取） |
 | `path` | 写下的文件路径 |
 | `conflict_path` | 回滚冲突时涉及的文件 |
@@ -89,6 +90,7 @@ def commit_write(root: Path, path: Path, data: bytes, *,
 | 审计不通过、已回滚 | 1 | 422 |
 | 参数非法、写入失败、非法状态迁移 | 2 | 400 |
 | id 已存在 | 1 | 409 |
+| 条目不存在 | 1 | 404 |
 | 边已存在（不写盘、不审） | 0 | — |
 | 回滚冲突（文件被外部改过） | 3 | 409 |
 
