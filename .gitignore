@@ -4,3 +4,10 @@ __pycache__/
 # 仓库主本地的代理规矩，明确不入库；tests/test_docs.py 的 LOCAL_ONLY_DOCS 与 docs/README.md 同步排除
 AGENTS.md
 .review-scratch/
+# 项目级 agent 技能正文由 npx skills 生成，本机可用即可；来源与哈希锁在 skills-lock.json
+.agents/skills/
+# 桌面壳生成物（便携运行时与 Rust 编译产物）
+desktop/runtime/
+desktop/target/
+desktop/.cache/
+desktop/gen/

@@ -310,6 +310,7 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
             entry_id: str | None, author: str | None = None,
             load_bearing: bool = False, layer: str | None = None,
             *, layer_choices: Sequence[str], fields: dict | None = None,
+            body: str | None = None,
             interactive: bool | None = None,
             out: dict | None = None,
             verify: "Callable[[Path], list[str]] | None" = None) -> int:
@@ -401,7 +402,8 @@ def cmd_new(root: Path, type_: str | None, title: str | None,
               f"（若那是同一条目请换 id，或先确认它该不该留）", file=sys.stderr)
         return 1
     try:
-        path.write_text(f"---\n{fm}---\n\n（正文 200 字起步）\n", encoding="utf-8")
+        text_body = body.strip() if isinstance(body, str) and body.strip() else "（正文 200 字起步）"
+        path.write_text(f"---\n{fm}---\n\n{text_body}\n", encoding="utf-8")
     except OSError as e:
         print(f"error: 建卡失败：{e}", file=sys.stderr)
         return 2

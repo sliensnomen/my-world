@@ -37,9 +37,11 @@ def check_ca402(e: Entry, rel: str, add, index, ref_id: str, target: Entry) -> N
         return
     if target.status == "archived":
         add("error", f"canon_refs 目标 `{ref_id}` 已 archived，"
-            f"请迁移至其承接条目 `{_valid_successor(target, index)}`")
+            f"请迁移至其承接条目 `{_valid_successor(target, index)}`",
+            subject=target.id)
     else:
-        add("error", f"canon_refs 目标 `{ref_id}` 状态为 {target.status}，须为 canon")
+        add("error", f"canon_refs 目标 `{ref_id}` 状态为 {target.status}，须为 canon",
+            subject=target.id)
 
 
 def check_ca404(e: Entry, rel: str, add, ref_id: str, target: Entry,
@@ -113,7 +115,8 @@ def check_ca405(world: dict, emit) -> None:
             why = f"`superseded_by` 指向不存在的条目 `{successor}`"
         why += "（没有可迁移的承接条目）"
         emit("error", e.rel,
-             f"archived 条目仍被 canon_refs 引用，但{why}——降级处置不完整")
+             f"archived 条目仍被 canon_refs 引用，但{why}——降级处置不完整",
+             subject=e.id)
 
 
 def check_ca718(world: dict, emit) -> None:

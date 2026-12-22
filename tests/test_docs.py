@@ -70,6 +70,8 @@ ECON_SRC = (ROOT / "econ.py", ROOT / "judges" / "econ_pack.py")
 CL_SRC = (ROOT / "classlint/classlint.py",
           *sorted((ROOT / "judges" / "cl").glob("*.py")),
           *sorted((ROOT / "judges" / "pe").glob("*.py")))
+REPORT_SRC = (ROOT / "judges/coverage.py",
+              *sorted((ROOT / "unified").glob("*.py")))
 WORKFLOW = ROOT / ".github/workflows/canonlint.yml"
 
 DOCUMENT_CATEGORIES = {"权威契约", "使用参考", "设计路线", "评审过程", "案例与对外", "授权与治理"}
@@ -419,7 +421,7 @@ def check_code_identifiers_exist():
     （`superseded_by` / `check_chain`）。散文词、外来格式字段在豁免表里写清理由。
     """
     code = "".join(p.read_text(encoding="utf-8")
-                   for p in (*CORE_SRC, *ECON_SRC, *CL_SRC, WORKFLOW,
+                   for p in (*CORE_SRC, *ECON_SRC, *CL_SRC, *REPORT_SRC, WORKFLOW,
                              *sorted((ROOT / "tests").glob("*.py")),
                              *sorted((ROOT / "classlint" / "tests").glob("*.py"))))
     known = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", code))

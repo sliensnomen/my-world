@@ -1,0 +1,8 @@
+{
+  "identifier": "world",
+  "description": "世界窗口只加载本机 serve.py 的网页：不需要原生对话框",
+  "windows": ["world", "world-*"],
+  "permissions": [
+    "core:default"
+  ]
+}

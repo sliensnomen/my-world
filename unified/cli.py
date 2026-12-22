@@ -28,6 +28,9 @@ def _finding_dict(finding) -> dict:
 
 
 def _run_unified_check(root: Path, args) -> int:
+    if not 0.0 < args.dup_threshold <= 1.0:
+        return _error(
+            f"--dup-threshold 必须在 (0, 1] 内，收到 {args.dup_threshold}")
     if args.pack:
         config = load_world_config(root)
         missing = sorted(set(args.pack) - set(config.packs))
@@ -39,7 +42,8 @@ def _run_unified_check(root: Path, args) -> int:
     from classlint import classlint as class_engine
     from judges.coverage import analyze_coverage, render_coverage
 
-    coverage = (analyze_coverage(result.views, result.packs, result.disabled)
+    coverage = (analyze_coverage(result.views, result.packs, result.disabled,
+                                 root=result.views.root)
                 if args.coverage else None)
     errors = [finding for finding in result.findings if finding.level == "error"]
     warnings = [finding for finding in result.findings if finding.level == "warning"]
@@ -185,7 +189,9 @@ def _coverage(args) -> int:
         registry = select_packs("world", config.packs)
         pe = next(pack for pack in registry.selected if pack.name == "pe")
         disabled = disabled_rules(config, {rule.id for rule in pe.rules})
-        report = analyze_coverage(_unified_views(root), registry.selected, disabled)
+        views = _unified_views(root)
+        report = analyze_coverage(views, registry.selected, disabled,
+                                  root=views.root)
     except (ConfigError, ContractError, RegistryError) as exc:
         return _error(exc)
     if args.json:

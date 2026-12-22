@@ -86,7 +86,8 @@ PACK = Pack(
              levels=frozenset({"error"}), order=401),
         Rule(id="CA402", pack="core-ca", scope="entry", entry_domain="all_entries",
              check=refs.check_ca402, default_level="error",
-             levels=frozenset({"error"}), order=402),
+             levels=frozenset({"error"}), order=402,
+             suppresses=frozenset({"CA405"})),
         Rule(id="CA403", pack="core-ca", scope="world", entry_domain="",
              check=refs.check_ca403, default_level="warning",
              levels=frozenset({"warning"}), order=403),
@@ -95,7 +96,8 @@ PACK = Pack(
              levels=frozenset({"error"}), order=404),
         Rule(id="CA405", pack="core-ca", scope="world", entry_domain="",
              check=refs.check_ca405, default_level="error",
-             levels=frozenset({"error"}), order=405),
+             levels=frozenset({"error"}), order=405,
+             suppressed_by=frozenset({"CA402"})),
         Rule(id="CA715", pack="core-ca", scope="world", entry_domain="",
              check=refs.check_ca715, default_level="warning",
              levels=frozenset({"warning"}), order=715),
@@ -146,7 +148,9 @@ PACK = Pack(
              levels=frozenset({"error", "warning"}), order=704),
         Rule(id="CA705", pack="core-ca", scope="world", entry_domain="",
              check=ca_ledger.check_ca705, default_level="warning",
-             levels=frozenset({"warning"}), order=705),
+             levels=frozenset({"warning"}), order=705,
+             # 只压 CA708 的 `by` 腿；object/from/to 腿仍归 CA708。
+             suppresses=frozenset({"CA708"})),
         Rule(id="CA706", pack="core-ca", scope="entry", entry_domain="all_entries",
              check=events.check_ca706, default_level="warning",
              levels=frozenset({"warning"}), order=706),
@@ -155,7 +159,8 @@ PACK = Pack(
              levels=frozenset({"warning"}), order=707),
         Rule(id="CA708", pack="core-ca", scope="world", entry_domain="",
              check=ca_ledger.check_ca708, default_level="warning",
-             levels=frozenset({"warning"}), order=708),
+             levels=frozenset({"warning"}), order=708,
+             suppressed_by=frozenset({"CA705"})),
         Rule(id="CA709", pack="core-ca", scope="world", entry_domain="",
              check=ca_ledger.check_ca709, default_level="error",
              levels=frozenset({"error", "warning"}), order=709),
@@ -191,11 +196,11 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
     world = {"all_entries": all_entries, "index": index, "issues": issues}
     dispatched: set[str] = set()
 
-    def adapted_emit(rule: Rule, level, rel, message):
+    def adapted_emit(rule: Rule, level, rel, message, subject=None):
         actual_level = rule.default_level if level is None else level
         if actual_level not in rule.levels:
             raise RegistryError(f"规则 {rule.id} 发出未登记级别: {actual_level!r}")
-        emit(rule.id, actual_level, rel, message)
+        emit(rule.id, actual_level, rel, message, subject)
 
     def run_entry(rule_id, entry, **kwargs):
         rule = rules[rule_id]
@@ -203,8 +208,8 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
             raise RegistryError(f"core-ca 不能在条目日程调度规则 {rule.id}")
         dispatched.add(rule.id)
 
-        def add(level, message):
-            adapted_emit(rule, level, entry.rel, message)
+        def add(level, message, subject=None):
+            adapted_emit(rule, level, entry.rel, message, subject)
 
         try:
             return rule.check(entry, entry.rel, add, **kwargs)
@@ -223,7 +228,9 @@ def apply_core_ca(pack: Pack, all_entries, index, issues, known_fields, emit,
         context = dict(world)
         context.update(kwargs)
         return rule.check(
-            context, lambda level, rel, message: adapted_emit(rule, level, rel, message))
+            context,
+            lambda level, rel, message, subject=None:
+                adapted_emit(rule, level, rel, message, subject))
 
     run_world("CA114")
     for entry in all_entries:
@@ -292,11 +299,11 @@ def apply_core_ca_ledger(pack: Pack, index, emit) -> None:
             raise RegistryError(f"core-ca 不能在流水日程调度规则 {rule.id}")
         dispatched.add(rule.id)
 
-        def adapted_emit(level, rel, message):
+        def adapted_emit(level, rel, message, subject=None):
             actual_level = rule.default_level if level is None else level
             if actual_level not in rule.levels:
                 raise RegistryError(f"规则 {rule.id} 发出未登记级别: {actual_level!r}")
-            emit(rule.id, actual_level, rel, message)
+            emit(rule.id, actual_level, rel, message, subject)
 
         return rule.check(world, adapted_emit)
 

@@ -80,8 +80,13 @@ def event_view(e: Entry) -> EventView:
         errors.append(f"when_sort={ws!r} 必须是有限数字（可选排序键，不给就不参与时序判定）")
         ws = None
     when = meta.get("when")
-    if when is not None and not isinstance(when, str):
-        errors.append(f"when={when!r} 必须是字符串（故事内时间，自由文本）")
+    if when is not None:
+        is_number = (isinstance(when, (int, float)) and not isinstance(when, bool)
+                     and math.isfinite(when))
+        if not isinstance(when, str) and not is_number:
+            errors.append(
+                f"when={when!r} 必须是字符串或有限数字（故事内时间/纪年；"
+                "数字用于时间轴刻度，先后仍看 when_sort）")
     return EventView(meta.get("event_kind"), when, ws, legs, declared, bad_legs, errors)
 
 

@@ -43,7 +43,7 @@ def _errors(findings) -> list:
 def create_entry(root: Path, type_: str | None, title: str | None,
                  entry_id: str | None, *, fields: dict | None = None,
                  author: str | None = None, load_bearing: bool = False,
-                 layer: str | None = None) -> WriteResult:
+                 layer: str | None = None, body: str | None = None) -> WriteResult:
     """建卡：任意合法 type；CA 五类默认治理字段，其余类型只写 id/title/type。"""
     root = Path(root)
     if not isinstance(type_, str) or not ID_RE.match(type_):
@@ -85,18 +85,38 @@ def create_entry(root: Path, type_: str | None, title: str | None,
         text = ("---\n"
                 + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
                 + "---\n")
+        if isinstance(body, str) and body.strip():
+            text += "\n" + body.strip() + "\n"
+        else:
+            # 与旧格式建卡一致：不传正文就留占位提示
+            text += "\n（正文 200 字起步）\n"
 
+        written = text.encode("utf-8")
+        created = False
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "x", encoding="utf-8", newline="") as handle:
+                created = True
                 handle.write(text)
         except FileExistsError:
             return WriteResult(1, entry_id, [], f"{rel} 已存在，拒绝覆盖")
         except OSError as exc:
+            if created:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
             return WriteResult(2, entry_id, [], f"建卡失败：{exc}")
 
-        written = text.encode("utf-8")
-        after = run_unified(root)
+        try:
+            after = run_unified(root)
+        except BaseException:
+            if store_write.unlink_if_unchanged(path, written):
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
+            raise
         new = _new_findings(baseline.findings, after.findings)
         if _errors(new):
             if not store_write.unlink_if_unchanged(path, written):
@@ -195,7 +215,11 @@ def link_entry(root: Path, src: str, dst: str, kind: str,
         except OSError as exc:
             return WriteResult(2, src, [], f"写入失败：{exc}")
 
-        after = run_unified(root)
+        try:
+            after = run_unified(root)
+        except BaseException:
+            store_write.restore_if_unchanged(entry.path, written, old)
+            raise
         new = _new_findings(baseline.findings, after.findings)
         if _errors(new):
             if not store_write.restore_if_unchanged(entry.path, written, old):
@@ -208,10 +232,15 @@ def link_entry(root: Path, src: str, dst: str, kind: str,
 
 def update_entry(root: Path, entry_id: str, updates: dict,
                  confirm_legs: bool = False) -> WriteResult:
-    """标量字段走 store.set_fields；事件腿字段必须显式 confirm_legs。"""
+    """标量字段走 store.set_fields；事件腿字段必须显式 confirm_legs；body 改 frontmatter 之后的正文。"""
     root = Path(root)
     if "id" in updates and updates["id"] != entry_id:
         return WriteResult(2, entry_id, [], "id 不可改（身份由文件名与索引共同固定）")
+    updates = dict(updates)
+    body_given = "body" in updates
+    new_body = updates.pop("body") if body_given else None
+    if body_given and new_body is not None and not isinstance(new_body, str):
+        return WriteResult(2, entry_id, [], "body 必须是字符串")
     legs = sorted(set(updates) & set(EVENT_FIELDS))
     if legs and not confirm_legs:
         return WriteResult(2, entry_id, [], "legs_confirmation_required")
@@ -222,25 +251,44 @@ def update_entry(root: Path, entry_id: str, updates: dict,
             return WriteResult(1, entry_id, [], f"条目 `{entry_id}` 不存在")
         baseline = run_unified(root)
         old = entry.path.read_bytes()
-        scalar = all(value is None or isinstance(value, (str, bool, int, float))
-                     for value in updates.values())
-        if scalar:
-            code, message = store_write.set_fields(root, entry_id, updates)
-            if code:
-                return WriteResult(code, entry_id, [], message)
-        else:
-            written, problem = _replace_fields(root, entry, updates)
-            if problem is not None:
-                return WriteResult(2, entry_id, [], problem)
-            if not written:
-                return WriteResult(0, entry_id, [])
+        if updates:
+            scalar = all(value is None or isinstance(value, (str, bool, int, float))
+                         for value in updates.values())
+            if scalar:
+                code, message = store_write.set_fields(root, entry_id, updates)
+                if code:
+                    return WriteResult(code, entry_id, [], message)
+            else:
+                written, problem = _replace_fields(root, entry, updates)
+                if problem is not None:
+                    return WriteResult(2, entry_id, [], problem)
+                if written:
+                    try:
+                        store_write._atomic_write(entry.path, written.decode("utf-8"))
+                    except OSError as exc:
+                        return WriteResult(2, entry_id, [], f"写入失败：{exc}")
+        if body_given:
             try:
-                store_write._atomic_write(entry.path, written.decode("utf-8"))
+                text, bom, nl = store_write._read_file(entry.path)
+                match = FRONTMATTER_RE.match(text)
+                if match is None:
+                    return WriteResult(2, entry_id, [], "该条目没有可解析的 frontmatter，请手动编辑")
+                before_meta = parse_text(text, entry.rel).meta
+                body_text = (new_body or "").strip().replace("\r\n", "\n").replace("\n", nl)
+                candidate = text[:match.end()] + ((nl + body_text + nl) if body_text else nl)
+                parsed = parse_text(candidate, entry.rel)
+                if parsed.meta != before_meta or parsed.body.strip() != body_text:
+                    return WriteResult(2, entry_id, [], "写入自检失败（改后的内容与预期不一致），拒绝写入磁盘")
+                store_write._atomic_write(entry.path, bom + candidate)
             except OSError as exc:
                 return WriteResult(2, entry_id, [], f"写入失败：{exc}")
 
         written = entry.path.read_bytes()
-        after = run_unified(root)
+        try:
+            after = run_unified(root)
+        except BaseException:
+            store_write.restore_if_unchanged(entry.path, written, old)
+            raise
         new = _new_findings(baseline.findings, after.findings)
         if _errors(new):
             if not store_write.restore_if_unchanged(entry.path, written, old):

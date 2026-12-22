@@ -1,6 +1,7 @@
 """canonlint 的跨条目事件时序与流水对账规则。"""
 from __future__ import annotations
 
+import math
 import re
 
 import ledger as event_ledger
@@ -44,7 +45,7 @@ def _numeric_when(value) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        return float(value) if math.isfinite(value) else None
     if isinstance(value, str):
         text = value.strip()
         if re.fullmatch(r"-?\d+(?:\.\d+)?", text):
@@ -276,7 +277,8 @@ def check_ca705(world: dict, emit) -> None:
             if actor in deaths and deaths[actor] < view.when_sort:
                 emit("warning", e.rel,
                      f"死人做活事：`{actor}` 在 when_sort={deaths[actor]:g} 的事件里"
-                     f"已死亡/被毁，却在更晚的本事件（when_sort={view.when_sort:g}）的 by 里")
+                     f"已死亡/被毁，却在更晚的本事件（when_sort={view.when_sort:g}）的 by 里",
+                     subject=f"{e.id or e.rel}:by")
 
 
 def check_ca707(world: dict, emit) -> None:
@@ -326,12 +328,14 @@ def check_ca708(world: dict, emit) -> None:
                     seen.add(obj)
                     emit("warning", e.rel,
                          f"不存在的东西在动弹：`{obj}` 在 when_sort={start:g} 才被造出来/出生/转化出来，"
-                         f"本事件却在 when_sort={view.when_sort:g} 拿它当{label}")
+                         f"本事件却在 when_sort={view.when_sort:g} 拿它当{label}",
+                         subject=f"{e.id or e.rel}:{leg}")
                 elif end is not None and view.when_sort > end:
                     seen.add(obj)
                     emit("warning", e.rel,
                          f"不存在的东西在动弹：`{obj}` 在 when_sort={end:g} 已死亡/被毁/被转化，"
-                         f"本事件却在更晚的 when_sort={view.when_sort:g} 拿它当{label}")
+                         f"本事件却在更晚的 when_sort={view.when_sort:g} 拿它当{label}",
+                         subject=f"{e.id or e.rel}:{leg}")
 
 
 def check_ca709(world: dict, emit) -> None:

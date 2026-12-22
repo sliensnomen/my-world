@@ -32,6 +32,78 @@ class RegistryError(ValueError):
     """规则包或后端配置无效。"""
 
 
+def verify_suppressions(pack: "Pack") -> None:
+    """核对规则的双报声明：目标存在、双向一致、无自指、无环。
+
+    声明描述「同一主体上不要双报」；真正消费在 :func:`apply_suppressions`。
+    这里只验证元数据，不改 Finding 的输出。
+    """
+    rules = {rule.id: rule for rule in pack.rules}
+    for rule in pack.rules:
+        for field, reverse in (("suppresses", "suppressed_by"),
+                               ("suppressed_by", "suppresses")):
+            declared = getattr(rule, field)
+            if not isinstance(declared, frozenset):
+                raise RegistryError(
+                    f"规则 {rule.id} 的 {field} 必须是 frozenset[str]")
+            if not all(isinstance(other, str) for other in declared):
+                raise RegistryError(
+                    f"规则 {rule.id} 的 {field} 含非字符串项: {declared!r}")
+            for other_id in declared:
+                if other_id == rule.id:
+                    raise RegistryError(
+                        f"规则 {rule.id} 的 {field} 不能自指")
+                other = rules.get(other_id)
+                if other is None:
+                    raise RegistryError(
+                        f"规则 {rule.id} 的 {field} 指向未登记规则 {other_id!r}")
+                if rule.id not in getattr(other, reverse):
+                    raise RegistryError(
+                        f"规则 {rule.id} 声明 {field} {other_id!r}，"
+                        f"但 {other_id!r} 的 {reverse} 没有反向登记 {rule.id!r}")
+
+    graph = {rule.id: rule.suppresses for rule in pack.rules}
+    color: dict[str, int] = {rule_id: 0 for rule_id in graph}
+
+    def visit(node: str, path: list[str]) -> None:
+        color[node] = 1
+        for nxt in sorted(graph.get(node, ())):
+            if color.get(nxt) == 1:
+                start = path.index(nxt) if nxt in path else 0
+                cycle = " → ".join(path[start:] + [nxt])
+                raise RegistryError(f"规则双报声明存在环: {cycle}")
+            if color.get(nxt, 0) == 0:
+                visit(nxt, path + [nxt])
+        color[node] = 2
+
+    for rule_id in sorted(graph):
+        if color[rule_id] == 0:
+            visit(rule_id, [rule_id])
+
+
+def apply_suppressions(findings, pack: "Pack") -> None:
+    """消费双报声明：同一 ``subject`` 上，被压规则让位给已报的压制规则。
+
+    只按 ``(rule, subject)`` 匹配，不做全局规则压制。没有 subject 的 Finding
+    保持原样；这样 CA402 的 target、CA405 的 archived 条目、CA705/CA708 的
+    同一事件 ``by`` 腿才能各自对齐，不误伤别的条目或别的腿。
+    """
+    rules = {rule.id: rule for rule in pack.rules}
+    emitted = {(f.rule, f.subject) for f in findings if f.subject is not None}
+    kept = []
+    for finding in findings:
+        suppressed = False
+        rule = rules.get(finding.rule)
+        if rule is not None and finding.subject is not None:
+            for other in rule.suppressed_by:
+                if (other, finding.subject) in emitted:
+                    suppressed = True
+                    break
+        if not suppressed:
+            kept.append(finding)
+    findings[:] = kept
+
+
 class PackImportError(RegistryError):
     """规则包模块导入失败，保留包名供调用方映射既有错误。"""
 
@@ -123,6 +195,7 @@ def _validate_pack(pack: Pack) -> None:
             raise RegistryError(f"Pack {pack.name!r} 存在重复 order: {rule.order}")
         orders.add(rule.order)
         _validate_rule(rule)
+    verify_suppressions(pack)
 
 
 def _validate_rule(rule: Rule) -> None:

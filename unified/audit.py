@@ -34,8 +34,8 @@ def run_unified(root: Path, dup_threshold: float = 0.85,
     registry = select_packs("world", config.packs)
     findings: list[canonlint.Finding] = []
 
-    def emit(rule, level, rel, message):
-        findings.append(canonlint.Finding(rule, level, rel, message))
+    def emit(rule, level, rel, message, subject=None):
+        findings.append(canonlint.Finding(rule, level, rel, message, subject))
 
     core_ca = next(pack for pack in registry.selected if pack.name == "core-ca")
     known_fields = KNOWN_FIELDS | registry.input_fields | registry.ca106_fields
@@ -44,6 +44,7 @@ def run_unified(root: Path, dup_threshold: float = 0.85,
         known_fields, emit, dup_threshold=dup_threshold,
         governed=is_governed, unified=True,
     )
+    canonlint.apply_suppressions(findings, core_ca)
 
     core_cl = next(pack for pack in registry.selected if pack.name == "core-cl")
     apply_unified_cl(core_cl, views, emit, is_governed)

@@ -3409,6 +3409,39 @@ def check_when_and_when_sort_must_agree() -> list[str]:
     return problems
 
 
+def check_numeric_when_is_legal_but_bool_is_not() -> list[str]:
+    """时间轴：when 可以是有限数字（纪年/刻度）；bool 仍不是数字。"""
+    problems = []
+    base = {
+        "obj": _card("obj", body=_issue38_body("obj")).replace(
+            "type: location", "type: item"),
+        "ev": _card("ev", (
+            "when: 12.5\nevent_kind: create\nwhen_sort: 12.5\nobject:\n  - obj\n"
+        ), body=_issue38_body("ev")).replace("type: location", "type: event"),
+    }
+    tmp, world = _temp_world("canonlint-when-number-", base)
+    with tmp:
+        code, out, _err = _judge(world)
+    if "[CA109]" in out:
+        problems.append(f"数字 when 应合法，却报了 CA109：\n{out}")
+    if code != 0:
+        problems.append(f"数字 when 的世界应 exit 0，实际 {code}：\n{out}")
+
+    bad = {
+        "obj": _card("obj", body=_issue38_body("obj")).replace(
+            "type: location", "type: item"),
+        "ev": _card("ev", (
+            "when: true\nevent_kind: create\nwhen_sort: 1\nobject:\n  - obj\n"
+        ), body=_issue38_body("ev")).replace("type: location", "type: event"),
+    }
+    tmp, world = _temp_world("canonlint-when-bool-", bad)
+    with tmp:
+        _code, out, _err = _judge(world)
+    if "[CA109]" not in out:
+        problems.append(f"bool when 仍应报 CA109：\n{out}")
+    return problems
+
+
 def check_ca703_creation_exemption_is_first_transfer_only() -> list[str]:
     """#42：create/birth 只豁免第一笔转手；之后 from 必须命中持有证据。"""
     problems = []
@@ -3903,10 +3936,12 @@ def check_registry_loading_matrix() -> list[str]:
 
     def make_rule(rule_id="CA601", pack="p", scope="entry",
                   entry_domain="index_parseable", default_level="error",
-                  levels=frozenset({"error"}), order=1):
+                  levels=frozenset({"error"}), order=1,
+                  suppresses=frozenset(), suppressed_by=frozenset()):
         return Rule(id=rule_id, pack=pack, scope=scope, entry_domain=entry_domain,
                     check=noop, default_level=default_level,
-                    levels=levels, order=order)
+                    levels=levels, order=order,
+                    suppresses=suppresses, suppressed_by=suppressed_by)
 
     def make_pack(name="p", fields=frozenset(), rules=None):
         if rules is None:
@@ -3985,6 +4020,41 @@ def check_registry_loading_matrix() -> list[str]:
         actual = Registry({pack.name: pack}, (pack,)).selected[0].rules[0].levels
         if actual != levels:
             problems.append(f"{rule_id} 的 levels 应保留 {{error, info}}，实际 {actual}")
+
+    def pair_pack(*, a_suppresses=(), a_suppressed_by=(),
+                  b_suppresses=(), b_suppressed_by=()):
+        a = make_rule(rule_id="CA601", pack="p", order=1,
+                      suppresses=frozenset(a_suppresses),
+                      suppressed_by=frozenset(a_suppressed_by))
+        b = make_rule(rule_id="CA602", pack="p", order=2,
+                      suppresses=frozenset(b_suppresses),
+                      suppressed_by=frozenset(b_suppressed_by))
+        return make_pack(rules=(a, b))
+
+    symmetric = pair_pack(
+        a_suppresses=("CA602",), b_suppressed_by=("CA601",))
+    try:
+        Registry({symmetric.name: symmetric}, (symmetric,))
+    except Exception as e:
+        problems.append(f"对称双报声明应被接受，实际 {type(e).__name__}: {e}")
+
+    for label, pack in (
+        ("单边声明", pair_pack(a_suppresses=("CA602",))),
+        ("自指", pair_pack(a_suppresses=("CA601",),
+                           a_suppressed_by=("CA601",))),
+        ("未知目标", pair_pack(a_suppresses=("CA999",))),
+        ("环", pair_pack(
+            a_suppresses=("CA602",), a_suppressed_by=("CA602",),
+            b_suppresses=("CA601",), b_suppressed_by=("CA601",))),
+    ):
+        try:
+            Registry({pack.name: pack}, (pack,))
+        except RegistryError:
+            continue
+        except Exception as e:
+            problems.append(f"{label}：应抛 RegistryError，实际 {type(e).__name__}: {e}")
+        else:
+            problems.append(f"{label}：应被拒绝，实际被接受")
 
     with tempfile.TemporaryDirectory(prefix="canonlint-broken-econ-") as tmp:
         broken_tool = Path(tmp) / "canonlint.py"
@@ -4102,6 +4172,119 @@ def check_registry_core_ca_pack() -> list[str]:
         problems.append("world-econ 在 --pack econ 下应发出 CA601/602")
     elif doubled != single * 2:
         problems.append("重复 --pack econ 的 CA601/602 应原样执行两次")
+
+    # 双报关系必须写进元数据，而不是只躺在散文里；verify_suppressions 已在对账
+    # 目标存在/双向/无自指/无环，这里钉住两对既有分工。
+    for rule_id, other in (("CA402", "CA405"), ("CA705", "CA708")):
+        if other not in actual[rule_id].suppresses:
+            problems.append(f"{rule_id} 应声明 suppresses {other}")
+        if rule_id not in actual[other].suppressed_by:
+            problems.append(f"{other} 应声明 suppressed_by {rule_id}")
+    return problems
+
+
+def check_double_report_pairs_are_exclusive() -> list[str]:
+    """CA402/CA405 与 CA705/CA708 的既有分工：同一问题只报一条。"""
+    problems = []
+
+    def judge(cards, prefix):
+        tmp, world = _temp_world(prefix, cards)
+        with tmp:
+            _rc, out, err = _judge(world)
+        if err:
+            problems.append(f"{prefix} 把 traceback 写到了 stderr：\n{err}")
+        return out
+
+    def hit(out, rule, entry):
+        return any(f"[{rule}]" in line and entry in line for line in out.splitlines())
+
+    # 无有效承接者：CA405 报在 archived 条目侧，CA402 必须让位
+    cards = {
+        "old": _card("old", status="archived", body="old 正文" * 80),
+        "ref": _card("ref", template_relations=False,
+                     body="ref 正文" * 80,
+                     extra="canon_refs:\n  - old\n"),
+    }
+    out = judge(cards, "canonlint-double-ca405-")
+    if not hit(out, "CA405", "old.md"):
+        problems.append(f"archived 无承接者应报 CA405：\n{out}")
+    if hit(out, "CA402", "ref.md"):
+        problems.append(f"CA405 已报的 archived 引用，CA402 不该双报：\n{out}")
+
+    # 有有效承接者：CA402 报在引用方，CA405 必须让位
+    cards = {
+        "new": _card("new", body="new 正文" * 80),
+        "old": _card("old", status="archived", body="old 正文" * 80,
+                     extra="superseded_by: new\n"),
+        "ref": _card("ref", template_relations=False,
+                     body="ref 正文" * 80,
+                     extra="canon_refs:\n  - old\n"),
+    }
+    out = judge(cards, "canonlint-double-ca402-")
+    if not hit(out, "CA402", "ref.md"):
+        problems.append(f"archived 有承接者应报 CA402：\n{out}")
+    if hit(out, "CA405", "old.md"):
+        problems.append(f"CA402 已报的 archived 引用，CA405 不该双报：\n{out}")
+
+    # 死后 by 腿：CA705 报，CA708 只让出这条腿，不再报同一件事
+    cards = {
+        "killer": _card("killer", body="killer 正文" * 80),
+        "hero": _card("hero", body="hero 正文" * 80),
+        "gem": _card("gem", body="gem 正文" * 80),
+        "ev-death": _card("ev-death", (
+            "when: 元年\nevent_kind: death\nwhen_sort: 1\nobject:\n  - killer\n"
+        )).replace("type: location", "type: event"),
+        "ev-use": _card("ev-use", (
+            "when: 二年\nevent_kind: transfer\nwhen_sort: 2\n"
+            "by:\n  - killer\nto:\n  - hero\nobject:\n  - gem\n"
+        )).replace("type: location", "type: event"),
+    }
+    out = judge(cards, "canonlint-double-ca705-")
+    if not hit(out, "CA705", "ev-use.md"):
+        problems.append(f"死后 by 应报 CA705：\n{out}")
+    if hit(out, "CA708", "ev-use.md"):
+        problems.append(f"CA705 已报的死后 by，CA708 不该双报：\n{out}")
+
+    return problems
+
+
+def check_suppression_consumes_with_subject_scope() -> list[str]:
+    """双报声明被消费时按主体配对：同主体只留一条，不同主体/不同腿不误伤。"""
+    import canonlint
+    from judges.registry import apply_suppressions, select_packs
+
+    problems = []
+    pack = next(p for p in select_packs("canonlint", ["core-ca"]).selected
+                if p.name == "core-ca")
+
+    fs = [
+        canonlint.Finding("CA402", "error", "ref.md", "压制方", "old"),
+        canonlint.Finding("CA405", "error", "old.md", "被压方", "old"),
+    ]
+    apply_suppressions(fs, pack)
+    if any(f.rule == "CA405" and f.subject == "old" for f in fs):
+        problems.append("CA402 已报同一 target，CA405 仍被保留")
+    if not any(f.rule == "CA402" and f.subject == "old" for f in fs):
+        problems.append("压制方 CA402 被误删")
+
+    fs = [
+        canonlint.Finding("CA402", "error", "ref.md", "另一个 target", "other"),
+        canonlint.Finding("CA405", "error", "old.md", "被压方", "old"),
+    ]
+    apply_suppressions(fs, pack)
+    if not any(f.rule == "CA405" and f.subject == "old" for f in fs):
+        problems.append("不同 subject 的 CA405 被跨主体误删")
+
+    fs = [
+        canonlint.Finding("CA705", "warning", "ev.md", "死人做活事", "ev:by"),
+        canonlint.Finding("CA708", "warning", "ev.md", "同一条 by 腿", "ev:by"),
+        canonlint.Finding("CA708", "warning", "ev.md", "object 腿", "ev:object"),
+    ]
+    apply_suppressions(fs, pack)
+    if any(f.rule == "CA708" and f.subject == "ev:by" for f in fs):
+        problems.append("CA705 已报 by 腿，CA708 的同一腿仍被保留")
+    if not any(f.rule == "CA708" and f.subject == "ev:object" for f in fs):
+        problems.append("CA708 的 object 腿被 by 腿压制误删")
     return problems
 
 
@@ -4232,7 +4415,7 @@ def check_entry_isolation_does_not_recurse() -> list[str]:
 
         ca_findings: list[tuple[str, str, str, str]] = []
 
-        def ca_emit(rule_id, level, rel, message):
+        def ca_emit(rule_id, level, rel, message, subject=None):
             ca_findings.append((rule_id, level, rel, message))
 
         apply_core_ca(ca_pack, ca_entries, ca_index, ca_issues, CA_KNOWN_FIELDS, ca_emit)
@@ -4657,6 +4840,8 @@ def main() -> int:
         ("issue #38 状态门禁：canon 卡引用非 canon 目标报 CA715", check_canon_card_referencing_non_canon),
         ("issue #38 x- 实验类别成环也要报 CA502", check_x_kind_cycles_are_reported),
         ("issue #38 when 与 when_sort 反向报 CA716", check_when_and_when_sort_must_agree),
+        ("时间轴：when 接受有限数字，bool 仍报 CA109",
+         check_numeric_when_is_legal_but_bool_is_not),
         ("issue #38 短正文精确重复也报 CA201", check_ca201_catches_short_exact_duplicates),
         ("issue #38 事件腿类型与事件语义对不上报 CA717", check_event_leg_types_are_checked),
         ("issue #38 承接链要落在定档且同类的条目上（CA718）", check_supersede_chain_is_checked),
@@ -4676,6 +4861,10 @@ def main() -> int:
          check_registry_caches_econ_module_but_keeps_duplicate_selection),
         ("core-ca 注册面：48 条规则登记齐全、CA504 只进 report、econ 重复执行两次",
          check_registry_core_ca_pack),
+        ("双报声明：CA402/CA405 与 CA705/CA708 只报一条",
+         check_double_report_pairs_are_exclusive),
+        ("双报声明消费：同主体只留压制方、不同腿不误伤",
+         check_suppression_consumes_with_subject_scope),
         ("econ 只遍历 index_parseable（不审被遮蔽条目）",
          check_registry_econ_skips_shadowed_entries),
         ("坏 event_kind 与空索引被隔离：不 traceback、不误报 CA503",
