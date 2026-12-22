@@ -3377,7 +3377,11 @@ def check_event_leg_types_are_checked() -> list[str]:
 
 
 def check_when_and_when_sort_must_agree() -> list[str]:
-    """#38：when 是数字时，故事时间与 when_sort 方向不能相反（CA716 warning）。"""
+    """#38：when 是数字时，故事时间与 when_sort 方向不能相反（CA716 warning）。
+
+    协议 1.38：同刻（`when_sort` 相等）没有先后（协议 1.8 / 修订第 27 条），一律不比较；
+    判语只说「when_sort 更小（严格）」，不声称事件谁排在谁前面。
+    """
     problems = []
     def world_for(when_a: str, when_b: str, ts_a: str = "1", ts_b: str = "2"):
         cards = {
@@ -3392,12 +3396,14 @@ def check_when_and_when_sort_must_agree() -> list[str]:
         }
         return _temp_world("canonlint-ca716-", cards)
     cases = [
-        ("when 反向", "5", "2", True),
-        ("when 同向", "2", "5", False),
-        ("when 是文本", "元年", "二年", False),
+        ("when 反向", "5", "2", "1", "2", True),
+        ("when 同向", "2", "5", "1", "2", False),
+        ("when 是文本", "元年", "二年", "1", "2", False),
+        ("同刻反向", "5", "2", "1", "1", False),
+        ("同刻同向", "2", "5", "1", "1", False),
     ]
-    for label, when_a, when_b, want in cases:
-        tmp, world = world_for(when_a, when_b)
+    for label, when_a, when_b, ts_a, ts_b, want in cases:
+        tmp, world = world_for(when_a, when_b, ts_a, ts_b)
         with tmp:
             p1 = subprocess.run([PY, str(TOOL), str(world)], cwd=ROOT,
                                 capture_output=True, text=True)
@@ -3406,6 +3412,10 @@ def check_when_and_when_sort_must_agree() -> list[str]:
                 problems.append(f"{label} 漏报 CA716：\n{p1.stdout}")
             if not want and hit:
                 problems.append(f"{label} 误报 CA716：\n{p1.stdout}")
+            if hit and "排在" in p1.stdout:
+                problems.append(f"{label} 判语仍在声称事件「排在」另一笔之前：\n{p1.stdout}")
+            if want and "when_sort 更小" not in p1.stdout:
+                problems.append(f"{label} 判语没写明「when_sort 更小（严格）」：\n{p1.stdout}")
     return problems
 
 

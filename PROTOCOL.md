@@ -15,7 +15,7 @@
 > 2. 代码 + 测试 —— 行为由 `tests/snapshots/` 与 `classlint/tests/` 钉死；
 > 3. 本文档 —— 规则表（§6.3，**48 条**）与代码逐条互证，其余叙述是当时的意图；与代码不一致时以代码为准。
 >
-> 版本号只有一个来源：`canonlint.py` 的 `PROTOCOL_VERSION = "1.37"`（即 JSON 输出里的 `protocol_version`）。
+> 版本号只有一个来源：`canonlint.py` 的 `PROTOCOL_VERSION = "1.38"`（即 JSON 输出里的 `protocol_version`）。
 > 契约版本只有一个来源：`world.schema.json` 的 `x-contract-version = "0.10"`（即 JSON 输出里的 `contract_version`）；修订史里提到的 `0.2` 等是当时值。
 > 标题里的 v1.0.1 是这份文档当年的修订号，不再表示“已冻结”的承诺——**先有工具，才有协议**。
 >
@@ -411,7 +411,7 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 | CA721 | warning | 实体卡未被任何事件引用（1.4 事件优先）：引用口径只数事件五腿（`by`/`to`/`object`/`from`/`result`）与事件卡 `canon_refs`（规范形同判），实体间关系与正文 mention 不计。archived 实体卡豁免；事件卡自身不查；没有 `type: event` 卡的世界整体沉默；draft 照报 |
 | CA718 | error | 承接链不成立：承接者未定档（draft/archived）、类型与原条目不同、或 `superseded_by` 互相承接成环——降级处置没有终点 |
 | CA717 | error | 事件腿指向的实体类型与事件语义不符（`by` 只收 character/faction；`join` 的 to 只收 faction；`move` 的 to/from 只收 location；`birth` 的 object 只收 character；`destroy` 的 object 只收 item/location 等）——不是所有 id 都能当所有腿 |
-| CA716 | warning | `when` 是数字且与 `when_sort` 方向相反：同一客体的两个事件，编号小的 when 更大——故事时间与排序号对不上。数字 `when` 自 1.37 起是合法刻度；纪年与先后可以同时存在，先后仍以 `when_sort` 为准 |
+| CA716 | warning | `when` 是数字且与 `when_sort` 方向相反：同一客体的两个事件，`when_sort` 更小（严格）的那笔 when 更大——故事时间与排序号对不上。数字 `when` 自 1.37 起是合法刻度；纪年与先后可以同时存在，先后仍以 `when_sort` 为准。**同刻（`when_sort` 相等）不比较**——同刻没有先后（协议 1.8），判语不声称事件谁排在谁前面（协议 1.38） |
 | CA714 | error | 端点事件不唯一或顺序矛盾：同一客体出现两次 `birth`/`create`、两次 `death`/`destroy`，或先死后生；`transform` 的 result 早已出生/终结，或客体在销毁后又被 transform，或同一笔 `transform` 的 `object` 与 `result` 有交集（自转化）。存在窗口统一从 `endpoint_boundaries()` 折叠；同刻端点事件不额外按 id 排序（协议 1.35） |
 | CA109（元数据） | error | `title` / `author` 必须是非空字符串；关系边指向自己（自指）也报 CA109 |
 
@@ -443,7 +443,7 @@ v0.5–v1.0 期间 `legitimacy` 也占一个 kind、自成一族（规范族：�
 
 ```json
 {
-  "protocol_version": "1.37",
+  "protocol_version": "1.38",
   "entries": 12,
   "findings": [
     {"rule": "CA402", "level": "error", "entry": "gray-harbor-fleet",
