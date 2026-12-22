@@ -438,12 +438,6 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return parts.scheme in ("http", "https") and parts.netloc.lower() == host
 
-    def _audit(self):
-        """写后审计必须与 GET 同口径：同一个世界，不能「读时合法、写时非法」。"""
-        return canonlint.run(self.server.wgp_root, 0.85, [],
-                             extra_known=self.server.wgp_extra_known,
-                             packs=getattr(self.server, "wgp_packs", ()))
-
     def _read_json(self, action: str):
         raw_len = self.headers.get("Content-Length")
         try:
@@ -465,12 +459,6 @@ class Handler(BaseHTTPRequestHandler):
             self._finish(action, 400, {"error": "请求体必须是 JSON 对象"})
             return None, True
         return data, None
-
-    def _error_signatures(self) -> set[tuple]:
-        """#11：审计基线（写前）——回滚只拒绝本次写入新增的 error。"""
-        _all, _idx, findings, _reports = self._audit()
-        return {(f.rule, f.level, f.entry, f.message)
-                for f in findings if f.level == "error"}
 
     def _post_status(self, data, action: str):
         """治理动作（人机交互 Phase 3）：升格（draft→trial→canon）/ 降级（archived）。
@@ -496,30 +484,12 @@ class Handler(BaseHTTPRequestHandler):
             updates["superseded_by"] = sup
         if not updates:
             return self._finish(action, 400, {"error": "必须给至少一个字段（status/superseded_by）"})
-        baseline = self._error_signatures()
-        _all, index, _issues = canonlint.store.collect(root)
-        target = index.get(entry_id)
-        if target is None:
-            return self._finish(action, 404, {"error": f"条目 `{entry_id}` 不存在"})
-        old_bytes = target.path.read_bytes()
-        rc, msg = canonlint.store.set_fields(root, entry_id, updates)
-        if rc != 0:
-            return self._finish(action, 400, {"error": msg})
-        written = target.path.read_bytes()
-        _all, _idx, findings, _reports = self._audit()
-        errors = [f for f in findings if f.level == "error"
-                  and (f.rule, f.level, f.entry, f.message) not in baseline]
-        if errors:
-            if not canonlint.store.restore_if_unchanged(target.path, written, old_bytes):
-                return self._finish(action, 409, {
-                    "error": "审计不通过，但文件已被外部修改——未覆盖第三方更新",
-                    "hint": f"请手工检查 {target.path}"})
-            return self._finish(action, 422, {
-                "error": "审计不通过，已回滚",
-                "findings": [{"rule": f.rule, "level": f.level,
-                              "entry": f.entry, "message": f.message}
-                             for f in errors]})
-        return self._finish(action, 200, {"ok": True, "id": entry_id, "updates": updates})
+        outcome = canonlint.store.set_fields(
+            root, entry_id, updates,
+            audit=canonlint.write_audit(
+                packs=getattr(self.server, "wgp_packs", ()),
+                extra_known=self.server.wgp_extra_known))
+        return self._write_outcome(action, outcome, ok_code=200)
 
     def _write_outcome(self, action: str, outcome, ok_code: int):
         """store 的 WriteOutcome → HTTP 响应（与 CLI 退出码同一张表）。"""

@@ -670,37 +670,46 @@ def _status_transition_error(root: Path, meta: dict, updates: dict) -> str | Non
             f"从 `{old}` 出发允许的目标：{targets}")
 
 
-def set_fields(root: Path, entry_id: str, updates: dict) -> tuple[int, str]:
+def set_fields(root: Path, entry_id: str, updates: dict, *, audit=None) -> WriteOutcome:
     """改一个条目的标量字段（如 `status` / `superseded_by`）：行级最小改动。
 
     只收标量值（str / None / bool / 数字）——列表与映射会让「整行替换」丢掉
-    多行内容，那种改动请先想清楚再来加。返回 (退出码, 人读的消息)；
-    写完重解析自检：新 meta 必须 == 旧 meta + updates，不一致就拒绝写盘。
+    多行内容，那种改动请先想清楚再来加。写盘走 `commit_write`：`audit` 是注入的
+    写后审计回调（红则回滚）。写完重解析自检：新 meta 必须 == 旧 meta + updates，
+    不一致就拒绝写盘。
+
+    返回 `WriteOutcome`；仍可按 `(退出码, 消息)` 解包（`unified/write.py` 与外部
+    嵌入方是这么读的）。
     """
     for key, value in updates.items():
         if not re.fullmatch(r"[a-z0-9_-]+", str(key)):
-            return 2, f"字段名 {key!r} 非法（字段名可带下划线，id 词法不管这个）"
+            return WriteOutcome("invalid", 2,
+                                f"字段名 {key!r} 非法（字段名可带下划线，id 词法不管这个）")
         if value is not None and not isinstance(value, (str, bool, int, float)):
-            return 2, f"字段 {key!r} 的值只支持标量（str/bool/数字/null）"
+            return WriteOutcome("invalid", 2,
+                                f"字段 {key!r} 的值只支持标量（str/bool/数字/null）")
     all_entries, index, _ = collect(root)
     if entry_id not in index:
         for x in all_entries:
             if x.parse_error and x.path.stem == entry_id:
-                return 1, f"条目 `{entry_id}` 存在但解析失败：{x.parse_error}"
-        return 1, f"条目 `{entry_id}` 不存在"
+                return WriteOutcome("not_found", 1,
+                                    f"条目 `{entry_id}` 存在但解析失败：{x.parse_error}")
+        return WriteOutcome("not_found", 1, f"条目 `{entry_id}` 不存在")
     e = index[entry_id]
     with _world_lock(root):
         text, bom, nl = _read_file(e.path)
         m = FRONTMATTER_RE.match(text)
         if m is None:
-            return 2, "该条目没有可解析的 frontmatter，请手动编辑"
+            return WriteOutcome("invalid", 2,
+                                "该条目没有可解析的 frontmatter，请手动编辑")
         before = parse_text(text, e.rel)
         if before.duplicate_keys:
-            return 2, (f"这张卡的 frontmatter 有重复字段 "
-                       f"{sorted(set(before.duplicate_keys))}：先修掉重复再改")
+            return WriteOutcome("invalid", 2,
+                                f"这张卡的 frontmatter 有重复字段 "
+                                f"{sorted(set(before.duplicate_keys))}：先修掉重复再改")
         transition_error = _status_transition_error(root, before.meta, updates)
         if transition_error:
-            return 2, transition_error
+            return WriteOutcome("invalid", 2, transition_error)
         fm = m.group(1)
         for key, value in updates.items():
             line = yaml.safe_dump({key: value}, allow_unicode=True,
@@ -715,13 +724,15 @@ def set_fields(root: Path, entry_id: str, updates: dict) -> tuple[int, str]:
         want.update(updates)
         got = parse_text(candidate, e.rel)
         if got.meta != want:
-            return 2, ("写入自检失败（改后的内容与预期不一致），拒绝写入磁盘；"
-                       "请手动编辑这张卡")
-        try:
-            _atomic_write(e.path, bom + candidate)
-        except OSError as err:
-            return 2, f"写入失败：{err}"
-    return 0, f"已更新 {entry_id}：{updates}"
+            return WriteOutcome("invalid", 2,
+                                "写入自检失败（改后的内容与预期不一致），拒绝写入磁盘；"
+                                "请手动编辑这张卡")
+        outcome = commit_write(root, e.path, (bom + candidate).encode("utf-8"),
+                               created=False, audit=audit, entry_id=entry_id)
+        if outcome.kind != "ok":
+            return outcome
+    return WriteOutcome("ok", 0, f"已更新 {entry_id}：{updates}",
+                        entry_id=entry_id, path=e.path)
 
 
 world_transaction = _world_lock  # 公开名（#11）：完整写入事务的外层锁
@@ -770,6 +781,10 @@ class WriteOutcome:
     entry_id: str | None = None
     path: Path | None = None
     conflict_path: Path | None = None
+
+    def __iter__(self):
+        """兼容旧调用方按 `(退出码, 消息)` 解包（`unified/write.py`、外部嵌入方）。"""
+        return iter((self.code, self.message))
 
 
 _FINDING_FIELDS = ("rule", "level", "entry", "message")

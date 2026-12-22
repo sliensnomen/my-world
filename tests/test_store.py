@@ -893,25 +893,25 @@ def check_status_transitions_are_guarded():
         path = world / "entries/locations/grey-harbor.md"
         before = path.read_bytes()
 
-        def attempt(target: str) -> tuple[int, str]:
+        def attempt(target: str):
             return store.set_fields(world, "grey-harbor", {"status": target})
 
         for target in ("canon", "archived"):
-            rc, msg = attempt(target)
-            assert rc == 2, f"draft → {target} 应拒绝：{rc} {msg}"
-            assert "不许跳级" in msg and "trial" in msg, msg
+            out = attempt(target)
+            assert out.code == 2, f"draft → {target} 应拒绝：{out.code} {out.message}"
+            assert "不许跳级" in out.message and "trial" in out.message, out.message
             assert path.read_bytes() == before, f"draft → {target} 被拒后磁盘被改了"
-        assert attempt("trial")[0] == 0
-        assert attempt("canon")[0] == 0
-        rc, msg = attempt("trial")
-        assert rc == 2 and "trial" in msg and "archived" in msg, msg
-        assert attempt("archived")[0] == 0
-        rc, msg = attempt("canon")
-        assert rc == 2 and "CONSTITUTION.md" in msg, msg
+        assert attempt("trial").code == 0
+        assert attempt("canon").code == 0
+        out = attempt("trial")
+        assert out.code == 2 and "trial" in out.message and "archived" in out.message, out.message
+        assert attempt("archived").code == 0
+        out = attempt("canon")
+        assert out.code == 2 and "CONSTITUTION.md" in out.message, out.message
         # 卡片自我授权不再算数；字段本身仍可写，但迁移门不认它。
-        assert store.set_fields(world, "grey-harbor", {"x-fast-lane": True})[0] == 0
+        assert store.set_fields(world, "grey-harbor", {"x-fast-lane": True}).code == 0
         before_denied = path.read_bytes()
-        assert attempt("canon")[0] == 2, "卡片自证 x-fast-lane 不该放行"
+        assert attempt("canon").code == 2, "卡片自证 x-fast-lane 不该放行"
         assert path.read_bytes() == before_denied
 
         constitution = world / "CONSTITUTION.md"
@@ -919,9 +919,9 @@ def check_status_transitions_are_guarded():
                      "## 治理程序\n# - fast-lane: true\n",
                      "## 其他\n- fast-lane: true\n"):
             constitution.write_text(text, encoding="utf-8")
-            assert attempt("canon")[0] == 2, f"非精确宪章声明不该放行：{text!r}"
+            assert attempt("canon").code == 2, f"非精确宪章声明不该放行：{text!r}"
         constitution.write_text("## 治理程序\n- fast-lane: true\n", encoding="utf-8")
-        assert attempt("canon")[0] == 0
+        assert attempt("canon").code == 0
 
 
 def check_new_writes_yaml_not_string_splicing():
@@ -1373,30 +1373,30 @@ def check_set_fields_does_line_level_updates():
         assert rc == 0, f"{out} {err}"
         path = world / "entries/locations/grey-harbor.md"
         before = path.read_text(encoding="utf-8")
-        rc, msg = store.set_fields(world, "grey-harbor", {"status": "trial"})
-        assert rc == 0, msg
+        out = store.set_fields(world, "grey-harbor", {"status": "trial"})
+        assert out.code == 0, out.message
         got = store.parse_entry(path, world)
         assert got.meta["status"] == "trial"
         # 最小改动：除了 status 那一行，一个字节不动
         after = path.read_text(encoding="utf-8")
         assert after.replace("status: trial", "status: draft") == before
         # superseded_by 原来就有（null）→ 整行替换；写坏值也要过自检
-        rc, msg = store.set_fields(world, "grey-harbor",
-                                   {"superseded_by": "new-harbor"})
-        assert rc == 0, msg
+        out = store.set_fields(world, "grey-harbor",
+                               {"superseded_by": "new-harbor"})
+        assert out.code == 0, out.message
         assert store.parse_entry(path, world).meta["superseded_by"] == "new-harbor"
         # 不存在的条目 / 非标量值 / 坏字段名
-        rc, _ = store.set_fields(world, "no-such", {"status": "trial"})
-        assert rc == 1
-        rc, _ = store.set_fields(world, "grey-harbor", {"status": ["canon"]})
-        assert rc == 2
-        rc, _ = store.set_fields(world, "grey-harbor", {"Bad Key": "x"})
-        assert rc == 2
+        out = store.set_fields(world, "no-such", {"status": "trial"})
+        assert out.code == 1
+        out = store.set_fields(world, "grey-harbor", {"status": ["canon"]})
+        assert out.code == 2
+        out = store.set_fields(world, "grey-harbor", {"Bad Key": "x"})
+        assert out.code == 2
         # 重复键的卡拒绝改（改了等于没改，CA112 的先修掉）
         path.write_text(before.replace("status: draft", "status: draft\nstatus: canon"),
                         encoding="utf-8")
-        rc, msg = store.set_fields(world, "grey-harbor", {"status": "trial"})
-        assert rc == 2 and "重复" in msg, msg
+        out = store.set_fields(world, "grey-harbor", {"status": "trial"})
+        assert out.code == 2 and "重复" in out.message, out.message
 
 
 
@@ -1775,6 +1775,46 @@ def check_cmd_link_rolls_back_when_audit_goes_red():
         assert again.kind == "noop" and again.code == 0, again
 
 
+def check_set_fields_rolls_back_when_audit_goes_red():
+    """#77：改字段写完即审——审计红则旧字节回来，findings 结构化。"""
+    with tempfile.TemporaryDirectory() as td:
+        world = Path(td) / "w"
+        assert store.cmd_init(world, exe="canonlint") == 0
+        assert store.cmd_new(world, "location", "灰港", "grey-harbor",
+                             layer_choices=()).code == 0
+        path = world / "entries/locations/grey-harbor.md"
+        before = path.read_bytes()
+
+        def audit(_r):
+            # 真实判定器只看世界当前状态：字段改成 trial 之后这条 error 才存在
+            return ([canonlint.Finding("CA999", "error",
+                                        "entries/locations/grey-harbor.md", "红")]
+                    if "status: trial" in path.read_text(encoding="utf-8") else [])
+
+        out = store.set_fields(world, "grey-harbor", {"status": "trial"},
+                               audit=audit)
+        assert out.kind == "audit_failed" and out.code == 1, out
+        assert path.read_bytes() == before, "红了的字段改动留在了磁盘上"
+
+        out = store.set_fields(world, "grey-harbor", {"status": "trial"},
+                               audit=lambda _r: [])
+        assert out.kind == "ok" and out.code == 0, out
+        assert store.parse_entry(path, world).meta["status"] == "trial"
+
+
+def check_write_outcome_unpacks_as_code_and_message():
+    """#77：旧调用方（unified/write.py 与外部嵌入方）按 (退出码, 消息) 解包仍然成立。"""
+    with tempfile.TemporaryDirectory() as td:
+        world = Path(td) / "w"
+        assert store.cmd_init(world, exe="canonlint") == 0
+        assert store.cmd_new(world, "location", "灰港", "grey-harbor",
+                             layer_choices=()).code == 0
+        code, message = store.set_fields(world, "grey-harbor", {"status": "trial"})
+        assert code == 0 and "已更新" in message, (code, message)
+        code, message = store.set_fields(world, "no-such", {"status": "trial"})
+        assert code == 1 and "不存在" in message, (code, message)
+
+
 CHECKS = (
     ("规范形与旧写法等价（三种关系）", check_canonical_equals_legacy),
     ("规范形的形状错误会出现在报告里", check_shape_errors_reach_the_report),
@@ -1816,6 +1856,8 @@ CHECKS = (
     ("并发写事务只回滚自己写的文件（#77）", check_commit_write_rolls_back_only_its_own_file),
     ("cmd_new 返回 WriteOutcome，旧 verify 口径不变（#77）", check_cmd_new_keeps_verify_and_rejects_both_audits),
     ("link 写完即审、红则回滚（#70）", check_cmd_link_rolls_back_when_audit_goes_red),
+    ("set_fields 写完即审、红则回滚（#77）", check_set_fields_rolls_back_when_audit_goes_red),
+    ("WriteOutcome 仍可按 (退出码, 消息) 解包（#77）", check_write_outcome_unpacks_as_code_and_message),
 )
 
 
