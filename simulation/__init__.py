@@ -8,9 +8,10 @@ from __future__ import annotations
 from .evidence import (Anomaly, Attribute, Candidate, Claim, Entity, Evidence,
                        EvidenceKind, Existence, Ordering, Status, Unreadable)
 from .timeline import CardRef, TimelineEntry
+from .world import WorldState, load_world_state
 
 __all__ = [
     "Anomaly", "Attribute", "Candidate", "CardRef", "Claim", "Entity", "Evidence",
     "EvidenceKind", "Existence", "Ordering", "Status", "TimelineEntry",
-    "Unreadable",
+    "Unreadable", "WorldState", "load_world_state",
 ]
