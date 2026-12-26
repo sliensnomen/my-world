@@ -214,7 +214,8 @@ def _assertions(axis: str, index, cards: dict[str, CardRef]):
 
 def _fold_attribute(axis: str, subject: str, acts, unordered_items, incomplete_items,
                     identity_items, assertion_items,
-                    existence_conflict: bool, existence_incomplete: bool):
+                    existence_conflict: bool, existence_incomplete: bool,
+                    existence_unordered: bool):
     buckets: dict[str, dict[str, list[Evidence]]] = {}
 
     def bucket(value: str) -> dict[str, list[Evidence]]:
@@ -290,7 +291,7 @@ def _fold_attribute(axis: str, subject: str, acts, unordered_items, incomplete_i
         tuple(ev for ev, _to in unordered_items),
         tuple(ev for ev, _to in incomplete_items),
         tuple(ev for ev, _to in identity_items),
-        existence_conflict, existence_incomplete)
+        existence_conflict, existence_incomplete, existence_unordered)
 
 
 def fold(index, cards: dict[str, CardRef], timeline: tuple[TimelineEntry, ...]):
@@ -302,6 +303,7 @@ def fold(index, cards: dict[str, CardRef], timeline: tuple[TimelineEntry, ...]):
     windows: dict[str, tuple[float | None, float | None]] = {}
     existence_conflict: dict[str, bool] = {}
     existence_incomplete: dict[str, bool] = {}
+    existence_unordered: dict[str, bool] = {}
     for subject in subjects:
         existence, found = _fold_existence(subject, start, end, unordered, blocked)
         existences[subject] = existence
@@ -309,6 +311,9 @@ def fold(index, cards: dict[str, CardRef], timeline: tuple[TimelineEntry, ...]):
         windows[subject] = existence.interval
         existence_conflict[subject] = existence.interval_conflict
         existence_incomplete[subject] = bool(existence.blocked)
+        # 未定序端点可能改变事件合法性（它也许发生在事件之前，也许之后）：
+        # V1 保守阻塞，不做完整历史分支搜索。
+        existence_unordered[subject] = bool(existence.unordered)
     for entry in timeline:
         if entry.identity_conflict:
             anomalies.append(Anomaly(
@@ -331,7 +336,8 @@ def fold(index, cards: dict[str, CardRef], timeline: tuple[TimelineEntry, ...]):
                 identity_acts.get(subject, []),
                 assertions.get(subject, []),
                 existence_conflict.get(subject, False),
-                existence_incomplete.get(subject, False))
+                existence_incomplete.get(subject, False),
+                existence_unordered.get(subject, False))
     anomalies.sort(key=lambda a: (a.kind, a.subject, a.evidence.rel,
                                   a.evidence.card_id or ""))
     return attributes, existences, tuple(anomalies)

@@ -31,6 +31,7 @@ from simulation.evidence import (RESOLUTION_ASSERTION, RESOLUTION_CONFLICT,  # n
                                  RESOLUTION_NONE, RESOLUTION_UNORDERED)
 from simulation.evidence import (RESOLUTION_EXISTENCE_CONFLICT,  # noqa: E402
                                  RESOLUTION_EXISTENCE_INCOMPLETE,
+                                 RESOLUTION_EXISTENCE_UNORDERED,
                                  RESOLUTION_IDENTITY_CONFLICT,
                                  RESOLUTION_INCOMPLETE)
 from simulation.timeline import same_instant_peers  # noqa: E402
@@ -178,6 +179,14 @@ def check_attribute_aggregation():
     assert negated.resolution == "no-evidence"
     assert negated.status is Status.FALSE
     assert negated.value is None
+
+    # 前置条件冲突不污染自身证据：阻塞只影响形态与 value，status 仍按自身证据算
+    blocked = Attribute("holder", "lamp", (Candidate("a", support=(ev,)),),
+                        existence_conflict=True)
+    assert blocked.resolution == "existence-conflict"
+    assert blocked.status is Status.TRUE
+    assert blocked.value is None
+    assert blocked.blocked_by == ("existence-conflict",)
 
 
 # ---- 2. 时间线 ------------------------------------------------------------
@@ -548,7 +557,8 @@ def check_unordered_plus_assertion_stays_unordered():
         })
         holder = _holder(root)
     assert holder.resolution == RESOLUTION_UNORDERED
-    assert holder.status is Status.UNKNOWN
+    # 断言提供了自身支持；未定序事件只是阻塞，不污染自身证据
+    assert holder.status is Status.TRUE
     assert holder.value is None
 
 
@@ -1000,12 +1010,14 @@ def check_s11_existence_conflict_does_not_release_window():
         state = load_world_state(root)
     location = state.location("lamp")
     assert location.resolution == RESOLUTION_EXISTENCE_CONFLICT, location.resolution
-    assert location.status is Status.BOTH
+    # 自身证据无冲突 → 不是 Both（前置条件冲突不污染自身证据）
+    assert location.status is Status.TRUE
     assert location.value is None
     assert location.existence_conflict is True
     # 证据仍在：移动事件保留为候选支持，只是不能成为确定结论
     assert [c.value for c in location.candidates] == ["harbor"]
     assert [e.card_id for e in location.candidates[0].support] == ["ev-move"]
+    assert location.candidates[0].negation == ()
     ex = state.existence("lamp")
     assert ex.interval_conflict is True
     assert ex.interval == (None, None)
@@ -1025,7 +1037,7 @@ def check_s12_same_instant_create_and_destroy_blocks_transfer():
         state = load_world_state(root)
     holder = state.holder("lamp")
     assert holder.resolution == RESOLUTION_EXISTENCE_CONFLICT, holder.resolution
-    assert holder.status is Status.BOTH
+    assert holder.status is Status.TRUE
     assert holder.value is None
     assert state.existence("lamp").interval_conflict is True
 
@@ -1070,7 +1082,8 @@ def check_s13b_incomplete_event_does_not_override_earlier_evidence():
         holder = load_world_state(root).holder("lamp")
     by_value = {c.value: c for c in holder.candidates}
     assert holder.resolution == RESOLUTION_INCOMPLETE, holder.resolution
-    assert holder.status is Status.UNKNOWN
+    # 自身证据仍由更早那笔有效移交支撑（未被覆盖）；残缺事件只阻塞结论
+    assert holder.status is Status.TRUE
     assert holder.value is None
     assert [e.card_id for e in by_value["a"].support] == ["ev-1"]
     assert by_value["a"].negation == ()
@@ -1217,8 +1230,121 @@ def check_incomplete_endpoint_blocks_dependent_attribute():
     assert ex.interval == (1.0, None)
     location = state.location("lamp")
     assert location.resolution == RESOLUTION_EXISTENCE_INCOMPLETE, location.resolution
-    assert location.status is Status.UNKNOWN
+    assert location.status is Status.TRUE
     assert location.value is None
+
+
+# ---- 8. 三次裁决：S18–S20 ------------------------------------------------
+
+def check_s18_unordered_endpoint_blocks_move():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            # 销毁缺 when_sort：它可能发生在移动之前或之后，合法性无法判断
+            "ev-destroy": event_card("ev-destroy", "destroy", object=("lamp",)),
+            "ev-move": event_card("ev-move", "move", when_sort=2.0,
+                                  object=("lamp",), to=("harbor",)),
+        })
+        state = load_world_state(root)
+    ex = state.existence("lamp")
+    assert [e.card_id for e in ex.unordered] == ["ev-destroy"]
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_EXISTENCE_UNORDERED, location.resolution
+    assert location.value is None
+    assert location.existence_unordered is True
+    # 候选证据保留，自身证据不被污染
+    assert [c.value for c in location.candidates] == ["harbor"]
+    assert [e.card_id for e in location.candidates[0].support] == ["ev-move"]
+    assert location.candidates[0].negation == ()
+    assert location.status is Status.TRUE
+
+
+def check_s19_existence_conflict_does_not_pollute_own_evidence():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            "jia": entity_card("jia", extra="owns:\n- lamp"),
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=1.0, object=("lamp",)),
+            "ev-create": event_card("ev-create", "create", when_sort=2.0, object=("lamp",)),
+            "ev-move": event_card("ev-move", "move", when_sort=3.0,
+                                  object=("lamp",), to=("harbor",)),
+        })
+        state = load_world_state(root)
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_EXISTENCE_CONFLICT
+    assert location.value is None
+    assert location.existence_conflict is True
+    # 自身证据：只有移动事件的支持，没有被注入任何否定
+    assert [c.value for c in location.candidates] == ["harbor"]
+    assert [e.card_id for e in location.candidates[0].support] == ["ev-move"]
+    assert location.candidates[0].negation == ()
+    assert location.candidates[0].superseded == ()
+    assert location.status is Status.TRUE
+    # 持有轴同理：断言支持、无否定，但结论仍被存在冲突阻塞
+    holder = state.holder("lamp")
+    assert holder.resolution == RESOLUTION_EXISTENCE_CONFLICT
+    assert holder.value is None
+    assert [e.card_id for e in holder.candidates[0].support] == ["jia"]
+    assert holder.candidates[0].negation == ()
+    assert holder.status is Status.TRUE
+
+
+def _s20_world(tmp: Path, *, unordered_endpoint: bool, unordered_move: bool,
+               broken_move: bool) -> Path:
+    files = {
+        "lamp": entity_card("lamp", "item"),
+        "harbor": entity_card("harbor", "location"),
+        "ev-move-ok": event_card("ev-move-ok", "move", when_sort=2.0,
+                                 object=("lamp",), to=("harbor",)),
+    }
+    files["ev-destroy"] = (event_card("ev-destroy", "destroy", object=("lamp",))
+                           if unordered_endpoint
+                           else event_card("ev-destroy", "destroy", when_sort=5.0,
+                                           object=("lamp",)))
+    if unordered_move:
+        files["ev-move-nosort"] = event_card("ev-move-nosort", "move",
+                                             object=("lamp",), to=("harbor",))
+    if broken_move:
+        files["ev-move-broken"] = event_card("ev-move-broken", "move", when_sort=3.0,
+                                             object=("lamp",),
+                                             extra="to:\n- harbor\n- 123")
+    return make_world(tmp, files)
+
+
+def check_s20_multiple_blockers_are_listed_and_removable():
+    with tempfile.TemporaryDirectory() as tmp:
+        location = load_world_state(_s20_world(
+            Path(tmp), unordered_endpoint=True, unordered_move=True,
+            broken_move=True)).location("lamp")
+    assert set(location.blocked_by) == {RESOLUTION_EXISTENCE_UNORDERED,
+                                        RESOLUTION_UNORDERED,
+                                        RESOLUTION_INCOMPLETE}, location.blocked_by
+    assert location.resolution == RESOLUTION_EXISTENCE_UNORDERED
+    assert location.value is None
+    # 逐项解除：每去掉一个阻塞原因，blocked_by 少一项，优先级跟着重算
+    with tempfile.TemporaryDirectory() as tmp:
+        location = load_world_state(_s20_world(
+            Path(tmp), unordered_endpoint=True, unordered_move=True,
+            broken_move=False)).location("lamp")
+    assert set(location.blocked_by) == {RESOLUTION_EXISTENCE_UNORDERED,
+                                        RESOLUTION_UNORDERED}
+    assert location.resolution == RESOLUTION_EXISTENCE_UNORDERED
+    with tempfile.TemporaryDirectory() as tmp:
+        location = load_world_state(_s20_world(
+            Path(tmp), unordered_endpoint=True, unordered_move=False,
+            broken_move=False)).location("lamp")
+    assert location.blocked_by == (RESOLUTION_EXISTENCE_UNORDERED,)
+    assert location.resolution == RESOLUTION_EXISTENCE_UNORDERED
+    with tempfile.TemporaryDirectory() as tmp:
+        location = load_world_state(_s20_world(
+            Path(tmp), unordered_endpoint=False, unordered_move=False,
+            broken_move=False)).location("lamp")
+    assert location.blocked_by == ()
+    assert location.resolution == RESOLUTION_DETERMINED
+    assert location.value == "harbor"
+    assert location.status is Status.TRUE
 
 
 CHECKS = [
@@ -1272,6 +1398,9 @@ CHECKS = [
     ("S17 大量同刻事件：存储规模不平方增长", check_s17_same_instant_storage_is_linear),
     ("结构残缺复用 ledger 的必填腿定义", check_structural_errors_reuse_required_legs),
     ("残缺的端点事件不产生边界，且限制依赖它的结论", check_incomplete_endpoint_blocks_dependent_attribute),
+    ("S18 未定序销毁影响移动：保守阻塞，候选证据保留", check_s18_unordered_endpoint_blocks_move),
+    ("S19 存在冲突不污染属性自身证据", check_s19_existence_conflict_does_not_pollute_own_evidence),
+    ("S20 多种阻塞原因同时存在，逐项解除", check_s20_multiple_blockers_are_listed_and_removable),
     ("只读锁：没有写文件调用", check_read_only_lock),
     ("无硬编码锁：实现里没有灰港的 id 与 examples 路径", check_no_hardcoded_fixture),
 ]

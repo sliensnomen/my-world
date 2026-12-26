@@ -14,6 +14,7 @@ from enum import Enum
 RESOLUTION_CONFLICT = "conflict"
 RESOLUTION_EXISTENCE_CONFLICT = "existence-conflict"
 RESOLUTION_EXISTENCE_INCOMPLETE = "existence-incomplete"
+RESOLUTION_EXISTENCE_UNORDERED = "existence-unordered"
 RESOLUTION_UNORDERED = "unordered"
 RESOLUTION_INCOMPLETE = "incomplete-evidence"
 RESOLUTION_IDENTITY_CONFLICT = "identity-conflict"
@@ -153,6 +154,7 @@ class Attribute:
     identity_conflict: tuple[Evidence, ...] = ()
     existence_conflict: bool = False
     existence_incomplete: bool = False
+    existence_unordered: bool = False
 
     @property
     def supported(self) -> tuple[Candidate, ...]:
@@ -160,12 +162,14 @@ class Attribute:
 
     @property
     def blocked_by(self) -> tuple[str, ...]:
-        """让该属性给不出唯一结论的原因，按形态优先级排列。"""
+        """让该属性给不出唯一结论的原因，按形态优先级排列；全部保留，不只取第一个。"""
         reasons: list[str] = []
         if self.existence_conflict:
             reasons.append(RESOLUTION_EXISTENCE_CONFLICT)
         if self.existence_incomplete:
             reasons.append(RESOLUTION_EXISTENCE_INCOMPLETE)
+        if self.existence_unordered:
+            reasons.append(RESOLUTION_EXISTENCE_UNORDERED)
         if self.unordered:
             reasons.append(RESOLUTION_UNORDERED)
         if self.incomplete:
@@ -191,13 +195,14 @@ class Attribute:
 
     @property
     def status(self) -> Status:
+        """属性**自身证据**的四值。
+
+        前置条件（存在窗口的矛盾 / 残缺 / 未定序）与不可用证据（未定序、残缺、身份冲突）
+        **不参与**：它们只阻塞结论（见 `resolution` / `blocked_by` / `value`），
+        不把自身证据变成 `Both`。自身证据冲突才是 `Both`。
+        """
         if any(c.support and c.negation for c in self.candidates):
             return Status.BOTH
-        if self.existence_conflict:
-            # 存在窗口自相矛盾：冲突必须与「没有存在记录」区分开
-            return Status.BOTH
-        if self.blocked_by:
-            return Status.UNKNOWN
         supported = self.supported
         if len(supported) == 1 and not supported[0].negation:
             return Status.TRUE
@@ -218,6 +223,8 @@ class Attribute:
             gaps.append("客体的存在窗口自相矛盾，依赖它的结论不作定论")
         if self.existence_incomplete:
             gaps.append("客体的端点事件结构残缺，依赖它的结论不作定论")
+        if self.existence_unordered:
+            gaps.append("客体的端点事件未定序，依赖它的结论保守阻塞")
         if self.unordered:
             gaps.append(f"{len(self.unordered)} 笔事件缺 when_sort，无法定序")
         if self.incomplete:
@@ -249,6 +256,7 @@ class Attribute:
             "identity_conflict": [e.to_dict() for e in self.identity_conflict],
             "existence_conflict": self.existence_conflict,
             "existence_incomplete": self.existence_incomplete,
+            "existence_unordered": self.existence_unordered,
             "gaps": list(self.gaps),
         }
 
