@@ -17,8 +17,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import ledger as event_ledger
+from store import ID_RE
 
 from .evidence import Ordering, _plain
+
+#: 折叠真正会读的腿：它们的形状错会阻断状态计算（`object` / `to` / `result`）。
+FOLDING_LEGS = ("object", "to", "result")
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,7 @@ class TimelineEntry:
     structural_errors: tuple[str, ...] = ()
     identity_conflict: bool = False
     instant_size: int = 0
+    raw_legs: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def orderable(self) -> bool:
@@ -65,6 +70,17 @@ class TimelineEntry:
 
     def leg(self, name: str) -> tuple[str, ...]:
         for key, ids in self.legs:
+            if key == name:
+                return ids
+        return ()
+
+    def raw_leg(self, name: str) -> tuple[str, ...]:
+        """原始字段里**认得出**的 id：标量取它本身，列表取其中的字符串元素。
+
+        形状坏掉的腿（`object: lamp` 漏了方括号）在 `legs` 里是空的，残缺事件若按 `legs`
+        归类就会整笔蒸发；路由不可用事件时必须用这份原始 id。
+        """
+        for key, ids in self.raw_legs:
             if key == name:
                 return ids
         return ()
@@ -88,6 +104,7 @@ class TimelineEntry:
             "structural_errors": list(self.structural_errors),
             "identity_conflict": self.identity_conflict,
             "instant_size": self.instant_size,
+            "raw_legs": {key: list(ids) for key, ids in self.raw_legs},
         }
 
 
@@ -112,16 +129,45 @@ def build_cards(entries) -> dict[str, CardRef]:
     return cards
 
 
+def _raw_leg_ids(meta, name: str) -> tuple[str, ...]:
+    raw = meta.get(name)
+    if isinstance(raw, str):
+        return (raw,)
+    if isinstance(raw, list):
+        return tuple(x for x in raw if isinstance(x, str))
+    return ()
+
+
 def structural_errors(view) -> tuple[str, ...]:
-    """结构残缺的原因。必填腿定义复用 `ledger.REQUIRED_LEGS`；形状错取 `shape_errors`。"""
+    """结构残缺的原因——只有它们阻断状态计算。
+
+    收三类：必填腿（`ledger.REQUIRED_LEGS`）缺 / 空 / 写坏；折叠腿
+    （`object` / `to` / `result`）写坏；必填腿与折叠腿里的 id 不符合协议格式。
+
+    **不收**：`when` 与 `when_sort` 的形状错（`when` 只是展示刻度，`when_sort` 写坏由
+    `Ordering.UNORDERABLE` 表达），以及非必填腿（如 `transfer` 的 `from`）的形状错——它们
+    留在 `shape_errors` 里供追踪，不阻断 `when_sort` 有效的折叠。
+    """
     errors: list[str] = []
     required = event_ledger.REQUIRED_LEGS.get(view.kind) if isinstance(view.kind, str) else None
-    for leg in required or ():
+    required = required or ()
+    for leg in required:
         if leg not in view.declared:
             errors.append(f"缺必填腿 `{leg}`（{view.kind} 必填）")
-        elif leg not in view.bad_legs and not view.legs.get(leg):
+        elif leg in view.bad_legs:
+            errors.append(f"必填腿 `{leg}` 写坏")
+        elif not view.legs.get(leg):
             errors.append(f"必填腿 `{leg}` 为空")
-    errors.extend(view.shape_errors)
+    for leg in FOLDING_LEGS:
+        if leg in view.bad_legs and leg not in required:
+            errors.append(f"折叠腿 `{leg}` 写坏")
+    checked = set(required) | set(FOLDING_LEGS)
+    for leg, ids in sorted(view.legs.items()):
+        if leg not in checked:
+            continue
+        for i, value in enumerate(ids):
+            if not ID_RE.match(value):
+                errors.append(f"腿 `{leg}[{i}]` 的 id `{value}` 不符合 id 格式")
     return tuple(errors)
 
 
@@ -177,15 +223,18 @@ def read_timeline(entries, cards: dict[str, CardRef]) -> tuple[TimelineEntry, ..
             "bad_legs": tuple(sorted(view.bad_legs)),
             "shape_errors": tuple(view.shape_errors),
             "structural_errors": structural_errors(view),
+            "raw_legs": tuple((name, _raw_leg_ids(entry.meta, name)) for name in FOLDING_LEGS),
         })
     prelim.sort(key=lambda item: (
         0 if item["ordering"] is Ordering.WHEN_SORT else 1,
         item["when_sort"] if item["ordering"] is Ordering.WHEN_SORT else 0.0,
         item["card_id"] or item["rel"]))
+    # 身份冲突按**全库**的 id 统计：实体卡与事件卡撞同一个 id 也算（store.collect 会报 CA114）
     identity_counts: dict[str, int] = {}
-    for item in prelim:
-        key = item["card_id"] or item["rel"]
-        identity_counts[key] = identity_counts.get(key, 0) + 1
+    for entry in entries:
+        if entry.parse_error or not entry.id:
+            continue
+        identity_counts[entry.id] = identity_counts.get(entry.id, 0) + 1
     instants: dict[float, int] = {}
     for item in prelim:
         if item["ordering"] is Ordering.WHEN_SORT:

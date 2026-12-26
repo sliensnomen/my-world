@@ -141,9 +141,10 @@ class Candidate:
 class Attribute:
     """一个属性（holder / custodian / location）的全部候选与证据。
 
-    除候选外，属性带着四类**不能让结论落地**的证据：`unordered`（缺排序键）、
-    `incomplete`（结构残缺）、`identity_conflict`（事件 id 重复），以及两个来自
-    客体存在窗口的标记 `existence_conflict` / `existence_incomplete`。
+    除候选外，属性带着三类**不能让结论落地**的证据：`unordered`（缺排序键）、
+    `incomplete`（结构残缺）、`identity_conflict`（事件 id 重复），以及三个来自
+    客体存在窗口的标记 `existence_conflict` / `existence_incomplete` /
+    `existence_unordered`。
     """
 
     name: str
@@ -162,8 +163,14 @@ class Attribute:
 
     @property
     def blocked_by(self) -> tuple[str, ...]:
-        """让该属性给不出唯一结论的原因，按形态优先级排列；全部保留，不只取第一个。"""
+        """让该属性给不出唯一结论的**全部**原因，按形态优先级排列。
+
+        含自身证据冲突（`conflict`）与多值候选（`multi-candidate`）：下游若按「逐项解除
+        `blocked_by` 直到定论」写逻辑，这两项也必须在里面，否则会卡死。
+        """
         reasons: list[str] = []
+        if any(c.support and c.negation for c in self.candidates):
+            reasons.append(RESOLUTION_CONFLICT)
         if self.existence_conflict:
             reasons.append(RESOLUTION_EXISTENCE_CONFLICT)
         if self.existence_incomplete:
@@ -176,18 +183,16 @@ class Attribute:
             reasons.append(RESOLUTION_INCOMPLETE)
         if self.identity_conflict:
             reasons.append(RESOLUTION_IDENTITY_CONFLICT)
+        if len(self.supported) > 1:
+            reasons.append(RESOLUTION_MULTI)
         return tuple(reasons)
 
     @property
     def resolution(self) -> str:
-        if any(c.support and c.negation for c in self.candidates):
-            return RESOLUTION_CONFLICT
         blocked = self.blocked_by
         if blocked:
             return blocked[0]
         supported = self.supported
-        if len(supported) > 1:
-            return RESOLUTION_MULTI
         if len(supported) == 1:
             has_event = any(e.kind is EvidenceKind.EVENT for e in supported[0].support)
             return RESOLUTION_DETERMINED if has_event else RESOLUTION_ASSERTION

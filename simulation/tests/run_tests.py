@@ -1347,6 +1347,224 @@ def check_s20_multiple_blockers_are_listed_and_removable():
     assert location.status is Status.TRUE
 
 
+# ---- 9. 四次审计：P1-1 / P2-2 / P2-3 / P2-4 / P2-5 / P3 --------------------
+
+def check_scalar_object_leg_does_not_escape():
+    """P1-1：object 写成标量时，残缺事件不能从折叠里蒸发。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "yard": entity_card("yard", "location"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-1": event_card("ev-1", "move", when_sort=1.0, object=("lamp",), to=("yard",)),
+            # 漏了方括号：object: lamp
+            "ev-2": event_card("ev-2", "move", when_sort=2.0, to=("harbor",),
+                               extra="object: lamp"),
+        })
+        state = load_world_state(root)
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_INCOMPLETE, location.resolution
+    assert location.value is None
+    assert [e.card_id for e in location.incomplete] == ["ev-2"]
+    by_value = {c.value: c for c in location.candidates}
+    # 更早的有效证据仍在；残缺事件声称的受方也留痕
+    assert [e.card_id for e in by_value["yard"].support] == ["ev-1"]
+    assert [e.card_id for e in by_value["harbor"].incomplete] == ["ev-2"]
+    assert location.status is Status.TRUE
+
+
+def check_scalar_object_destroy_does_not_close_window_silently():
+    """P1-1：标量 object 的 destroy 不能静默不关窗，也不能让后续移动变成确定结论。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=2.0,
+                                     extra="object: lamp"),
+            "ev-move": event_card("ev-move", "move", when_sort=3.0,
+                                  object=("lamp",), to=("harbor",)),
+        })
+        state = load_world_state(root)
+    ex = state.existence("lamp")
+    assert [e.card_id for e in ex.blocked] == ["ev-destroy"]
+    assert ex.interval == (None, None)
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_EXISTENCE_INCOMPLETE, location.resolution
+    assert location.value is None
+
+
+def check_unattributable_incomplete_event_is_recorded():
+    """P1-1 边界：完全提不出客体 id 的残缺事件至少记一条全局异常。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-move": event_card("ev-move", "move", when_sort=1.0,
+                                  object=("lamp",), to=("harbor",)),
+            # object 是数字：提不出任何 id
+            "ev-broken": event_card("ev-broken", "move", when_sort=2.0, to=("harbor",),
+                                    extra="object: 123"),
+        })
+        state = load_world_state(root)
+    kinds = [(a.kind, a.subject) for a in state.anomalies]
+    assert ("unattributable-event", "ev-broken") in kinds, kinds
+    # 有效事件照常给结论
+    assert state.location("lamp").resolution == RESOLUTION_DETERMINED
+
+
+def check_blocked_by_includes_conflict_and_multi_candidate():
+    """P2-2：blocked_by 必须包含 conflict 与 multi-candidate，顺序与优先级对齐。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            "yard": entity_card("yard", "location"),
+            "ev-1": event_card("ev-1", "move", when_sort=2.0, object=("lamp",), to=("harbor",)),
+            "ev-2": event_card("ev-2", "move", when_sort=2.0, object=("lamp",), to=("yard",)),
+            # 未定序端点：再叠一层阻塞
+            "ev-destroy": event_card("ev-destroy", "destroy", object=("lamp",)),
+        })
+        location = load_world_state(root).location("lamp")
+    assert location.resolution == RESOLUTION_CONFLICT
+    assert location.value is None
+    assert location.blocked_by[0] == RESOLUTION_CONFLICT
+    # 全部阻塞原因都在：自身证据冲突 + 前置条件未定序 + 多候选
+    assert set(location.blocked_by) == {RESOLUTION_CONFLICT, RESOLUTION_EXISTENCE_UNORDERED,
+                                        RESOLUTION_MULTI}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            "yard": entity_card("yard", "location"),
+            "ev-1": event_card("ev-1", "move", when_sort=2.0,
+                               object=("lamp",), to=("harbor", "yard")),
+        })
+        location = load_world_state(root).location("lamp")
+    assert location.resolution == RESOLUTION_MULTI
+    assert location.value is None
+    assert location.blocked_by == (RESOLUTION_MULTI,)
+
+
+def check_unusable_only_candidate_gets_no_negation():
+    """P2-3：只出现在不可用桶里的候选不得被更早的有效流水否定。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "yard": entity_card("yard", "location"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-1": event_card("ev-1", "move", when_sort=1.0, object=("lamp",), to=("yard",)),
+            # 缺 when_sort：可能更晚，也可能更早
+            "ev-2": event_card("ev-2", "move", object=("lamp",), to=("harbor",)),
+        })
+        location = load_world_state(root).location("lamp")
+    by_value = {c.value: c for c in location.candidates}
+    assert by_value["harbor"].support == ()
+    assert [e.card_id for e in by_value["harbor"].unorderable] == ["ev-2"]
+    assert by_value["harbor"].negation == ()
+    assert by_value["harbor"].status is Status.UNKNOWN
+
+
+def check_invalid_when_sort_lands_in_unordered_bucket():
+    """P2-4：when_sort 写坏 → 属性层进 unordered，不是 incomplete。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "yard": entity_card("yard", "location"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-1": event_card("ev-1", "move", when_sort=1.0, object=("lamp",), to=("yard",)),
+            "ev-2": event_card("ev-2", "move", object=("lamp",), to=("harbor",),
+                               extra_sort="when_sort: abc"),
+        })
+        state = load_world_state(root)
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_UNORDERED, location.resolution
+    assert location.incomplete == ()
+    assert [e.card_id for e in location.unordered] == ["ev-2"]
+    by_value = {c.value: c for c in location.candidates}
+    assert [e.card_id for e in by_value["harbor"].unorderable] == ["ev-2"]
+    assert by_value["harbor"].incomplete == ()
+    entry = {e.card_id: e for e in state.timeline}["ev-2"]
+    assert entry.ordering is Ordering.UNORDERABLE
+    assert entry.structural_errors == ()
+
+
+def check_display_when_shape_error_does_not_block_folding():
+    """P2-5：when 只是展示刻度；它的形状错不阻断 when_sort 有效的折叠。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            # when 不加引号 → YAML 解成 datetime.date
+            "ev-create": event_card("ev-create", "create", when_sort=1.0, when="2026-01-01",
+                                    object=("lamp",)),
+            "ev-move": event_card("ev-move", "move", when_sort=2.0, when="2026-01-02",
+                                  object=("lamp",), to=("harbor",)),
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=3.0, when="2026-01-03",
+                                     object=("lamp",)),
+        })
+        state = load_world_state(root)
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_DETERMINED, location.resolution
+    assert location.value == "harbor"
+    ex = state.existence("lamp")
+    assert ex.interval == (1.0, 3.0)
+    assert ex.blocked == ()
+    # 形状错仍留在时间线上供追踪
+    entry = {e.card_id: e for e in state.timeline}["ev-move"]
+    assert entry.shape_errors
+    assert entry.structural_errors == ()
+
+
+def check_non_required_leg_shape_error_does_not_block():
+    """P2-5：非必填腿（如 transfer 的 from）形状错不阻断折叠。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0, by=("office",),
+                                  to=("a",), object=("lamp",), extra="from: 123"),
+        })
+        holder = load_world_state(root).holder("lamp")
+    assert holder.resolution == RESOLUTION_DETERMINED, holder.resolution
+    assert holder.value == "a"
+
+
+def check_leg_id_format_is_validated():
+    """P3：腿里的 id 不符合协议格式 → 残缺，不折成定论。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "ev-bad": event_card("ev-bad", "move", when_sort=1.0, object=("lamp",),
+                                 extra='to:\n- "Bad_ID"'),
+            "ev-empty": event_card("ev-empty", "move", when_sort=2.0, object=("lamp",),
+                                   extra='to:\n- ""'),
+        })
+        location = load_world_state(root).location("lamp")
+    assert location.resolution == RESOLUTION_INCOMPLETE, location.resolution
+    assert location.value is None
+    assert len(location.incomplete) == 2
+
+
+def check_cross_type_duplicate_id_is_identity_conflict():
+    """P3：实体卡与事件卡撞同一个 id 也算身份冲突。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            "dup-entity": entity_card("ev-dup", "item"),
+            "dup-event": event_card("ev-dup", "move", when_sort=1.0,
+                                    object=("lamp",), to=("harbor",)),
+        })
+        state = load_world_state(root)
+    entry = {e.card_id: e for e in state.timeline}["ev-dup"]
+    assert entry.identity_conflict is True
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_IDENTITY_CONFLICT, location.resolution
+    assert location.value is None
+
+
 CHECKS = [
     ("四值矩阵：True/False/Unknown/Both", check_status_matrix),
     ("证据保留来源与版本口径，且可序列化", check_evidence_keeps_provenance_and_serializes),
@@ -1401,6 +1619,16 @@ CHECKS = [
     ("S18 未定序销毁影响移动：保守阻塞，候选证据保留", check_s18_unordered_endpoint_blocks_move),
     ("S19 存在冲突不污染属性自身证据", check_s19_existence_conflict_does_not_pollute_own_evidence),
     ("S20 多种阻塞原因同时存在，逐项解除", check_s20_multiple_blockers_are_listed_and_removable),
+    ("P1-1 标量 object 的 move 不再蒸发", check_scalar_object_leg_does_not_escape),
+    ("P1-1 标量 object 的 destroy 不再静默不关窗", check_scalar_object_destroy_does_not_close_window_silently),
+    ("P1-1 提不出客体 id 的残缺事件记全局异常", check_unattributable_incomplete_event_is_recorded),
+    ("P2-2 blocked_by 含 conflict 与 multi-candidate", check_blocked_by_includes_conflict_and_multi_candidate),
+    ("P2-3 只在不可用桶里的候选不被否定", check_unusable_only_candidate_gets_no_negation),
+    ("P2-4 when_sort 写坏落进 unordered 桶", check_invalid_when_sort_lands_in_unordered_bucket),
+    ("P2-5 when 形状错不阻断折叠", check_display_when_shape_error_does_not_block_folding),
+    ("P2-5 非必填腿形状错不阻断折叠", check_non_required_leg_shape_error_does_not_block),
+    ("P3 腿里的 id 格式不合法 → 残缺", check_leg_id_format_is_validated),
+    ("P3 跨卡片类型撞 id 也算身份冲突", check_cross_type_duplicate_id_is_identity_conflict),
     ("只读锁：没有写文件调用", check_read_only_lock),
     ("无硬编码锁：实现里没有灰港的 id 与 examples 路径", check_no_hardcoded_fixture),
 ]

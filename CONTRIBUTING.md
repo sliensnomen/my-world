@@ -134,7 +134,7 @@ python3 tests/test_unified.py         # 统一世界：manifest、迁移、写�
 python3 tests/test_write_parity.py    # 写路径对照：CLI 与 HTTP 的 findings、退出码与落盘字节一致
 python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
 python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契约自检 + 依赖方向锁 + 迁移对账
-python3 simulation/tests/run_tests.py # 世界状态只读适配层：四值与折叠规则 + S01–S10 + 三把锁
+python3 simulation/tests/run_tests.py # 世界状态只读适配层：四值与折叠规则 + S01–S20 + 三把锁
 ```
 
 以上命令直接走 Registry（唯一判定后端）。改判定加载或执行日程时，六条核心命令就是

@@ -72,12 +72,12 @@ def _collect_endpoints(timeline: tuple[TimelineEntry, ...]):
     for entry in timeline:
         kind = entry.event_kind
         if kind in START_KINDS:
-            roles = (("start", entry.leg("object"), f"{kind}.object"),)
+            roles = (("start", entry.raw_leg("object"), f"{kind}.object"),)
         elif kind in END_KINDS:
-            roles = (("end", entry.leg("object"), f"{kind}.object"),)
+            roles = (("end", entry.raw_leg("object"), f"{kind}.object"),)
         elif kind == "transform":
-            roles = (("end", entry.leg("object"), "transform.object"),
-                     ("start", entry.leg("result"), "transform.result"))
+            roles = (("end", entry.raw_leg("object"), "transform.object"),
+                     ("start", entry.raw_leg("result"), "transform.result"))
         else:
             continue
         for role, ids, source_field in roles:
@@ -155,19 +155,20 @@ def _axis_acts(axis: str, timeline: tuple[TimelineEntry, ...], windows, anomalie
     for entry in timeline:
         if entry.event_kind not in kinds:
             continue
-        objects = tuple(dict.fromkeys(entry.leg("object")))
-        if not objects:
-            continue
-        to_ids = tuple(dict.fromkeys(entry.leg("to")))
+        # 客体与受方都取**原始字段**里认得出的 id：形状坏掉的腿在 legs 里是空的，
+        # 残缺事件若按 legs 归类就会整笔蒸发（P1-1）。
+        objects = tuple(dict.fromkeys(entry.raw_leg("object")))
+        to_ids = tuple(dict.fromkeys(entry.raw_leg("to")))
         source_field = f"{entry.event_kind}.to"
         if not entry.usable:
             # 结构残缺或身份冲突：证据留下，不参与折叠，也不覆盖更早的有效证据
-            target = identity if entry.identity_conflict else incomplete
-            for obj in objects:
-                target.setdefault(obj, []).append(
-                    (_event_evidence(entry, source_field), to_ids))
+            if objects:
+                target = identity if entry.identity_conflict else incomplete
+                for obj in objects:
+                    target.setdefault(obj, []).append(
+                        (_event_evidence(entry, source_field), to_ids))
             continue
-        if not to_ids:
+        if not objects or not to_ids:
             continue
         if not entry.orderable:
             for obj in objects:
@@ -259,6 +260,10 @@ def _fold_attribute(axis: str, subject: str, acts, unordered_items, incomplete_i
     #   * 断言值 ≠ 该值的断言否定该值（断言互搏、断言与流水打架都从这里来）。
     for value in sorted(buckets):
         b = buckets[value]
+        if not b["support"] and not b["superseded"]:
+            # 只出现在不可用桶里的候选：保留候选位，但不注入否定——一笔可能更晚的
+            # 未定序／残缺事件不该被更早的有效流水「否定」（P2-3）。
+            continue
         support_ids = {_identity(x) for x in b["support"]}
         for _when, entry, to_ids in current:
             if value in to_ids:
@@ -320,6 +325,12 @@ def fold(index, cards: dict[str, CardRef], timeline: tuple[TimelineEntry, ...]):
                 "duplicate-identity", entry.card_id or entry.rel,
                 _event_evidence(entry, "id"),
                 f"事件 id `{entry.card_id}` 出现多次，身份冲突；该事件不参与状态计算"))
+        if (not entry.usable and not entry.raw_leg("object")
+                and not entry.raw_leg("result")):
+            anomalies.append(Anomaly(
+                "unattributable-event", entry.card_id or entry.rel,
+                _event_evidence(entry, "object"),
+                "残缺事件提不出任何客体 id，无法归到任何客体上；只记录，不参与状态计算"))
     attributes: dict[tuple[str, str], Attribute] = {}
     for axis in sorted(AXES):
         ordered_acts, unordered_acts, incomplete_acts, identity_acts = _axis_acts(

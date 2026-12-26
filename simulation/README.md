@@ -139,10 +139,17 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 |---|---|---|
 | 缺 `when_sort` 或写坏 | `ordering = unorderable` | 留证据，不折叠 |
 | `event_kind` 不在词表内（含 `x-` 实验值） | `ordering = unorderable` | 同上 |
-| 结构残缺：缺必填腿、必填腿为空、腿写坏、`when` 形状错 | `structural_errors` 非空 | 留证据与原因，不折叠，**不覆盖更早的有效证据** |
-| 事件 id 重复 | `identity_conflict` | 两条都留，都不折叠，另记 `duplicate-identity` 异常 |
+| 结构残缺：必填腿缺 / 空 / 写坏；折叠腿（`object` / `to` / `result`）写坏；这些腿里的 id 不符合 `store.ID_RE` | `structural_errors` 非空 | 留证据与原因，不折叠，**不覆盖更早的有效证据** |
+| 事件 id 重复（**全库**统计：实体卡与事件卡撞同一个 id 也算） | `identity_conflict` | 两条都留，都不折叠，另记 `duplicate-identity` 异常 |
 
-必填腿定义复用 `ledger.REQUIRED_LEGS`，形状错的原因取 `event_view` 的 `shape_errors`。
+- 必填腿定义复用 `ledger.REQUIRED_LEGS`。
+- **`when` 与非必填腿的形状错不阻断折叠**：`when` 只是展示刻度（协议 1.37：先后只看
+  `when_sort`），非必填腿（如 `transfer` 的 `from`）不参与折叠——它们留在时间线的
+  `shape_errors` 里供追踪。`when_sort` 写坏由 `Ordering.UNORDERABLE` 表达，不混进结构残缺。
+- 归类不可用事件时，客体与受方取**原始字段**里认得出的 id（`raw_leg`：标量取它本身，列表取
+  其中的字符串元素）——形状坏掉的腿在解析后的 `legs` 里是空的，按 `legs` 归类会让残缺事件
+  整笔蒸发。完全提不出客体 id 的残缺事件记 `unattributable-event` 全局异常。
+- 结构残缺与未定序并存时，**结构残缺优先**（进 `incomplete`）。
 
 ## 折叠规则（实现必须照做）
 
@@ -152,9 +159,11 @@ state.issues                       # 扫描期发现（如重复 id），原样�
    只保留为未定序证据。
 3. 有 `when_sort` 的事件按 `when_sort` 分组；同刻没有先后，id 只作输出稳定键，不当时序。
    **同刻关系用共享时间组表示**：事件上只存 `instant_size`，成员用 `same_instant_peers()` 按需查。
-4. 缺 `when_sort` 的事件不参与折叠，进 `unordered`；该属性因此不能是 `determined`。
+4. 缺 `when_sort`（或写坏）的事件不参与折叠，进 `unordered`；该属性因此不能是 `determined`。
+   结构残缺与未定序并存时，**结构残缺优先**（进 `incomplete`）。
 5. 结构残缺或身份冲突的事件不参与折叠：进 `incomplete` / `identity_conflict`，不作支持、
-   不作否定、不覆盖更早的有效证据；该属性因此不能是 `determined`。
+   不作否定、不覆盖更早的有效证据；该属性因此不能是 `determined`。归类时客体与受方取原始
+   字段里认得出的 id（`raw_leg`）；提不出客体 id 的记 `unattributable-event` 异常。
 6. 三个属性各自独立折叠：持有看 `transfer` / `grant` 的 `to`，保管看 `custody` 的 `to`，
    位置看 `move` 的 `to`。同刻不同属性的事件互不冲突。
 7. 存在窗口：`birth` / `create` 开窗，`death` / `destroy` 关窗，`transform` 关旧开新；
@@ -170,11 +179,15 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 10. 当前支持只算 `when_sort` 最大的那一组事件的受方（同刻多笔全算）；更早的组被覆盖，
     证据仍留在 `superseded` 里但不再算支持（候选因此可能是 `False`）。
 11. 单个事件 `to` 多值：候选全留，不互为否定；属性 `multi-candidate`、`Unknown`。
-12. 断言：流水存在时按协议口径对账（最终受方；未定序时取交集），不一致则断言候选与流水
-    候选都记 `Both`；没有流水时作支持，`assertion-only`。断言来自任何治理状态的卡片，
-    证据上带卡片 `status`，采不采信由下游决定。
+12. 断言：流水存在时按相容性对账——断言值不在某笔当前事件的受方里，那笔事件就否定该断言
+    候选，该断言也否定其它候选（协议 CA704「未定序时取交集」的口径由相容性自然覆盖：断言值
+    必须落在**每一笔**当前事件的受方里）；没有流水时作支持，`assertion-only`。断言来自任何
+    治理状态的卡片，证据上带卡片 `status`，采不采信由下游决定。
 13. 否定逐条判相容，且在**全部支持证据落位之后**计算；同一份证据不得同时出现在同一候选的
-    支持与否定里。
+    支持与否定里。**只给拥有自身有效证据（当前组支持、`superseded` 或断言）的候选注入否定**
+    ——只出现在不可用桶里的候选保留候选位，不被更早的有效流水否定。
+14. `blocked_by` 列出**全部**阻塞原因（含 `conflict` 与 `multi-candidate`），顺序与
+    `resolution` 优先级一致；`resolution` 只取第一个作主要原因展示。
 
 ## 验收场景
 
@@ -197,7 +210,7 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 
 | 编号 | 场景 | 预期 |
 |---|---|---|
-| S11 | 先销毁、后创造、再移动 | 存在冲突不释放移动限制：`existence-conflict` / `Both` / `value=None`，移动证据保留 |
+| S11 | 先销毁、后创造、再移动 | 存在冲突不释放移动限制：`existence-conflict` / `status=True`（自身证据）/ `value=None`，移动证据保留 |
 | S12 | 同刻创造与销毁，随后移交 | 后续移交不能无条件确定：`existence-conflict` |
 | S13 | 移交缺少执行者 | 保留残缺记录与原因，`incomplete-evidence` / `Unknown`，不产生确定持有人 |
 | S13b | 有效移交之后跟一笔残缺移交 | 更早的有效证据不被覆盖；属性仍不作定论 |
@@ -213,6 +226,17 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 | S18 | 未定序销毁影响移动 | `existence-unordered` / `value=None`，候选证据保留，自身证据不被污染 |
 | S19 | 存在冲突不污染属性自身证据 | `existence-conflict`，但 `status` 照自身证据算（不是 `Both`），支持与否定列表原样 |
 | S20 | 多种阻塞原因同时存在 | `blocked_by` 完整列出全部原因；逐项解除后依次减少，最终 `determined` |
+
+### 四次审计追加（例行检查）
+
+| 问题 | 场景 | 预期 |
+|---|---|---|
+| P1-1 | `object` 写成标量（漏方括号） | 残缺事件不蒸发：进 `incomplete` / `Existence.blocked`，属性不作定论；提不出客体 id 的记 `unattributable-event` |
+| P2-2 | 冲突与多候选 | `blocked_by` 含 `conflict` 与 `multi-candidate`，顺序与优先级一致 |
+| P2-3 | 只在不可用桶里的候选 | 保留候选位，不被更早的有效流水否定（候选 `status` 不是 `False`） |
+| P2-4 | `when_sort` 写坏 | 属性层进 `unordered` 桶，不是 `incomplete` |
+| P2-5 | `when` 形状错、非必填腿形状错 | 不阻断 `when_sort` 有效的折叠；原因留在时间线 `shape_errors` |
+| P3 | 腿里的 id 格式不合法、跨卡片类型撞 id | 前者进 `incomplete` 不折成定论；后者算 `identity_conflict` |
 
 ## 查询的边界行为
 
@@ -233,6 +257,9 @@ state.issues                       # 扫描期发现（如重复 id），原样�
   定论（`existence-unordered`），即使那笔端点事件其实不可能改变合法性。
 - **同刻大规模互斥候选时，否定证据列表本身仍可能平方增长**：本版只保证时间线的同刻关系
   存储是线性的（S17）。已记录为后续性能优化事项。
+- **断言字段（`owns` / `custody_of`）目标的 id 格式未在属性层校验**：本版只校验必填腿与折叠腿。
+- **重复的非事件 id 不自动阻塞**：`store.collect` 只收第一张进索引，第二张的断言被索引规则
+  自然排除，只出现在 `state.issues` 里。
 
 ## 文件清单
 
@@ -244,7 +271,7 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 | `state.py` | 窗口感知的证据折叠：三个属性、存在声明、异常 |
 | `world.py` | `WorldState`、查询入口、`to_dict()` / `to_json()` |
 | `README.md` | 本文件：架构、状态字段与证据语义 |
-| `tests/run_tests.py` | 55 项检查：四值与证据、折叠规则、S01–S20、三把锁（不引 pytest） |
+| `tests/run_tests.py` | 65 项检查：四值与证据、折叠规则、S01–S20、四次审计例行检查、三把锁（不引 pytest） |
 
 ## 维护地图
 
