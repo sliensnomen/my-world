@@ -24,6 +24,7 @@ from simulation import (Attribute, Candidate, Evidence, EvidenceKind,  # noqa: E
 from simulation.evidence import _plain  # noqa: E402
 import store  # noqa: E402
 from simulation.timeline import build_cards, read_timeline  # noqa: E402
+from simulation.state import fold  # noqa: E402
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -255,6 +256,80 @@ def check_timeline_skips_non_event_cards():
     assert timeline == ()
 
 
+# ---- 3. 存在窗口 ----------------------------------------------------------
+
+def _fold_of(root: Path):
+    entries, index, _issues = store.collect(root)
+    cards = build_cards(entries)
+    return fold(index, cards, read_timeline(entries, cards))
+
+
+def check_existence_window_and_claims():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "ev-create": event_card("ev-create", "create", when_sort=1.0, object=("lamp",)),
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=3.0, object=("lamp",)),
+        })
+        _attributes, existences, anomalies = _fold_of(root)
+    ex = existences["lamp"]
+    assert ex.interval == (1.0, 3.0)
+    assert [e.card_id for e in ex.start] == ["ev-create"]
+    assert [e.card_id for e in ex.end] == ["ev-destroy"]
+    assert ex.created.status is Status.TRUE
+    assert ex.ended.status is Status.TRUE
+    assert ex.unordered == ()
+    assert anomalies == ()
+
+
+def check_endpoint_conflicts_are_anomalies():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=1.0, object=("lamp",)),
+            "ev-create-1": event_card("ev-create-1", "create", when_sort=2.0, object=("lamp",)),
+            "ev-create-2": event_card("ev-create-2", "create", when_sort=3.0, object=("lamp",)),
+        })
+        _attributes, existences, anomalies = _fold_of(root)
+    ex = existences["lamp"]
+    kinds = {(a.kind, a.evidence.card_id) for a in anomalies}
+    assert ("endpoint-duplicate", "ev-create-2") in kinds, kinds
+    assert ("endpoint-order", "ev-destroy") in kinds, kinds
+    # 关窗早于开窗：created 被否定 → Both；ended 被否定 → Both
+    assert ex.created.status is Status.BOTH
+    assert ex.ended.status is Status.BOTH
+
+
+def check_unorderable_endpoint_has_no_boundary():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "ev-destroy": event_card("ev-destroy", "destroy", object=("lamp",)),
+        })
+        _attributes, existences, anomalies = _fold_of(root)
+    ex = existences["lamp"]
+    assert ex.interval == (None, None)
+    assert ex.end == ()
+    assert [e.card_id for e in ex.unordered] == ["ev-destroy"]
+    assert ex.ended.status is Status.UNKNOWN
+    assert anomalies == ()
+
+
+def check_transform_closes_old_and_opens_new():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "lamp-2": entity_card("lamp-2", "item"),
+            "ev-make": event_card("ev-make", "transform", when_sort=2.0,
+                                  object=("lamp",), result=("lamp-2",)),
+        })
+        _attributes, existences, _anomalies = _fold_of(root)
+    assert existences["lamp"].interval == (None, 2.0)
+    assert existences["lamp"].ended.status is Status.TRUE
+    assert existences["lamp-2"].interval == (2.0, None)
+    assert existences["lamp-2"].created.status is Status.TRUE
+
+
 CHECKS = [
     ("四值矩阵：True/False/Unknown/Both", check_status_matrix),
     ("证据保留来源与版本口径，且可序列化", check_evidence_keeps_provenance_and_serializes),
@@ -263,6 +338,10 @@ CHECKS = [
     ("同刻成组但不排序", check_timeline_groups_same_instant_without_ordering),
     ("缺排序键 / 实验事件 / 坏 kind 记为未定序", check_timeline_marks_unorderable_events),
     ("非 event 卡不进时间线", check_timeline_skips_non_event_cards),
+    ("存在区间与两个声明", check_existence_window_and_claims),
+    ("端点重复与先死后生记为异常", check_endpoint_conflicts_are_anomalies),
+    ("未定序端点不产生边界但保留证据", check_unorderable_endpoint_has_no_boundary),
+    ("transform 关旧窗、开新窗", check_transform_closes_old_and_opens_new),
 ]
 
 
