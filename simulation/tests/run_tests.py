@@ -280,6 +280,7 @@ def check_existence_window_and_claims():
         _attributes, existences, anomalies = _fold_of(root)
     ex = existences["lamp"]
     assert ex.interval == (1.0, 3.0)
+    assert ex.interval_conflict is False
     assert [e.card_id for e in ex.start] == ["ev-create"]
     assert [e.card_id for e in ex.end] == ["ev-destroy"]
     assert ex.created.status is Status.TRUE
@@ -304,6 +305,9 @@ def check_endpoint_conflicts_are_anomalies():
     # 关窗早于开窗：created 被否定 → Both；ended 被否定 → Both
     assert ex.created.status is Status.BOTH
     assert ex.ended.status is Status.BOTH
+    # 矛盾的窗口不给区间：下游不许拿到 start > end 的反向区间
+    assert ex.interval_conflict is True
+    assert ex.interval == (None, None)
 
 
 def check_unorderable_endpoint_has_no_boundary():
@@ -906,21 +910,40 @@ def _imports(tree) -> set[str]:
     return names
 
 
+def _dependency_problems(path_name: str, text: str) -> list[str]:
+    """一份源码里的依赖方向问题：禁用的模块、禁用的展示用派生状态（含直接导入）。"""
+    tree = ast.parse(text)
+    problems: list[str] = []
+    for name in sorted(_imports(tree)):
+        if name in FORBIDDEN_IMPORTS:
+            problems.append(f"{path_name} 不得 import {name}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_CALLS:
+            problems.append(f"{path_name} 不得调用 {node.attr}（展示用派生状态）")
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in FORBIDDEN_CALLS:
+                    problems.append(f"{path_name} 不得 from {node.module} import "
+                                    f"{alias.name}（展示用派生状态）")
+    return problems
+
+
 def check_dependency_direction_lock():
     problems: list[str] = []
     for path in sorted((ROOT / "simulation").glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for name in sorted(_imports(tree)):
-            if name in FORBIDDEN_IMPORTS:
-                problems.append(f"{path.name} 不得 import {name}")
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_CALLS:
-                problems.append(f"{path.name} 不得调用 {node.attr}（展示用派生状态）")
+        problems.extend(_dependency_problems(path.name, path.read_text(encoding="utf-8")))
     for path in ONE_X_FILES:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         if "simulation" in _imports(tree):
             problems.append(f"{path.relative_to(ROOT)} 不得 import simulation")
     assert not problems, "；".join(problems)
+
+
+def check_lock_catches_direct_import_of_display_state():
+    # 锁不能只认 `ledger.derive_state(...)`：直接导入同样要报出来
+    problems = _dependency_problems("fake.py", "from ledger import derive_state\n")
+    assert problems, "直接导入展示用派生状态时，依赖方向锁必须报出来"
+    assert _dependency_problems("fake.py", "from ledger import event_view\n") == []
 
 
 def check_read_only_lock():
@@ -989,6 +1012,7 @@ CHECKS = [
     ("解析失败的卡与重复 id 记入 unreadable / issues", check_unreadable_and_issues_are_recorded),
     ("未知 id 抛 KeyError，非世界目录抛 ValueError", check_unknown_id_and_wrong_directory),
     ("依赖方向锁：simulation 不碰判定层，1.x 不碰 simulation", check_dependency_direction_lock),
+    ("依赖方向锁也抓直接导入的展示用派生状态", check_lock_catches_direct_import_of_display_state),
     ("只读锁：没有写文件调用", check_read_only_lock),
     ("无硬编码锁：实现里没有灰港的 id 与 examples 路径", check_no_hardcoded_fixture),
 ]

@@ -39,7 +39,7 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 | 想查什么 | 入口 | 给出什么 |
 |---|---|---|
 | 实体身份 | `state.entities` | 稳定 id、类型、来源（卡片相对路径 + 内容指纹 + 治理状态）；只被引用、没有卡的 id 记为「仅引用」 |
-| 存在状态 | `state.existence(id)` | 开窗与关窗证据、存在区间，以及 `created` / `ended` 两个断言 |
+| 存在状态 | `state.existence(id)` | 开窗与关窗证据、存在区间，以及 `created` / `ended` 两个断言；开窗与关窗矛盾（先死后生、或同刻既开又关）时不给区间，`interval_conflict` 为 `true` |
 | 持有关系 | `state.holder(id)` | 当前持有人候选与证据 |
 | 保管关系 | `state.custodian(id)` | 当前保管人候选与证据；与持有互不影响 |
 | 空间位置 | `state.location(id)` | 当前地点候选与证据 |

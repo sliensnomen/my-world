@@ -233,16 +233,32 @@ class Existence:
     ended: Claim = Claim("ended")
 
     @property
-    def interval(self) -> tuple[float | None, float | None]:
+    def _bounds(self) -> tuple[float | None, float | None]:
         starts = [e.when_sort for e in self.start if e.when_sort is not None]
         ends = [e.when_sort for e in self.end if e.when_sort is not None]
         return (min(starts) if starts else None, min(ends) if ends else None)
+
+    @property
+    def interval_conflict(self) -> bool:
+        """开窗与关窗矛盾：关窗更早（先死后生），或同刻既开窗又关窗。
+
+        同刻没有先后，矛盾时不给区间——下游不许拿到 `start > end` 的反向区间。
+        """
+        start, end = self._bounds
+        return start is not None and end is not None and end <= start
+
+    @property
+    def interval(self) -> tuple[float | None, float | None]:
+        if self.interval_conflict:
+            return (None, None)
+        return self._bounds
 
     def to_dict(self) -> dict:
         start, end = self.interval
         return {
             "subject": self.subject,
             "interval": [start, end],
+            "interval_conflict": self.interval_conflict,
             "start": [e.to_dict() for e in self.start],
             "end": [e.to_dict() for e in self.end],
             "unordered": [e.to_dict() for e in self.unordered],
