@@ -29,6 +29,11 @@ from simulation import WorldState, load_world_state  # noqa: E402
 from simulation.evidence import (RESOLUTION_ASSERTION, RESOLUTION_CONFLICT,  # noqa: E402
                                  RESOLUTION_DETERMINED, RESOLUTION_MULTI,
                                  RESOLUTION_NONE, RESOLUTION_UNORDERED)
+from simulation.evidence import (RESOLUTION_EXISTENCE_CONFLICT,  # noqa: E402
+                                 RESOLUTION_EXISTENCE_INCOMPLETE,
+                                 RESOLUTION_IDENTITY_CONFLICT,
+                                 RESOLUTION_INCOMPLETE)
+from simulation.timeline import same_instant_peers  # noqa: E402
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -219,9 +224,13 @@ def check_timeline_groups_same_instant_without_ordering():
         })
         timeline = _timeline_of(root)
     by_id = {e.card_id: e for e in timeline}
-    assert by_id["ev-a"].same_instant == ("ev-b",)
-    assert by_id["ev-b"].same_instant == ("ev-a",)
-    assert by_id["ev-c"].same_instant == ()
+    # 同刻成员按需查，不在事件上存同伴清单（问题五）
+    assert same_instant_peers(timeline, "ev-a") == ("ev-b",)
+    assert same_instant_peers(timeline, "ev-b") == ("ev-a",)
+    assert same_instant_peers(timeline, "ev-c") == ()
+    assert by_id["ev-a"].instant_size == 2
+    assert by_id["ev-c"].instant_size == 1
+    assert "same_instant" not in by_id["ev-a"].to_dict()
     # 同刻没有先后：id 只作输出稳定键，不改变 when_sort
     assert by_id["ev-a"].when_sort == by_id["ev-b"].when_sort == 2.0
 
@@ -557,7 +566,12 @@ def check_empty_recipient_leg_is_not_evidence():
         # 事件本身仍留在时间线里（腿缺失由判定层管，本层不补造）
         entries, _index, _issues = store.collect(root)
         ids = [e.card_id for e in read_timeline(entries, build_cards(entries))]
-    assert ("holder", "lamp") not in attributes
+    # 残缺事件只留证据：不作支持、不作否定，属性因此不能给出确定结论
+    holder = attributes[("holder", "lamp")]
+    assert holder.resolution == RESOLUTION_INCOMPLETE, holder.resolution
+    assert holder.status is Status.UNKNOWN
+    assert holder.value is None
+    assert holder.supported == ()
     assert ids == ["ev-empty", "ev-missing"]
 
 
@@ -688,8 +702,7 @@ def check_s04_same_instant_conflict_is_kept():
     assert holder.value is None
     assert {c.value for c in holder.candidates} == {"a", "b"}
     assert all(c.status is Status.BOTH for c in holder.candidates)
-    timeline = {e.card_id: e for e in state.timeline}
-    assert timeline["ev-1"].same_instant == ("ev-2",)
+    assert state.same_instant_peers("ev-1") == ("ev-2",)
 
 
 def check_s05_same_instant_move_and_transfer_are_separate():
@@ -972,6 +985,242 @@ def check_no_hardcoded_fixture():
     assert not problems, "；".join(problems)
 
 
+# ---- 7. 二次审计：S11–S17 与新守卫 ----------------------------------------
+
+def check_s11_existence_conflict_does_not_release_window():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=1.0, object=("lamp",)),
+            "ev-create": event_card("ev-create", "create", when_sort=2.0, object=("lamp",)),
+            "ev-move": event_card("ev-move", "move", when_sort=3.0,
+                                  object=("lamp",), to=("harbor",)),
+        })
+        state = load_world_state(root)
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_EXISTENCE_CONFLICT, location.resolution
+    assert location.status is Status.BOTH
+    assert location.value is None
+    assert location.existence_conflict is True
+    # 证据仍在：移动事件保留为候选支持，只是不能成为确定结论
+    assert [c.value for c in location.candidates] == ["harbor"]
+    assert [e.card_id for e in location.candidates[0].support] == ["ev-move"]
+    ex = state.existence("lamp")
+    assert ex.interval_conflict is True
+    assert ex.interval == (None, None)
+
+
+def check_s12_same_instant_create_and_destroy_blocks_transfer():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-create": event_card("ev-create", "create", when_sort=1.0, object=("lamp",)),
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=1.0, object=("lamp",)),
+            "ev-give": event_card("ev-give", "transfer", when_sort=2.0,
+                                  by=("office",), to=("a",), object=("lamp",)),
+        })
+        state = load_world_state(root)
+    holder = state.holder("lamp")
+    assert holder.resolution == RESOLUTION_EXISTENCE_CONFLICT, holder.resolution
+    assert holder.status is Status.BOTH
+    assert holder.value is None
+    assert state.existence("lamp").interval_conflict is True
+
+
+def check_s13_transfer_without_actor_cannot_determine_holder():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0,
+                                  to=("a",), object=("lamp",)),
+        })
+        state = load_world_state(root)
+    holder = state.holder("lamp")
+    assert holder.resolution == RESOLUTION_INCOMPLETE, holder.resolution
+    assert holder.status is Status.UNKNOWN
+    assert holder.value is None
+    assert [e.card_id for e in holder.incomplete] == ["ev-give"]
+    # 原始事件与错误原因都保留
+    entry = {e.card_id: e for e in state.timeline}["ev-give"]
+    assert entry.structural_errors
+    assert any("by" in reason for reason in entry.structural_errors), entry.structural_errors
+    # 候选值只作为不可用证据留下，不作支持
+    by_value = {c.value: c for c in holder.candidates}
+    assert by_value["a"].support == ()
+    assert [e.card_id for e in by_value["a"].incomplete] == ["ev-give"]
+
+
+def check_s13b_incomplete_event_does_not_override_earlier_evidence():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "b": entity_card("b"),
+            "office": entity_card("office", "faction"),
+            "ev-1": event_card("ev-1", "transfer", when_sort=1.0,
+                               by=("office",), to=("a",), object=("lamp",)),
+            # 更晚的移交缺执行者：不得无条件覆盖更早的有效证据
+            "ev-2": event_card("ev-2", "transfer", when_sort=2.0,
+                               to=("b",), object=("lamp",)),
+        })
+        holder = load_world_state(root).holder("lamp")
+    by_value = {c.value: c for c in holder.candidates}
+    assert holder.resolution == RESOLUTION_INCOMPLETE, holder.resolution
+    assert holder.status is Status.UNKNOWN
+    assert holder.value is None
+    assert [e.card_id for e in by_value["a"].support] == ["ev-1"]
+    assert by_value["a"].negation == ()
+    assert by_value["b"].support == ()
+    assert [e.card_id for e in by_value["b"].incomplete] == ["ev-2"]
+
+
+def check_s14_partially_broken_recipient_list_is_not_a_conclusion():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0,
+                                  by=("office",), object=("lamp",),
+                                  extra="to:\n- a\n- 123"),
+        })
+        state = load_world_state(root)
+    holder = state.holder("lamp")
+    assert holder.resolution == RESOLUTION_INCOMPLETE, holder.resolution
+    assert holder.status is Status.UNKNOWN
+    assert holder.value is None
+    by_value = {c.value: c for c in holder.candidates}
+    assert by_value["a"].support == ()
+    assert [e.card_id for e in by_value["a"].incomplete] == ["ev-give"]
+    entry = {e.card_id: e for e in state.timeline}["ev-give"]
+    assert any("to" in reason for reason in entry.structural_errors), entry.structural_errors
+
+
+def check_s15_conflict_with_assertion_has_correct_evidence_lists():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "jia": entity_card("jia", extra="owns:\n- lamp"),
+            "yi": entity_card("yi"),
+            "office": entity_card("office", "faction"),
+            "ev-1": event_card("ev-1", "transfer", when_sort=2.0,
+                               by=("office",), to=("jia",), object=("lamp",)),
+            "ev-2": event_card("ev-2", "transfer", when_sort=2.0,
+                               by=("office",), to=("yi",), object=("lamp",)),
+        })
+        holder = load_world_state(root).holder("lamp")
+    by_value = {c.value: c for c in holder.candidates}
+    # 逐条核验证据来源，不只看最终的 Both
+    assert {e.card_id for e in by_value["jia"].support} == {"ev-1", "jia"}
+    assert {e.card_id for e in by_value["jia"].negation} == {"ev-2"}
+    assert {e.card_id for e in by_value["yi"].support} == {"ev-2"}
+    assert {e.card_id for e in by_value["yi"].negation} == {"ev-1", "jia"}
+    # 同一份证据不得同时出现在同一候选的支持与否定里
+    for candidate in holder.candidates:
+        support = {(e.kind.value, e.card_id, e.source_field) for e in candidate.support}
+        negation = {(e.kind.value, e.card_id, e.source_field) for e in candidate.negation}
+        assert not (support & negation), (candidate.value, support & negation)
+
+
+def check_s16_duplicate_event_id_is_isolated():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-dup-1": event_card("ev-dup", "transfer", when_sort=1.0,
+                                   by=("office",), to=("a",), object=("lamp",)),
+            "ev-dup-2": event_card("ev-dup", "transfer", when_sort=1.0,
+                                   by=("office",), to=("a",), object=("lamp",)),
+        })
+        state = load_world_state(root)
+    holder = state.holder("lamp")
+    assert holder.resolution == RESOLUTION_IDENTITY_CONFLICT, holder.resolution
+    assert holder.status is Status.UNKNOWN
+    assert holder.value is None
+    assert len(holder.identity_conflict) == 2
+    # 双方来源都保留，且都标出身份冲突
+    dups = [e for e in state.timeline if e.card_id == "ev-dup"]
+    assert len(dups) == 2
+    assert {e.rel for e in dups} == {"entries/ev-dup-1.md", "entries/ev-dup-2.md"}
+    assert all(e.identity_conflict for e in dups)
+    kinds = [(a.kind, a.subject) for a in state.anomalies]
+    assert ("duplicate-identity", "ev-dup") in kinds, kinds
+    assert any("CA114" in issue for issue in state.issues), state.issues
+
+
+def check_s17_same_instant_storage_is_linear():
+    def measure(n: int) -> int:
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {"harbor": entity_card("harbor", "location")}
+            for i in range(n):
+                files[f"obj-{i}"] = entity_card(f"obj-{i}", "item")
+                files[f"ev-{i:04d}"] = event_card(f"ev-{i:04d}", "move", when_sort=5.0,
+                                                  object=(f"obj-{i}",), to=("harbor",))
+            state = load_world_state(make_world(Path(tmp), files))
+        # 事件上不存同伴清单，只存同刻事件数
+        assert all("same_instant" not in e.to_dict() for e in state.timeline)
+        assert all(e.instant_size == n for e in state.timeline)
+        assert len(state.same_instant_peers("ev-0000")) == n - 1
+        return len(state.to_json())
+
+    small = measure(50)
+    large = measure(200)
+    ratio = large / small
+    # 线性增长约 4 倍；旧的同伴清单设计约 16 倍
+    assert ratio < 6, ratio
+
+
+def check_structural_errors_reuse_required_legs():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-missing": event_card("ev-missing", "transfer", when_sort=1.0,
+                                     by=("office",), to=("a",), object=("lamp",),
+                                     extra=""),
+            "ev-empty": event_card("ev-empty", "custody", when_sort=2.0,
+                                   by=("office",), object=("lamp",), extra="to: []"),
+            "ev-bad": event_card("ev-bad", "move", when_sort=3.0, object=("lamp",),
+                                 extra="to:\n- a\n- 123"),
+            "ev-ok": event_card("ev-ok", "move", when_sort=4.0,
+                                object=("lamp",), to=("a",)),
+        })
+        timeline = _timeline_of(root)
+    by_id = {e.card_id: e for e in timeline}
+    assert by_id["ev-missing"].structural_errors == ()
+    assert any("to" in reason for reason in by_id["ev-empty"].structural_errors)
+    assert any("to" in reason for reason in by_id["ev-bad"].structural_errors)
+    assert by_id["ev-ok"].structural_errors == ()
+
+
+def check_incomplete_endpoint_blocks_dependent_attribute():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-create": event_card("ev-create", "create", when_sort=1.0, object=("lamp",)),
+            # 销毁事件的客体腿部分损坏：不能关窗，也不能让依赖它的移动变成确定结论
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=2.0,
+                                     extra="object:\n- lamp\n- 123"),
+            "ev-move": event_card("ev-move", "move", when_sort=3.0,
+                                  object=("lamp",), to=("harbor",)),
+        })
+        state = load_world_state(root)
+    ex = state.existence("lamp")
+    assert [e.card_id for e in ex.blocked] == ["ev-destroy"]
+    assert ex.interval == (1.0, None)
+    location = state.location("lamp")
+    assert location.resolution == RESOLUTION_EXISTENCE_INCOMPLETE, location.resolution
+    assert location.status is Status.UNKNOWN
+    assert location.value is None
+
+
 CHECKS = [
     ("四值矩阵：True/False/Unknown/Both", check_status_matrix),
     ("证据保留来源与版本口径，且可序列化", check_evidence_keeps_provenance_and_serializes),
@@ -1013,6 +1262,16 @@ CHECKS = [
     ("未知 id 抛 KeyError，非世界目录抛 ValueError", check_unknown_id_and_wrong_directory),
     ("依赖方向锁：simulation 不碰判定层，1.x 不碰 simulation", check_dependency_direction_lock),
     ("依赖方向锁也抓直接导入的展示用派生状态", check_lock_catches_direct_import_of_display_state),
+    ("S11 先销毁后创造再移动：存在冲突不释放移动限制", check_s11_existence_conflict_does_not_release_window),
+    ("S12 同刻创造与销毁后移交：不能无条件确定", check_s12_same_instant_create_and_destroy_blocks_transfer),
+    ("S13 移交缺执行者：保留残缺记录，不产生确定持有人", check_s13_transfer_without_actor_cannot_determine_holder),
+    ("S13b 残缺事件不覆盖更早的有效证据", check_s13b_incomplete_event_does_not_override_earlier_evidence),
+    ("S14 接收方列表部分损坏：不得只取剩余合法值", check_s14_partially_broken_recipient_list_is_not_a_conclusion),
+    ("S15 同刻冲突叠加持有断言：逐条核验证据来源", check_s15_conflict_with_assertion_has_correct_evidence_lists),
+    ("S16 相同事件 ID 出现两次：身份冲突不静默进入状态", check_s16_duplicate_event_id_is_isolated),
+    ("S17 大量同刻事件：存储规模不平方增长", check_s17_same_instant_storage_is_linear),
+    ("结构残缺复用 ledger 的必填腿定义", check_structural_errors_reuse_required_legs),
+    ("残缺的端点事件不产生边界，且限制依赖它的结论", check_incomplete_endpoint_blocks_dependent_attribute),
     ("只读锁：没有写文件调用", check_read_only_lock),
     ("无硬编码锁：实现里没有灰港的 id 与 examples 路径", check_no_hardcoded_fixture),
 ]

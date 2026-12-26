@@ -12,7 +12,11 @@ from dataclasses import dataclass
 from enum import Enum
 
 RESOLUTION_CONFLICT = "conflict"
+RESOLUTION_EXISTENCE_CONFLICT = "existence-conflict"
+RESOLUTION_EXISTENCE_INCOMPLETE = "existence-incomplete"
 RESOLUTION_UNORDERED = "unordered"
+RESOLUTION_INCOMPLETE = "incomplete-evidence"
+RESOLUTION_IDENTITY_CONFLICT = "identity-conflict"
 RESOLUTION_MULTI = "multi-candidate"
 RESOLUTION_DETERMINED = "determined"
 RESOLUTION_ASSERTION = "assertion-only"
@@ -102,8 +106,9 @@ class Evidence:
 class Candidate:
     """一个候选值及其证据。
 
-    `support` 只算「仍然成立」的支持；被更晚流水覆盖的更早证据留在 `superseded`，
-    无法定序的证据留在 `unorderable`——两者都不计入四值。
+    `support` 只算「仍然成立」的支持；被更晚流水覆盖的更早证据留在 `superseded`。
+    三类**不可用**证据各自单列、都不计入四值：`unorderable`（缺排序键）、
+    `incomplete`（结构残缺）、`identity_conflict`（事件 id 重复）。
     """
 
     value: str
@@ -111,6 +116,8 @@ class Candidate:
     negation: tuple[Evidence, ...] = ()
     superseded: tuple[Evidence, ...] = ()
     unorderable: tuple[Evidence, ...] = ()
+    incomplete: tuple[Evidence, ...] = ()
+    identity_conflict: tuple[Evidence, ...] = ()
 
     @property
     def status(self) -> Status:
@@ -124,28 +131,56 @@ class Candidate:
             "negation": [e.to_dict() for e in self.negation],
             "superseded": [e.to_dict() for e in self.superseded],
             "unorderable": [e.to_dict() for e in self.unorderable],
+            "incomplete": [e.to_dict() for e in self.incomplete],
+            "identity_conflict": [e.to_dict() for e in self.identity_conflict],
         }
 
 
 @dataclass(frozen=True)
 class Attribute:
-    """一个属性（holder / custodian / location）的全部候选与证据。"""
+    """一个属性（holder / custodian / location）的全部候选与证据。
+
+    除候选外，属性带着四类**不能让结论落地**的证据：`unordered`（缺排序键）、
+    `incomplete`（结构残缺）、`identity_conflict`（事件 id 重复），以及两个来自
+    客体存在窗口的标记 `existence_conflict` / `existence_incomplete`。
+    """
 
     name: str
     subject: str
     candidates: tuple[Candidate, ...] = ()
     unordered: tuple[Evidence, ...] = ()
+    incomplete: tuple[Evidence, ...] = ()
+    identity_conflict: tuple[Evidence, ...] = ()
+    existence_conflict: bool = False
+    existence_incomplete: bool = False
 
     @property
     def supported(self) -> tuple[Candidate, ...]:
         return tuple(c for c in self.candidates if c.support)
 
     @property
+    def blocked_by(self) -> tuple[str, ...]:
+        """让该属性给不出唯一结论的原因，按形态优先级排列。"""
+        reasons: list[str] = []
+        if self.existence_conflict:
+            reasons.append(RESOLUTION_EXISTENCE_CONFLICT)
+        if self.existence_incomplete:
+            reasons.append(RESOLUTION_EXISTENCE_INCOMPLETE)
+        if self.unordered:
+            reasons.append(RESOLUTION_UNORDERED)
+        if self.incomplete:
+            reasons.append(RESOLUTION_INCOMPLETE)
+        if self.identity_conflict:
+            reasons.append(RESOLUTION_IDENTITY_CONFLICT)
+        return tuple(reasons)
+
+    @property
     def resolution(self) -> str:
         if any(c.support and c.negation for c in self.candidates):
             return RESOLUTION_CONFLICT
-        if self.unordered:
-            return RESOLUTION_UNORDERED
+        blocked = self.blocked_by
+        if blocked:
+            return blocked[0]
         supported = self.supported
         if len(supported) > 1:
             return RESOLUTION_MULTI
@@ -158,8 +193,13 @@ class Attribute:
     def status(self) -> Status:
         if any(c.support and c.negation for c in self.candidates):
             return Status.BOTH
+        if self.existence_conflict:
+            # 存在窗口自相矛盾：冲突必须与「没有存在记录」区分开
+            return Status.BOTH
+        if self.blocked_by:
+            return Status.UNKNOWN
         supported = self.supported
-        if len(supported) == 1 and not supported[0].negation and not self.unordered:
+        if len(supported) == 1 and not supported[0].negation:
             return Status.TRUE
         if not supported and any(c.negation for c in self.candidates):
             return Status.FALSE
@@ -174,8 +214,16 @@ class Attribute:
     @property
     def gaps(self) -> tuple[str, ...]:
         gaps: list[str] = []
+        if self.existence_conflict:
+            gaps.append("客体的存在窗口自相矛盾，依赖它的结论不作定论")
+        if self.existence_incomplete:
+            gaps.append("客体的端点事件结构残缺，依赖它的结论不作定论")
         if self.unordered:
             gaps.append(f"{len(self.unordered)} 笔事件缺 when_sort，无法定序")
+        if self.incomplete:
+            gaps.append(f"{len(self.incomplete)} 笔事件结构残缺，不参与状态计算")
+        if self.identity_conflict:
+            gaps.append(f"{len(self.identity_conflict)} 笔事件 id 重复，身份冲突")
         resolution = self.resolution
         if resolution == RESOLUTION_MULTI:
             gaps.append("同一时刻有多个候选受方，未定序")
@@ -194,8 +242,13 @@ class Attribute:
             "status": self.status.value,
             "resolution": self.resolution,
             "value": self.value,
+            "blocked_by": list(self.blocked_by),
             "candidates": [c.to_dict() for c in self.candidates],
             "unordered": [e.to_dict() for e in self.unordered],
+            "incomplete": [e.to_dict() for e in self.incomplete],
+            "identity_conflict": [e.to_dict() for e in self.identity_conflict],
+            "existence_conflict": self.existence_conflict,
+            "existence_incomplete": self.existence_incomplete,
             "gaps": list(self.gaps),
         }
 
@@ -229,6 +282,7 @@ class Existence:
     start: tuple[Evidence, ...] = ()
     end: tuple[Evidence, ...] = ()
     unordered: tuple[Evidence, ...] = ()
+    blocked: tuple[Evidence, ...] = ()
     created: Claim = Claim("created")
     ended: Claim = Claim("ended")
 
@@ -262,6 +316,7 @@ class Existence:
             "start": [e.to_dict() for e in self.start],
             "end": [e.to_dict() for e in self.end],
             "unordered": [e.to_dict() for e in self.unordered],
+            "blocked": [e.to_dict() for e in self.blocked],
             "created": self.created.to_dict(),
             "ended": self.ended.to_dict(),
         }

@@ -12,7 +12,9 @@
 但那是展示用结论：多值受方只取第一个，同刻两笔按 id 序取一笔。推演若拿它当事实，就会把
 「未定序」当成「已确定」。
 
-本模块读同一批卡片，但产出证据：候选全留、冲突不裁决、缺排序时间不算确定。
+本模块读同一批卡片，但产出证据：候选全留、冲突不裁决、缺排序时间不算确定。**残缺输入与
+矛盾输入同样不给确定结论**：结构残缺的事件、身份冲突的事件、自相矛盾的存在窗口，都只留证据，
+结论挂起。
 
 ## 使用入口和一个最小例子
 
@@ -27,6 +29,7 @@ holder.resolution                  # "determined"
 holder.value                       # 移交事件的受方
 holder.candidates[0].support[0].card_id   # 事件卡 id
 
+state.same_instant_peers("ev-tide-transfer")   # 同刻的其它事件（按需查）
 state.to_dict()                    # 确定性 JSON，用来比较两次加载是否一致
 state.to_json()                    # 同一份数据的 JSON 文本（不含根目录路径）
 state.issues                       # 扫描期发现（如重复 id），原样保留
@@ -39,14 +42,14 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 | 想查什么 | 入口 | 给出什么 |
 |---|---|---|
 | 实体身份 | `state.entities` | 稳定 id、类型、来源（卡片相对路径 + 内容指纹 + 治理状态）；只被引用、没有卡的 id 记为「仅引用」 |
-| 存在状态 | `state.existence(id)` | 开窗与关窗证据、存在区间，以及 `created` / `ended` 两个断言；开窗与关窗矛盾（先死后生、或同刻既开又关）时不给区间，`interval_conflict` 为 `true` |
+| 存在状态 | `state.existence(id)` | 开窗与关窗证据、存在区间，以及 `created` / `ended` 两个断言；端点事件结构残缺或身份冲突时进 `blocked`、不产生边界；开窗与关窗矛盾（先死后生、或同刻既开又关）时不给区间，`interval_conflict` 为 `true` |
 | 持有关系 | `state.holder(id)` | 当前持有人候选与证据 |
 | 保管关系 | `state.custodian(id)` | 当前保管人候选与证据；与持有互不影响 |
 | 空间位置 | `state.location(id)` | 当前地点候选与证据 |
-| 时间顺序 | `state.timeline` | 每笔事件的原始 `when`（故事内时间）、`when_sort`（排序键）、排序依据、同刻分组 |
-| 不确定性 | 每个属性各自带 | `status` / `resolution` / `unordered` / `gaps` |
+| 时间顺序 | `state.timeline`、`state.same_instant_peers(id)` | 每笔事件的原始 `when`（故事内时间）、`when_sort`（排序键）、排序依据；`instant_size` 是同刻可定序事件数（含自己），同刻成员按需查；结构残缺原因在 `structural_errors`，身份冲突在 `identity_conflict` |
+| 不确定性 | 每个属性各自带 | `status` / `resolution` / `blocked_by` / `candidates` / `unordered` / `incomplete` / `identity_conflict` / `existence_conflict` / `existence_incomplete` / `gaps` |
 | 来源追踪 | 每条证据 | 卡片 id、相对路径、文件内容 sha256、卡片 `status`、字段、事件 id |
-| 异常 | `state.anomalies` | 存在窗口外的事件等：证据保留，但不进状态 |
+| 异常 | `state.anomalies` | 存在窗口外的事件、端点重复与顺序矛盾、事件 id 重复 |
 | 读不出来的卡 | `state.unreadable` | 相对路径与解析错误 |
 
 ## 怎样理解结果
@@ -62,53 +65,76 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 | `Unknown` | 无支持，无否定 |
 | `Both` | 同时有支持与否定 |
 
-属性层 `status` 是候选层的聚合，方便一眼看结论：
+属性层 `status` 是候选层的聚合：
 
 | 属性 `status` | 什么时候 |
 |---|---|
-| `True` | 唯一候选有支持、无否定，且该属性没有未定序证据 |
-| `Both` | 存在候选同时有支持与否定（冲突） |
+| `True` | 唯一候选有支持、无否定，且没有阻塞原因 |
+| `Both` | 存在候选同时有支持与否定（冲突），或客体的存在窗口自相矛盾 |
 | `False` | 没有候选有支持，但存在被否定的候选 |
-| `Unknown` | 其余：无证据、多值候选、未定序 |
+| `Unknown` | 其余：无证据、多值候选、未定序、结构残缺、身份冲突 |
 
-第一版的三类属性上，被否定的候选总有替代结论，所以属性层 `False` 基本不出现；`False`
-主要落在候选层（被更晚流水覆盖的旧值）。
+**`Unknown` 与 `Both` 必须保持区别**：存在窗口自相矛盾是 `Both`（两条存在说法真的打架），
+没有存在记录是 `Unknown`（fail-open，照旧不限制）。第一版的三类属性上，被否定的候选总有
+替代结论，所以属性层 `False` 基本不出现；`False` 主要落在候选层（被更晚流水覆盖的旧值）。
 
 ### 结论形态（`resolution`）
 
 | 值 | 含义 | `value` |
 |---|---|---|
-| `determined` | 唯一结论 | 给出 |
-| `conflict` | 冲突：候选互为否定 | `None` |
+| `conflict` | 候选同时有支持与否定 | `None` |
+| `existence-conflict` | 客体的存在窗口自相矛盾；依赖它的属性事件证据保留，但不作定论 | `None` |
+| `existence-incomplete` | 客体的端点事件结构残缺或身份冲突；依赖它的结论不作定论 | `None` |
+| `unordered` | 该属性有缺 `when_sort` 的事件 | `None` |
+| `incomplete-evidence` | 该属性有结构残缺的事件 | `None` |
+| `identity-conflict` | 该属性有 id 重复的事件 | `None` |
 | `multi-candidate` | 多个候选，未定序（单个事件多值受方） | `None` |
-| `unordered` | 存在缺 `when_sort` 的事件证据 | `None` |
+| `determined` | 唯一结论 | 给出 |
 | `assertion-only` | 只有作者断言，没有事件流水 | 给出（见下） |
-| `no-evidence` | 没有任何相关证据 | `None` |
+| `no-evidence` | 没有任何支持证据 | `None` |
+
+多个形态同时成立时按这个优先级取一个：`conflict` → `existence-conflict` →
+`existence-incomplete` → `unordered` → `incomplete-evidence` → `identity-conflict` →
+`multi-candidate` → `determined` → `assertion-only` → `no-evidence`；`blocked_by` 列出**全部**
+阻塞原因，不只优先级最高的那一个。
 
 `assertion-only` 时的 `True` 只表示「有断言支持、无否定」，**不等于经过流水验证**：证据性质看
 `evidence.kind` 与 `resolution`。
 
-多个形态同时成立时按这个优先级取一个：`conflict` → `unordered` → `multi-candidate` →
-`determined` → `assertion-only` → `no-evidence`。
-
 ### 四值之外单独保留的信息
 
 - `candidates`：全部候选值，各带 `support`（仍然成立的支持）、`negation`（否定）、
-  `superseded`（被更晚流水覆盖的更早证据）、`unorderable`（无法定序的证据）
-- `unordered`：该属性上无法定序的事件证据
-- `gaps`：按 `resolution` 派生的缺口说明（人读）
+  `superseded`（被更晚流水覆盖的更早证据）、`unorderable`（无法定序的证据）、
+  `incomplete`（结构残缺事件的受方）、`identity_conflict`（id 重复事件的受方）
+- 属性级：`unordered` / `incomplete` / `identity_conflict` 三类不可用证据，以及
+  `existence_conflict` / `existence_incomplete` 两个来自存在窗口的标记
+- `gaps`：按形态派生的缺口说明（人读）
 
-### 否定从哪里来
+### 否定从哪里来（逐条判相容）
+
+候选 v 的否定 = **与 v 不相容、且不在 v 支持里**的证据。
 
 | 来源 | 例子 |
 |---|---|
 | 严格更晚的同属性流水确立别的值 | 更晚的移交否定了更早的持有人 |
-| 同刻互斥候选 | 同刻**不同事件**受方不同 → 互为否定（同一事件内多值不算） |
-| 断言与流水打架 | 卡上 `owns` 与流水最终受方不一致 → 双方都记 `Both` |
-| 断言互搏 | 两张卡断言同一客体的不同持有者 → 互为否定 |
+| 同刻**不同事件**互斥候选 | 同刻两笔移交受方不同 → 互为否定（同一事件内多值不算） |
+| 断言与流水打架 | 断言值不在当前组受方里 → 那些事件否定该断言候选，该断言否定其它候选 |
+| 断言互搏 | 断言值 ≠ 候选值 → 互为否定 |
 | 存在窗口关闭 | 销毁之后的事件不进状态，进 `anomalies` |
 
-**「没提到」不是否定**：没有任何证据时是 `Unknown`。协议没有写法的否定，本层不补造。
+**同一份证据不得同时出现在同一候选的支持与否定里**——实现按证据身份守卫，S15 直接核验
+证据列表。「没提到」不是否定：没有任何证据时是 `Unknown`。协议没有写法的否定，本层不补造。
+
+### 什么事件不参与状态计算
+
+| 情况 | 判据 | 处理 |
+|---|---|---|
+| 缺 `when_sort` 或写坏 | `ordering = unorderable` | 留证据，不折叠 |
+| `event_kind` 不在词表内（含 `x-` 实验值） | `ordering = unorderable` | 同上 |
+| 结构残缺：缺必填腿、必填腿为空、腿写坏、`when` 形状错 | `structural_errors` 非空 | 留证据与原因，不折叠，**不覆盖更早的有效证据** |
+| 事件 id 重复 | `identity_conflict` | 两条都留，都不折叠，另记 `duplicate-identity` 异常 |
+
+必填腿定义复用 `ledger.REQUIRED_LEGS`，形状错的原因取 `event_view` 的 `shape_errors`。
 
 ## 折叠规则（实现必须照做）
 
@@ -117,22 +143,31 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 2. 只有 `type: event` 且 `event_kind` 在词表内的事件卡参与折叠；`x-` 实验事件的腿表未知，
    只保留为未定序证据。
 3. 有 `when_sort` 的事件按 `when_sort` 分组；同刻没有先后，id 只作输出稳定键，不当时序。
+   **同刻关系用共享时间组表示**：事件上只存 `instant_size`，成员用 `same_instant_peers()` 按需查。
 4. 缺 `when_sort` 的事件不参与折叠，进 `unordered`；该属性因此不能是 `determined`。
-5. 三个属性各自独立折叠：持有看 `transfer` / `grant` 的 `to`，保管看 `custody` 的 `to`，
+5. 结构残缺或身份冲突的事件不参与折叠：进 `incomplete` / `identity_conflict`，不作支持、
+   不作否定、不覆盖更早的有效证据；该属性因此不能是 `determined`。
+6. 三个属性各自独立折叠：持有看 `transfer` / `grant` 的 `to`，保管看 `custody` 的 `to`，
    位置看 `move` 的 `to`。同刻不同属性的事件互不冲突。
-6. 存在窗口：`birth` / `create` 开窗，`death` / `destroy` 关窗，`transform` 关旧开新；
-   缺排序键的端点不产生边界，但保留为未定序证据；同一端点多次取最早。
-7. 事件落在窗口外 → 进 `anomalies`，既不作支持也不作否定。
-8. 当前支持 = 该属性上 `when_sort` 最大的那一组事件的受方（同刻多笔全算）；更早的组被覆盖，
-   证据仍留在候选里但不再算支持（候选因此可能是 `False`）。同刻组内，不同事件之间互为否定，
-   同一事件内多值不互为否定。
-9. 单个事件 `to` 多值：候选全留，不互为否定；属性 `multi-candidate`、`Unknown`。
-10. 断言：流水存在时按协议口径对账（最终受方；未定序时取交集），不一致则断言候选与流水
-    候选都记 `Both`；没有流水时作支持，`assertion-only`。
-11. 断言来自任何治理状态的卡片（`draft` / `trial` / `canon` / `archived` 一律收），证据上带
-    卡片 `status`，采不采信由下游决定。
+7. 存在窗口：`birth` / `create` 开窗，`death` / `destroy` 关窗，`transform` 关旧开新；
+   缺排序键的端点不产生边界但保留为未定序证据；结构残缺或身份冲突的端点不产生边界、进
+   `blocked`；同一端点多次取最早。
+8. 开窗与关窗矛盾（关窗更早，或同刻既开又关）时不给区间（`interval_conflict`），并且
+   **依赖它的属性事件不作定论**（`existence-conflict`，`status = Both`）——冲突不许被当成
+   「没有边界」而释放限制。
+9. 事件落在**明确**的存在窗口外 → 进 `anomalies`，既不作支持也不作否定。
+10. 当前支持只算 `when_sort` 最大的那一组事件的受方（同刻多笔全算）；更早的组被覆盖，
+    证据仍留在 `superseded` 里但不再算支持（候选因此可能是 `False`）。
+11. 单个事件 `to` 多值：候选全留，不互为否定；属性 `multi-candidate`、`Unknown`。
+12. 断言：流水存在时按协议口径对账（最终受方；未定序时取交集），不一致则断言候选与流水
+    候选都记 `Both`；没有流水时作支持，`assertion-only`。断言来自任何治理状态的卡片，
+    证据上带卡片 `status`，采不采信由下游决定。
+13. 否定逐条判相容，且在**全部支持证据落位之后**计算；同一份证据不得同时出现在同一候选的
+    支持与否定里。
 
-## 十个验收场景的预期
+## 验收场景
+
+### 首轮（S01–S10）
 
 | 编号 | 场景 | 预期 |
 |---|---|---|
@@ -146,6 +181,19 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 | S08 | 持有者与保管者不同 | 两个属性各自 `determined`，值不同 |
 | S09 | 重复加载 | 同一目录两次加载、换目录加载，`to_dict()` 逐字节相同 |
 | S10 | 完成整个读取 | 世界目录的字节与文件清单前后一致 |
+
+### 二次审计追加（S11–S17）
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| S11 | 先销毁、后创造、再移动 | 存在冲突不释放移动限制：`existence-conflict` / `Both` / `value=None`，移动证据保留 |
+| S12 | 同刻创造与销毁，随后移交 | 后续移交不能无条件确定：`existence-conflict` |
+| S13 | 移交缺少执行者 | 保留残缺记录与原因，`incomplete-evidence` / `Unknown`，不产生确定持有人 |
+| S13b | 有效移交之后跟一笔残缺移交 | 更早的有效证据不被覆盖；属性仍不作定论 |
+| S14 | 接收方列表部分损坏 | 不得只取剩余合法值形成确定结论：`incomplete-evidence` |
+| S15 | 同刻冲突移交叠加持有断言 | **逐条核验**支持与否定证据来源；同一份证据不得同时出现在两边 |
+| S16 | 相同事件 id 出现两次 | 两条都留、都标 `identity_conflict`、都不进状态；另记 `duplicate-identity` 异常 |
+| S17 | 大量事件同时发生 | 事件上不存同伴清单，序列化规模线性增长（同刻成员按需查） |
 
 ## 查询的边界行为
 
@@ -162,30 +210,34 @@ state.issues                       # 扫描期发现（如重复 id），原样�
 - **不下判语**：不改协议、不改审计行为、不重开 `spine/`。
 - **不接 LLM、不做推演、不做前端**。
 - 解析失败的卡片只记入 `unreadable`，不参与状态。
+- **未定序的端点事件仍 fail-open**：只有矛盾（`existence-conflict`）与残缺
+  （`existence-incomplete`）才阻塞依赖它的结论；缺排序键的端点照旧不产生边界。
+- **同刻大规模互斥候选时，否定证据列表本身仍可能平方增长**：本版只保证时间线的同刻关系
+  存储是线性的（S17）。
 
 ## 文件清单
 
 | 文件 | 是什么 |
 |---|---|
 | `__init__.py` | 对外入口：`load_world_state` 与公开类型 |
-| `evidence.py` | 证据与四值：`Status`、`EvidenceKind`、`Evidence`、候选与断言 |
-| `timeline.py` | 事件卡 → 时间线：原始时间、排序依据、同刻分组、未定序 |
+| `evidence.py` | 证据与四值：`Status`、`EvidenceKind`、`Evidence`、候选、属性、存在声明、异常 |
+| `timeline.py` | 卡片指纹、事件卡 → 时间线：原始时间、排序依据、共享时间组、未定序、结构残缺、身份冲突 |
 | `state.py` | 窗口感知的证据折叠：三个属性、存在声明、异常 |
-| `world.py` | `WorldState`、查询入口、`to_dict()` |
+| `world.py` | `WorldState`、查询入口、`to_dict()` / `to_json()` |
 | `README.md` | 本文件：架构、状态字段与证据语义 |
-| `tests/run_tests.py` | S01–S10 与守卫断言（不引 pytest） |
+| `tests/run_tests.py` | 52 项检查：四值与证据、折叠规则、S01–S17、三把锁（不引 pytest） |
 
 ## 维护地图
 
 | 要改什么 | 主要代码 | 测试证据 |
 |---|---|---|
-| 证据与四值 | `simulation/evidence.py` | 四值与证据字段检查 |
-| 时间线与排序依据 | `simulation/timeline.py` | S02、S09、同刻分组检查 |
-| 属性折叠与存在窗口 | `simulation/state.py` | S01–S08 |
-| 查询入口与序列化 | `simulation/world.py` | S09、S10 |
-| 依赖方向与只读 | 全部 | AST 锁：不得 import `judges/`、`canonlint`、`classlint`、`spine`；不得有写文件调用；不得出现灰港的人物、物品 id 与事件数量 |
+| 证据与四值 | `simulation/evidence.py` | 四值与证据字段检查、属性聚合 |
+| 时间线、排序依据与同刻组 | `simulation/timeline.py` | S02、S09、S17、同刻分组、结构残缺判定 |
+| 属性折叠与存在窗口 | `simulation/state.py` | S01–S08、S11–S16、折叠规则各条 |
+| 查询入口与序列化 | `simulation/world.py` | S09、S10、边界行为 |
+| 依赖方向与只读 | 全部 | 三把锁：不得 import `judges/`、`canonlint`、`classlint`、`spine`；不得有写文件调用；不得出现灰港的人物、物品 id 与事件数量 |
 
 ## 文档入口
 
 本文件同时是模块架构说明与状态字段、证据语义说明。使用教程与维护指南尚不存在；PR 描述里
-给出十个场景的实际结果与仓库原有回归结果。
+给出验收场景的实际结果与仓库原有回归结果。

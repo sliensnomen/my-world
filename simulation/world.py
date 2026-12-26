@@ -14,7 +14,8 @@ import store
 from .evidence import (Anomaly, Attribute, Entity, EvidenceKind, Existence,
                        Unreadable)
 from .state import AXES, fold
-from .timeline import CardRef, TimelineEntry, build_cards, read_timeline
+from .timeline import (CardRef, TimelineEntry, build_cards, read_timeline,
+                       same_instant_peers)
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,10 @@ class WorldState:
         self._require(subject)
         found = self.existences.get(subject)
         return found if found is not None else Existence(subject)
+
+    def same_instant_peers(self, card_id: str) -> tuple[str, ...]:
+        """与该事件同刻（when_sort 相同）的其它可定序事件 id，按需计算。"""
+        return same_instant_peers(self.timeline, card_id)
 
     def to_dict(self) -> dict:
         return {

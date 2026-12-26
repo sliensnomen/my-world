@@ -1,7 +1,14 @@
-"""事件卡 → 时间线：原始时间、排序依据、同刻分组、未定序。
+"""事件卡 → 时间线：原始时间、排序依据、同刻分组、未定序与结构残缺。
 
 只读。同刻没有先后（协议 1.8）：本模块只按 when_sort 分组，id 只用来让输出稳定，
 不当成时序。缺排序键、event_kind 不在词表内的事件不参与折叠，但必须留在时间线里。
+
+同刻关系用**共享时间组**表示：每个事件只存 `instant_size`（同刻可定序事件数，含自己），
+同刻成员按需用 `same_instant_peers()` 查——事件上不存同伴清单，存储不随同刻事件数平方增长。
+
+结构残缺（缺必填腿、必填腿为空、腿写坏、`when` / `when_sort` 形状错）用
+`ledger.REQUIRED_LEGS` 与 `event_view` 的 `shape_errors` 判定，原始事件与错误原因都保留。
+事件 id 重复（身份冲突）逐条标出，两条都留、都不参与状态计算。
 """
 from __future__ import annotations
 
@@ -43,11 +50,18 @@ class TimelineEntry:
     declared: tuple[str, ...]
     bad_legs: tuple[str, ...]
     shape_errors: tuple[str, ...]
-    same_instant: tuple[str, ...] = ()
+    structural_errors: tuple[str, ...] = ()
+    identity_conflict: bool = False
+    instant_size: int = 0
 
     @property
     def orderable(self) -> bool:
         return self.ordering is Ordering.WHEN_SORT
+
+    @property
+    def usable(self) -> bool:
+        """结构完整且身份唯一——只有这样的事件才参与状态计算。"""
+        return not self.structural_errors and not self.identity_conflict
 
     def leg(self, name: str) -> tuple[str, ...]:
         for key, ids in self.legs:
@@ -71,7 +85,9 @@ class TimelineEntry:
             "declared": list(self.declared),
             "bad_legs": list(self.bad_legs),
             "shape_errors": list(self.shape_errors),
-            "same_instant": list(self.same_instant),
+            "structural_errors": list(self.structural_errors),
+            "identity_conflict": self.identity_conflict,
+            "instant_size": self.instant_size,
         }
 
 
@@ -94,6 +110,37 @@ def build_cards(entries) -> dict[str, CardRef]:
             superseded_by=superseded if isinstance(superseded, str) else None,
         )
     return cards
+
+
+def structural_errors(view) -> tuple[str, ...]:
+    """结构残缺的原因。必填腿定义复用 `ledger.REQUIRED_LEGS`；形状错取 `shape_errors`。"""
+    errors: list[str] = []
+    required = event_ledger.REQUIRED_LEGS.get(view.kind) if isinstance(view.kind, str) else None
+    for leg in required or ():
+        if leg not in view.declared:
+            errors.append(f"缺必填腿 `{leg}`（{view.kind} 必填）")
+        elif leg not in view.bad_legs and not view.legs.get(leg):
+            errors.append(f"必填腿 `{leg}` 为空")
+    errors.extend(view.shape_errors)
+    return tuple(errors)
+
+
+def same_instant_peers(timeline, card_id: str) -> tuple[str, ...]:
+    """与该事件同刻（when_sort 相同）的其它可定序事件 id，按 id 稳定序。
+
+    需要时再算：事件上只存同刻事件数，不存同伴清单。
+    """
+    target = None
+    for entry in timeline:
+        if (entry.card_id or entry.rel) == card_id:
+            target = entry
+            break
+    if target is None or not target.orderable:
+        return ()
+    instant = target.when_sort
+    return tuple(sorted((e.card_id or e.rel) for e in timeline
+                        if e.orderable and e.when_sort == instant
+                        and (e.card_id or e.rel) != card_id))
 
 
 def read_timeline(entries, cards: dict[str, CardRef]) -> tuple[TimelineEntry, ...]:
@@ -129,22 +176,26 @@ def read_timeline(entries, cards: dict[str, CardRef]) -> tuple[TimelineEntry, ..
             "declared": tuple(sorted(view.declared)),
             "bad_legs": tuple(sorted(view.bad_legs)),
             "shape_errors": tuple(view.shape_errors),
+            "structural_errors": structural_errors(view),
         })
     prelim.sort(key=lambda item: (
         0 if item["ordering"] is Ordering.WHEN_SORT else 1,
         item["when_sort"] if item["ordering"] is Ordering.WHEN_SORT else 0.0,
         item["card_id"] or item["rel"]))
-    instants: dict[float, list[str]] = {}
+    identity_counts: dict[str, int] = {}
+    for item in prelim:
+        key = item["card_id"] or item["rel"]
+        identity_counts[key] = identity_counts.get(key, 0) + 1
+    instants: dict[float, int] = {}
     for item in prelim:
         if item["ordering"] is Ordering.WHEN_SORT:
-            instants.setdefault(item["when_sort"], []).append(item["card_id"] or item["rel"])
+            instants[item["when_sort"]] = instants.get(item["when_sort"], 0) + 1
     out: list[TimelineEntry] = []
     for item in prelim:
-        peers: tuple[str, ...] = ()
-        if item["ordering"] is Ordering.WHEN_SORT:
-            group = instants[item["when_sort"]]
-            if len(group) > 1:
-                me = item["card_id"] or item["rel"]
-                peers = tuple(sorted(x for x in group if x != me))
-        out.append(TimelineEntry(same_instant=peers, **item))
+        key = item["card_id"] or item["rel"]
+        out.append(TimelineEntry(
+            identity_conflict=identity_counts[key] > 1,
+            instant_size=instants.get(item["when_sort"], 0)
+            if item["ordering"] is Ordering.WHEN_SORT else 0,
+            **item))
     return tuple(out)
