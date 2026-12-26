@@ -28,6 +28,8 @@ holder.value                       # 移交事件的受方
 holder.candidates[0].support[0].card_id   # 事件卡 id
 
 state.to_dict()                    # 确定性 JSON，用来比较两次加载是否一致
+state.to_json()                    # 同一份数据的 JSON 文本（不含根目录路径）
+state.issues                       # 扫描期发现（如重复 id），原样保留
 ```
 
 全程只读：不写文件，不在磁盘上建缓存。
@@ -91,9 +93,10 @@ state.to_dict()                    # 确定性 JSON，用来比较两次加载�
 
 ### 四值之外单独保留的信息
 
-- `candidates`：全部候选值，各带 `support`（支持证据）与 `negation`（否定证据）
-- `unordered`：存在但无法定序的事件证据
-- `gaps`：缺什么证据的人读说明
+- `candidates`：全部候选值，各带 `support`（仍然成立的支持）、`negation`（否定）、
+  `superseded`（被更晚流水覆盖的更早证据）、`unorderable`（无法定序的证据）
+- `unordered`：该属性上无法定序的事件证据
+- `gaps`：按 `resolution` 派生的缺口说明（人读）
 
 ### 否定从哪里来
 
@@ -143,6 +146,12 @@ state.to_dict()                    # 确定性 JSON，用来比较两次加载�
 | S08 | 持有者与保管者不同 | 两个属性各自 `determined`，值不同 |
 | S09 | 重复加载 | 同一目录两次加载、换目录加载，`to_dict()` 逐字节相同 |
 | S10 | 完成整个读取 | 世界目录的字节与文件清单前后一致 |
+
+## 查询的边界行为
+
+- 查询一个世界里不存在的 id（既没有卡片、也没被任何事件或断言引用）→ 抛 `KeyError`。
+- 传入一个不像世界仓库的目录 → 抛 `ValueError`。
+- `to_dict()` / `to_json()` 不含根目录路径：同一份世界换目录加载，结果逐字节相同。
 
 ## 现在明确做不到的事
 

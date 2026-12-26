@@ -876,6 +876,79 @@ def check_unknown_id_and_wrong_directory():
             raise AssertionError("把空目录当世界加载没有抛 ValueError")
 
 
+# ---- 6. 三把锁 ------------------------------------------------------------
+
+FORBIDDEN_IMPORTS = {"judges", "canonlint", "classlint", "spine", "unified", "econ",
+                     "serve", "re", "yaml", "subprocess"}
+FORBIDDEN_CALLS = {"derive_state", "state_certainty", "final_acts_by_object",
+                   "ordered_events", "derive_membership", "endpoint_boundaries",
+                   "existence_windows"}
+WRITE_ATTRS = {"write_text", "write_bytes", "writelines", "mkdir", "unlink", "rmdir",
+               "rename", "touch", "chmod", "symlink_to", "copy", "copytree", "rmtree",
+               "move", "replace"}
+FORBIDDEN_TEXT = ("lin-wan", "tide-lamp", "tide-office", "grey-harbor", "ev-tide",
+                  "灰港", "examples/")
+ONE_X_FILES = [ROOT / "canonlint.py", ROOT / "serve.py", ROOT / "econ.py",
+               ROOT / "ledger.py", ROOT / "classlint" / "classlint.py",
+               *sorted((ROOT / "store").glob("*.py")),
+               *sorted((ROOT / "judges").rglob("*.py")),
+               *sorted((ROOT / "unified").glob("*.py")),
+               *sorted((ROOT / "spine").glob("*.py"))]
+
+
+def _imports(tree) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def check_dependency_direction_lock():
+    problems: list[str] = []
+    for path in sorted((ROOT / "simulation").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for name in sorted(_imports(tree)):
+            if name in FORBIDDEN_IMPORTS:
+                problems.append(f"{path.name} 不得 import {name}")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_CALLS:
+                problems.append(f"{path.name} 不得调用 {node.attr}（展示用派生状态）")
+    for path in ONE_X_FILES:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if "simulation" in _imports(tree):
+            problems.append(f"{path.relative_to(ROOT)} 不得 import simulation")
+    assert not problems, "；".join(problems)
+
+
+def check_read_only_lock():
+    problems: list[str] = []
+    for path in sorted((ROOT / "simulation").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in WRITE_ATTRS:
+                problems.append(f"{path.name}: 出现写调用 .{node.attr}")
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "open"):
+                for arg in node.args[1:]:
+                    if (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                            and any(c in arg.value for c in "wax+")):
+                        problems.append(f"{path.name}: open() 带写模式 {arg.value!r}")
+    assert not problems, "；".join(problems)
+
+
+def check_no_hardcoded_fixture():
+    problems: list[str] = []
+    for path in sorted((ROOT / "simulation").glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for needle in FORBIDDEN_TEXT:
+            if needle in text:
+                problems.append(f"{path.name}: 出现 {needle!r}")
+    assert not problems, "；".join(problems)
+
+
 CHECKS = [
     ("四值矩阵：True/False/Unknown/Both", check_status_matrix),
     ("证据保留来源与版本口径，且可序列化", check_evidence_keeps_provenance_and_serializes),
@@ -915,6 +988,9 @@ CHECKS = [
     ("悬空 id 记为仅引用实体，属性照常给候选", check_dangling_reference_is_reference_entity),
     ("解析失败的卡与重复 id 记入 unreadable / issues", check_unreadable_and_issues_are_recorded),
     ("未知 id 抛 KeyError，非世界目录抛 ValueError", check_unknown_id_and_wrong_directory),
+    ("依赖方向锁：simulation 不碰判定层，1.x 不碰 simulation", check_dependency_direction_lock),
+    ("只读锁：没有写文件调用", check_read_only_lock),
+    ("无硬编码锁：实现里没有灰港的 id 与 examples 路径", check_no_hardcoded_fixture),
 ]
 
 
