@@ -25,6 +25,9 @@ from simulation.evidence import _plain  # noqa: E402
 import store  # noqa: E402
 from simulation.timeline import build_cards, read_timeline  # noqa: E402
 from simulation.state import fold  # noqa: E402
+from simulation.evidence import (RESOLUTION_ASSERTION, RESOLUTION_CONFLICT,  # noqa: E402
+                                 RESOLUTION_DETERMINED, RESOLUTION_MULTI,
+                                 RESOLUTION_NONE, RESOLUTION_UNORDERED)
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -49,7 +52,7 @@ def entity_card(entry_id: str, type_: str = "character", *, status: str = "canon
 
 def event_card(entry_id: str, kind: str, *, when_sort=None, when=None,
                by=(), to=(), object=(), from_=(), result=(),
-               extra_sort: str = "") -> str:
+               extra_sort: str = "", extra: str = "") -> str:
     lines = [f"id: {entry_id}", f"title: {entry_id}", "type: event",
              "author: t", "date: 2026-01-01", "status: canon",
              "load_bearing: false", "canon_refs: []", "conflicts_with: []",
@@ -60,6 +63,8 @@ def event_card(entry_id: str, kind: str, *, when_sort=None, when=None,
         lines.append(f"when_sort: {when_sort}")
     if extra_sort:
         lines.append(extra_sort.rstrip("\n"))
+    if extra:
+        lines.append(extra.rstrip("\n"))
     lines.append(f"event_kind: {kind}")
     for name, ids in (("by", by), ("to", to), ("object", object),
                       ("from", from_), ("result", result)):
@@ -330,6 +335,274 @@ def check_transform_closes_old_and_opens_new():
     assert existences["lamp-2"].created.status is Status.TRUE
 
 
+# ---- 4. 属性折叠 ----------------------------------------------------------
+
+def _holder(root: Path, axis: str = "holder", subject: str = "lamp"):
+    attributes, _existences, _anomalies = _fold_of(root)
+    return attributes[(axis, subject)]
+
+
+def check_holder_from_flow_is_determined():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0,
+                                  by=("office",), to=("a",), object=("lamp",)),
+        })
+        holder = _holder(root)
+    assert holder.resolution == RESOLUTION_DETERMINED
+    assert holder.status is Status.TRUE
+    assert holder.value == "a"
+    assert [e.card_id for e in holder.candidates[0].support] == ["ev-give"]
+    assert holder.candidates[0].support[0].source_field == "transfer.to"
+    assert holder.unordered == ()
+
+
+def check_superseded_holder_is_false():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "b": entity_card("b"),
+            "office": entity_card("office", "faction"),
+            "ev-1": event_card("ev-1", "transfer", when_sort=1.0,
+                               by=("office",), to=("a",), object=("lamp",)),
+            "ev-2": event_card("ev-2", "transfer", when_sort=2.0,
+                               by=("a",), to=("b",), object=("lamp",)),
+        })
+        holder = _holder(root)
+    by_value = {c.value: c for c in holder.candidates}
+    assert holder.resolution == RESOLUTION_DETERMINED
+    assert holder.value == "b"
+    assert by_value["a"].status is Status.FALSE
+    assert [e.card_id for e in by_value["a"].superseded] == ["ev-1"]
+    assert [e.card_id for e in by_value["a"].negation] == ["ev-2"]
+    assert by_value["b"].status is Status.TRUE
+
+
+def check_same_value_same_instant_is_one_candidate():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-1": event_card("ev-1", "transfer", when_sort=2.0,
+                               by=("office",), to=("a",), object=("lamp",)),
+            "ev-2": event_card("ev-2", "transfer", when_sort=2.0,
+                               by=("office",), to=("a",), object=("lamp",)),
+        })
+        holder = _holder(root)
+    assert len(holder.candidates) == 1
+    assert holder.resolution == RESOLUTION_DETERMINED
+    assert holder.status is Status.TRUE
+    assert holder.value == "a"
+    assert [e.card_id for e in holder.candidates[0].support] == ["ev-1", "ev-2"]
+    assert holder.candidates[0].negation == ()
+
+
+def check_conflicting_same_instant_is_both():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "b": entity_card("b"),
+            "office": entity_card("office", "faction"),
+            "ev-1": event_card("ev-1", "transfer", when_sort=2.0,
+                               by=("office",), to=("a",), object=("lamp",)),
+            "ev-2": event_card("ev-2", "transfer", when_sort=2.0,
+                               by=("office",), to=("b",), object=("lamp",)),
+        })
+        holder = _holder(root)
+    by_value = {c.value: c for c in holder.candidates}
+    assert holder.resolution == RESOLUTION_CONFLICT
+    assert holder.status is Status.BOTH
+    assert holder.value is None
+    assert by_value["a"].status is Status.BOTH
+    assert by_value["b"].status is Status.BOTH
+    assert [e.card_id for e in by_value["a"].negation] == ["ev-2"]
+    assert [e.card_id for e in by_value["b"].negation] == ["ev-1"]
+
+
+def check_multi_recipient_keeps_candidates():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "b": entity_card("b"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0,
+                                  by=("office",), to=("a", "b"), object=("lamp",)),
+        })
+        holder = _holder(root)
+    assert holder.resolution == RESOLUTION_MULTI
+    assert holder.status is Status.UNKNOWN
+    assert holder.value is None
+    assert [c.value for c in holder.candidates] == ["a", "b"]
+    assert all(c.status is Status.TRUE for c in holder.candidates)
+    assert all(c.negation == () for c in holder.candidates)
+
+
+def check_unorderable_transfer_is_not_certain():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer",
+                                  by=("office",), to=("a",), object=("lamp",)),
+        })
+        holder = _holder(root)
+    assert holder.resolution == RESOLUTION_UNORDERED
+    assert holder.status is Status.UNKNOWN
+    assert holder.value is None
+    assert [e.card_id for e in holder.unordered] == ["ev-give"]
+    by_value = {c.value: c for c in holder.candidates}
+    assert by_value["a"].status is Status.UNKNOWN
+    assert [e.card_id for e in by_value["a"].unorderable] == ["ev-give"]
+    assert by_value["a"].support == ()
+
+
+def check_assertion_only_is_kept_with_its_nature():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "keeper": entity_card("keeper", extra="owns:\n- lamp"),
+        })
+        holder = _holder(root)
+    assert holder.resolution == RESOLUTION_ASSERTION
+    assert holder.status is Status.TRUE
+    assert holder.value == "keeper"
+    ev = holder.candidates[0].support[0]
+    assert ev.kind is EvidenceKind.ASSERTION
+    assert ev.source_field == "owns"
+    assert ev.rel == "entries/keeper.md"
+    assert ev.card_status == "canon"
+    assert len(ev.digest) == 64
+    assert ev.ordering is Ordering.NONE
+
+
+def check_assertion_vs_flow_is_both():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a", extra="owns:\n- lamp"),
+            "b": entity_card("b"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0,
+                                  by=("office",), to=("b",), object=("lamp",)),
+        })
+        holder = _holder(root)
+    by_value = {c.value: c for c in holder.candidates}
+    assert holder.resolution == RESOLUTION_CONFLICT
+    assert holder.status is Status.BOTH
+    assert holder.value is None
+    assert by_value["a"].status is Status.BOTH
+    assert [e.card_id for e in by_value["a"].negation] == ["ev-give"]
+    assert by_value["b"].status is Status.BOTH
+    assert [e.kind for e in by_value["b"].negation] == [EvidenceKind.ASSERTION]
+    assert [e.card_id for e in by_value["b"].negation] == ["a"]
+
+
+def check_assertion_clash_is_both():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a", extra="owns:\n- lamp"),
+            "b": entity_card("b", extra="owns:\n- lamp"),
+        })
+        holder = _holder(root)
+    by_value = {c.value: c for c in holder.candidates}
+    assert holder.resolution == RESOLUTION_CONFLICT
+    assert holder.status is Status.BOTH
+    assert holder.value is None
+    assert by_value["a"].status is Status.BOTH
+    assert [e.card_id for e in by_value["a"].negation] == ["b"]
+    assert [e.card_id for e in by_value["b"].negation] == ["a"]
+
+
+def check_unordered_plus_assertion_stays_unordered():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a", extra="owns:\n- lamp"),
+            "b": entity_card("b"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer",
+                                  by=("office",), to=("b",), object=("lamp",)),
+        })
+        holder = _holder(root)
+    assert holder.resolution == RESOLUTION_UNORDERED
+    assert holder.status is Status.UNKNOWN
+    assert holder.value is None
+
+
+def check_empty_recipient_leg_is_not_evidence():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "office": entity_card("office", "faction"),
+            "ev-empty": event_card("ev-empty", "transfer", when_sort=1.0,
+                                   by=("office",), object=("lamp",), extra="to: []"),
+            "ev-missing": event_card("ev-missing", "transfer", when_sort=2.0,
+                                     by=("office",), object=("lamp",)),
+        })
+        attributes, _existences, _anomalies = _fold_of(root)
+        # 事件本身仍留在时间线里（腿缺失由判定层管，本层不补造）
+        entries, _index, _issues = store.collect(root)
+        ids = [e.card_id for e in read_timeline(entries, build_cards(entries))]
+    assert ("holder", "lamp") not in attributes
+    assert ids == ["ev-empty", "ev-missing"]
+
+
+def check_out_of_window_event_is_anomaly():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "yard": entity_card("yard", "location"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-create": event_card("ev-create", "create", when_sort=1.0, object=("lamp",)),
+            "ev-move-1": event_card("ev-move-1", "move", when_sort=2.0,
+                                    object=("lamp",), to=("yard",)),
+            "ev-destroy": event_card("ev-destroy", "destroy", when_sort=3.0, object=("lamp",)),
+            "ev-move-2": event_card("ev-move-2", "move", when_sort=4.0,
+                                    object=("lamp",), to=("harbor",)),
+        })
+        attributes, existences, anomalies = _fold_of(root)
+    location = attributes[("location", "lamp")]
+    assert location.resolution == RESOLUTION_DETERMINED
+    assert location.value == "yard"
+    assert "harbor" not in [c.value for c in location.candidates]
+    kinds = [(a.kind, a.evidence.card_id) for a in anomalies]
+    assert ("outside-existence-window", "ev-move-2") in kinds, kinds
+    assert existences["lamp"].interval == (1.0, 3.0)
+
+
+def check_axes_are_independent():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "owner": entity_card("owner"),
+            "keeper": entity_card("keeper"),
+            "office": entity_card("office", "faction"),
+            "harbor": entity_card("harbor", "location"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=2.0,
+                                  by=("office",), to=("owner",), object=("lamp",)),
+            "ev-move": event_card("ev-move", "move", when_sort=2.0,
+                                  object=("lamp",), to=("harbor",)),
+            "ev-keep": event_card("ev-keep", "custody", when_sort=3.0,
+                                  by=("office",), to=("keeper",), object=("lamp",)),
+        })
+        attributes, _existences, _anomalies = _fold_of(root)
+    assert attributes[("holder", "lamp")].value == "owner"
+    assert attributes[("location", "lamp")].value == "harbor"
+    assert attributes[("custodian", "lamp")].value == "keeper"
+    for axis in ("holder", "custodian", "location"):
+        assert attributes[(axis, "lamp")].resolution == RESOLUTION_DETERMINED
+        assert attributes[(axis, "lamp")].status is Status.TRUE
+
+
 CHECKS = [
     ("四值矩阵：True/False/Unknown/Both", check_status_matrix),
     ("证据保留来源与版本口径，且可序列化", check_evidence_keeps_provenance_and_serializes),
@@ -342,6 +615,19 @@ CHECKS = [
     ("端点重复与先死后生记为异常", check_endpoint_conflicts_are_anomalies),
     ("未定序端点不产生边界但保留证据", check_unorderable_endpoint_has_no_boundary),
     ("transform 关旧窗、开新窗", check_transform_closes_old_and_opens_new),
+    ("流水给出唯一结论 → determined", check_holder_from_flow_is_determined),
+    ("被更晚流水覆盖的旧值 → 候选 False，证据留在 superseded", check_superseded_holder_is_false),
+    ("同刻两笔同值移交 → 一个候选，不判冲突", check_same_value_same_instant_is_one_candidate),
+    ("同刻两笔不同值移交 → Both，不按 id 裁决", check_conflicting_same_instant_is_both),
+    ("单事件多值受方 → 候选全留，Unknown", check_multi_recipient_keeps_candidates),
+    ("缺 when_sort 的移交 → unordered，不算确定", check_unorderable_transfer_is_not_certain),
+    ("只有作者断言 → assertion-only，证据性质保留", check_assertion_only_is_kept_with_its_nature),
+    ("断言与流水打架 → 双方 Both", check_assertion_vs_flow_is_both),
+    ("断言互搏 → 双方 Both", check_assertion_clash_is_both),
+    ("断言 + 未定序事件 → 仍是 unordered", check_unordered_plus_assertion_stays_unordered),
+    ("空 / 缺受方腿 → 不进证据，事件仍留时间线", check_empty_recipient_leg_is_not_evidence),
+    ("存在窗口外的事件 → 异常，不作有效状态", check_out_of_window_event_is_anomaly),
+    ("持有 / 保管 / 位置三个属性各自独立", check_axes_are_independent),
 ]
 
 
