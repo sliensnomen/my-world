@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from .evidence import (Anomaly, Attribute, Candidate, Claim, Entity, Evidence,
                        EvidenceKind, Existence, Ordering, Status, Unreadable)
+from .timeline import CardRef, TimelineEntry
 
 __all__ = [
-    "Anomaly", "Attribute", "Candidate", "Claim", "Entity", "Evidence",
-    "EvidenceKind", "Existence", "Ordering", "Status", "Unreadable",
+    "Anomaly", "Attribute", "Candidate", "CardRef", "Claim", "Entity", "Evidence",
+    "EvidenceKind", "Existence", "Ordering", "Status", "TimelineEntry",
+    "Unreadable",
 ]

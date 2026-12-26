@@ -22,6 +22,8 @@ sys.path.insert(0, str(ROOT))
 from simulation import (Attribute, Candidate, Evidence, EvidenceKind,  # noqa: E402
                         Ordering, Status)
 from simulation.evidence import _plain  # noqa: E402
+import store  # noqa: E402
+from simulation.timeline import build_cards, read_timeline  # noqa: E402
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -45,7 +47,8 @@ def entity_card(entry_id: str, type_: str = "character", *, status: str = "canon
 
 
 def event_card(entry_id: str, kind: str, *, when_sort=None, when=None,
-               by=(), to=(), object=(), from_=(), result=()) -> str:
+               by=(), to=(), object=(), from_=(), result=(),
+               extra_sort: str = "") -> str:
     lines = [f"id: {entry_id}", f"title: {entry_id}", "type: event",
              "author: t", "date: 2026-01-01", "status: canon",
              "load_bearing: false", "canon_refs: []", "conflicts_with: []",
@@ -54,6 +57,8 @@ def event_card(entry_id: str, kind: str, *, when_sort=None, when=None,
         lines.append(f"when: {when}")
     if when_sort is not None:
         lines.append(f"when_sort: {when_sort}")
+    if extra_sort:
+        lines.append(extra_sort.rstrip("\n"))
     lines.append(f"event_kind: {kind}")
     for name, ids in (("by", by), ("to", to), ("object", object),
                       ("from", from_), ("result", result)):
@@ -163,10 +168,101 @@ def check_attribute_aggregation():
     assert negated.value is None
 
 
+# ---- 2. 时间线 ------------------------------------------------------------
+
+def _timeline_of(root: Path):
+    entries, _index, _issues = store.collect(root)
+    return read_timeline(entries, build_cards(entries))
+
+
+def check_timeline_keeps_raw_time_and_basis():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "keeper": entity_card("keeper"),
+            "ev-text": event_card("ev-text", "transfer", when_sort=1.0, when="'第一年冬'",
+                                  by=("keeper",), to=("keeper",), object=("lamp",)),
+            "ev-num": event_card("ev-num", "move", when_sort=2.0, when=1207,
+                                 object=("lamp",), to=("lamp",)),
+        })
+        timeline = _timeline_of(root)
+    by_id = {e.card_id: e for e in timeline}
+    assert by_id["ev-text"].when == "第一年冬"
+    assert by_id["ev-text"].when_sort == 1.0
+    assert by_id["ev-text"].ordering is Ordering.WHEN_SORT
+    assert by_id["ev-text"].unorderable_reason is None
+    assert by_id["ev-text"].orderable is True
+    assert by_id["ev-num"].when == 1207
+    assert by_id["ev-num"].leg("to") == ("lamp",)
+    assert by_id["ev-num"].leg("object") == ("lamp",)
+    assert by_id["ev-num"].leg("by") == ()
+    assert [e.card_id for e in timeline] == ["ev-text", "ev-num"]
+    assert len(by_id["ev-text"].digest) == 64
+    assert by_id["ev-text"].card_status == "canon"
+    json.dumps([e.to_dict() for e in timeline], ensure_ascii=False, sort_keys=True)
+
+
+def check_timeline_groups_same_instant_without_ordering():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "ev-b": event_card("ev-b", "move", when_sort=2.0, object=("lamp",), to=("lamp",)),
+            "ev-a": event_card("ev-a", "move", when_sort=2.0, object=("lamp",), to=("lamp",)),
+            "ev-c": event_card("ev-c", "move", when_sort=3.0, object=("lamp",), to=("lamp",)),
+        })
+        timeline = _timeline_of(root)
+    by_id = {e.card_id: e for e in timeline}
+    assert by_id["ev-a"].same_instant == ("ev-b",)
+    assert by_id["ev-b"].same_instant == ("ev-a",)
+    assert by_id["ev-c"].same_instant == ()
+    # 同刻没有先后：id 只作输出稳定键，不改变 when_sort
+    assert by_id["ev-a"].when_sort == by_id["ev-b"].when_sort == 2.0
+
+
+def check_timeline_marks_unorderable_events():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "ev-nosort": event_card("ev-nosort", "transfer", by=("lamp",), to=("lamp",),
+                                    object=("lamp",)),
+            "ev-exp": event_card("ev-exp", "x-lab-ritual", when_sort=1.0,
+                                 object=("lamp",), to=("lamp",)),
+            "ev-badkind": event_card("ev-badkind", "teleport", when_sort=1.0,
+                                     object=("lamp",), to=("lamp",)),
+            "ev-badsort": event_card("ev-badsort", "move", object=("lamp",), to=("lamp",),
+                                     extra_sort="when_sort: not-a-number\n"),
+        })
+        timeline = _timeline_of(root)
+    by_id = {e.card_id: e for e in timeline}
+    for eid in ("ev-nosort", "ev-exp", "ev-badkind", "ev-badsort"):
+        assert by_id[eid].ordering is Ordering.UNORDERABLE, eid
+        assert by_id[eid].orderable is False, eid
+        assert by_id[eid].unorderable_reason, eid
+    # 未定序事件排在可定序事件之后，输出稳定
+    assert [e.card_id for e in timeline] == sorted(by_id)
+
+
+def check_timeline_skips_non_event_cards():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            # 事件字段写在非 event 卡上：不是事件卡，不进时间线（协议 1.8）
+            "fake": entity_card("fake", "item",
+                                extra="event_kind: transfer\nwhen_sort: 1.0\n"
+                                      "to:\n- lamp\nobject:\n- lamp\n"),
+        })
+        timeline = _timeline_of(root)
+    assert timeline == ()
+
+
 CHECKS = [
     ("四值矩阵：True/False/Unknown/Both", check_status_matrix),
     ("证据保留来源与版本口径，且可序列化", check_evidence_keeps_provenance_and_serializes),
     ("属性聚合：形态优先级、四值与 gaps", check_attribute_aggregation),
+    ("时间线保留原始时间与排序依据", check_timeline_keeps_raw_time_and_basis),
+    ("同刻成组但不排序", check_timeline_groups_same_instant_without_ordering),
+    ("缺排序键 / 实验事件 / 坏 kind 记为未定序", check_timeline_marks_unorderable_events),
+    ("非 event 卡不进时间线", check_timeline_skips_non_event_cards),
 ]
 
 
