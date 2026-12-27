@@ -26,7 +26,8 @@ from simulation.evidence import Attribute, Ordering
 from simulation.world import WorldState
 
 from .clock import ANCHOR_UNANCHORED, WorldClock
-from .deltas import ALLOWED_ORIGINS, DeltaError, StateDelta
+from .deltas import (ALLOWED_ORIGINS, EXECUTOR_WRITE_TOKEN, DeltaError,
+                  StateDelta)
 from .horizon import known_horizon as _known_horizon
 from .identity import (RuntimeId, SnapshotId, as_runtime_id, as_snapshot_id,
                        content_fingerprint, new_runtime_id, new_snapshot_id)
@@ -107,13 +108,16 @@ class Runtime:
     """一次独立运行中的模拟世界。"""
 
     def __init__(self, *, runtime_id: RuntimeId, base: InitialState, clock: WorldClock,
-                 overrides: dict, changes, origin: RuntimeOrigin):
+                 overrides: dict, changes, origin: RuntimeOrigin, state_version: int = 0):
         self._runtime_id = runtime_id
         self._base = base
         self._clock = clock
         self._overrides = dict(overrides)
         self._changes = list(changes)
         self._origin = origin
+        self._state_version = state_version
+        self._execution_ledger: list = []
+        self._execution_index: dict = {}
 
     # ---- 身份与来源 ------------------------------------------------------
 
@@ -172,20 +176,105 @@ class Runtime:
         """变更历史，提交顺序。"""
         return tuple(self._changes)
 
+    @property
+    def state_version(self) -> int:
+        """覆盖层被提交事务修改的次数（每次 `commit` / `commit_all` 递增 1）。"""
+        return self._state_version
+
     def commit(self, delta) -> None:
-        """提交边界：校验 delta（含来源注册表），通过才写自己的覆盖层。"""
-        if not isinstance(delta, StateDelta):
-            raise DeltaError(f"提交必须是 StateDelta，得到 {type(delta).__name__}")
-        delta.validate()
-        if delta.origin not in ALLOWED_ORIGINS:
-            raise DeltaError(f"未登记的来源 {delta.origin!r}："
-                             f"V1 只接受 {sorted(ALLOWED_ORIGINS)}")
-        key = (delta.axis, delta.subject)
-        if delta.value is None:
-            self._overrides.pop(key, None)
-        else:
-            self._overrides[key] = delta
-        self._changes.append(delta)
+        """非正式来源的单条提交。正式 `executor` 来源一律拒绝（须走执行器受控入口）。"""
+        self.commit_all((delta,))
+
+    def commit_all(self, deltas) -> None:
+        """非正式来源的原子提交。
+
+        普通调用者即使自己填 `origin="executor"` 也不能写正式状态（必须持有执行写入凭据）。
+        测试用 `test-support` 覆盖不得覆盖、撤销或隐藏已生效的正式事件结果。
+        """
+        items = tuple(deltas)
+        for delta in items:
+            if isinstance(delta, StateDelta) and delta.origin == "executor":
+                raise DeltaError("正式事件（origin='executor'）只能通过受控执行入口写入")
+        for delta in items:
+            if isinstance(delta, StateDelta) and delta.origin == "test-support":
+                existing = self._overrides.get((delta.axis, delta.subject))
+                if existing is not None and existing.origin == "executor":
+                    raise DeltaError("test-support 覆盖不得覆盖、撤销或隐藏已生效的正式事件结果")
+        self._apply_deltas(items)
+
+    def _apply_deltas(self, items) -> None:
+        for delta in items:
+            if not isinstance(delta, StateDelta):
+                raise DeltaError(f"提交必须是 StateDelta，得到 {type(delta).__name__}")
+            delta.validate()
+        for delta in items:
+            key = (delta.axis, delta.subject)
+            if delta.value is None:
+                self._overrides.pop(key, None)
+            else:
+                self._overrides[key] = delta
+            self._changes.append(delta)
+        self._state_version += 1
+
+    def commit_execution(self, deltas, record, *, token) -> None:
+        """受控执行提交入口：正式状态与执行账本**共同成功或共同失败**。
+
+        只有持有执行写入凭据的调用者（事件执行引擎）能调用；任一失败全部回滚。
+        """
+        if token is not EXECUTOR_WRITE_TOKEN:
+            raise PermissionError("正式事件写入必须持有执行写入凭据")
+        items = tuple(deltas)
+        if any(d.origin != "executor" for d in items):
+            raise DeltaError("正式执行提交只接受 origin='executor' 的差分")
+        if any(d.ref != record.event_id.value for d in items):
+            raise DeltaError("正式差分的事件引用必须指向提交它的事件记录")
+        key_id = record.event_id.value
+        if key_id in self._execution_index:
+            raise DeltaError(f"事件 `{key_id}` 已在执行账本中")
+        backup = (dict(self._overrides), list(self._changes), self._state_version,
+                  list(self._execution_ledger), dict(self._execution_index))
+        try:
+            self._apply_deltas(items)
+            self._execution_ledger.append(record)
+            self._execution_index[key_id] = record
+        except Exception:
+            (self._overrides, self._changes, self._state_version,
+             self._execution_ledger, self._execution_index) = backup
+            raise
+
+    def replay_executor_deltas(self, deltas, *, token) -> None:
+        """历史差分重放专用（需执行写入凭据）：只写覆盖层差分，不生成新的账本条目。"""
+        if token is not EXECUTOR_WRITE_TOKEN:
+            raise PermissionError("正式事件差分重放需要执行写入凭据")
+        items = tuple(deltas)
+        for delta in items:
+            if not isinstance(delta, StateDelta) or delta.origin != "executor":
+                raise DeltaError("差分重放只接受 origin='executor' 的差分")
+        self._apply_deltas(items)
+
+    def execution_records(self) -> tuple:
+        """当前运行历史的权威执行账本（按提交顺序）。"""
+        return tuple(self._execution_ledger)
+
+    def execution_lookup(self, event_id: str):
+        """按事件 ID 索引查已提交记录（O(1)，不遍历历史）。"""
+        return self._execution_index.get(event_id)
+
+    def attach_execution_records(self, records, *, token=None) -> None:
+        """恢复/重放用：凭执行写入凭据在空账本实例上首次挂接账本与索引，禁止事后覆盖。"""
+        if token is not EXECUTOR_WRITE_TOKEN:
+            raise PermissionError("挂接执行账本必须持有执行写入凭据")
+        if self._execution_ledger:
+            raise DeltaError("运行实例已有执行账本，禁止清空或覆盖重挂")
+        records = list(records)
+        ids = [r.event_id.value for r in records]
+        if len(set(ids)) != len(ids):
+            raise DeltaError("账本里出现重复事件 ID")
+        for i, r in enumerate(records):
+            if r.sequence != i:
+                raise DeltaError(f"账本序号不连续：期望 {i}，得到 {r.sequence}")
+        self._execution_ledger = list(records)
+        self._execution_index = {r.event_id.value: r for r in records}
 
     def advance_clock(self, to) -> WorldClock:
         """推进世界时钟（单调不倒退；同刻允许相等）。"""
@@ -222,7 +311,8 @@ def create_runtime(source, *, runtime_id=None) -> Runtime:
         origin=RuntimeOrigin("initial"))
 
 
-def create_runtime_from_snapshot(snapshot: Snapshot, *, runtime_id=None) -> Runtime:
+def create_runtime_from_snapshot(snapshot: Snapshot, *, runtime_id=None,
+                                state_version: int = 0) -> Runtime:
     """从快照创建运行实例：不读世界目录，来源关系记在 `RuntimeOrigin` 里。
 
     时钟的 `anchor` 保持快照里的原值（它记录「这个时间值当初是怎么锚定的」）；「从快照恢复」
@@ -236,4 +326,5 @@ def create_runtime_from_snapshot(snapshot: Snapshot, *, runtime_id=None) -> Runt
         overrides={(delta.axis, delta.subject): delta for delta in snapshot.overrides()},
         changes=snapshot.changes(),
         origin=RuntimeOrigin("snapshot", snapshot.snapshot_id),
+        state_version=state_version,
     )

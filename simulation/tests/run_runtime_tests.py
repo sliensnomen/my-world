@@ -208,8 +208,26 @@ def check_delta_validation_and_round_trip():
             pass
         else:
             raise AssertionError(f"坏 delta 却没被拒绝：{bad!r}")
-    # 来源注册表：V1 只有测试用来源
-    assert ALLOWED_ORIGINS == {"test-support"}
+    # 来源注册表：PR 03 起登记执行来源；测试用来源仍在
+    assert ALLOWED_ORIGINS == {"test-support", "executor"}
+    # 关联标识 ref 原样保留与校验
+    ref_delta = StateDelta("lamp", "holder", "a", "executor", "r", None, "ev-1")
+    assert ref_delta.to_dict()["ref"] == "ev-1"
+    assert StateDelta.from_dict(ref_delta.to_dict()).ref == "ev-1"
+    try:
+        StateDelta.from_dict({"subject": "lamp", "axis": "holder", "value": "a",
+                              "origin": "executor", "reason": "r"}).validate()
+    except DeltaError:
+        pass
+    else:
+        raise AssertionError("executor 来源缺事件 ref 却没被拒绝")
+    bad_ref = StateDelta("lamp", "holder", "a", "executor", "r", None, "")
+    try:
+        bad_ref.validate()
+    except DeltaError:
+        pass
+    else:
+        raise AssertionError("空 ref 没被拒绝")
     made = test_delta("lamp", "location", "harbor", reason="测试", at=1.0)
     assert made.origin == "test-support"
     assert made.reason == "测试"
@@ -664,11 +682,11 @@ def check_r16_same_value_different_provenance_is_not_merged():
 
 def check_commit_boundary_and_overrides():
     runtime = create_runtime(load_world_state(GREY_HARBOR))
-    rogue = StateDelta("tide-lamp", "holder", "tide-office", "executor", "越权")
+    rogue = StateDelta("tide-lamp", "holder", "tide-office", "intruder", "越权")
     try:
         runtime.commit(rogue)
     except DeltaError as e:
-        assert "executor" in str(e)
+        assert "intruder" in str(e)
     else:
         raise AssertionError("未登记来源却没被拒绝")
     assert runtime.overrides() == () and runtime.changes() == ()
@@ -1274,12 +1292,12 @@ def check_r25_unregistered_origin_rejected_on_restore():
     runtime.commit(test_delta("tide-lamp", "holder", "tide-office"))
     good = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z").document()
     document = _resealed(good, lambda d: (
-        d["payload"]["overrides"][0].update(origin="executor"),
-        d["payload"]["changes"][0].update(origin="executor")))
+        d["payload"]["overrides"][0].update(origin="intruder"),
+        d["payload"]["changes"][0].update(origin="intruder")))
     try:
         Snapshot.from_document(document)
     except SnapshotFormatError as e:
-        assert "executor" in str(e)
+        assert "intruder" in str(e)
     else:
         raise AssertionError("未登记的变更来源在恢复时却没被拒绝")
 
@@ -1512,11 +1530,11 @@ def check_direct_snapshot_object_cannot_bypass():
     assert control.attribute("holder", "tide-lamp").value == "lin-wan"
 
     delta = test_delta("tide-lamp", "holder", "tide-office").to_dict()
-    rogue = dict(delta, origin="executor")
+    rogue = dict(delta, origin="intruder")
     cases = {
         "来源绑定": (direct(lambda o: o.update(source_fingerprint="0" * 64)), "来源"),
         "覆盖层重放": (direct(lambda o: o.update(overrides=[delta])), "覆盖层"),
-        "变更来源": (direct(lambda o: o.update(overrides=[rogue], changes=[rogue])), "executor"),
+        "变更来源": (direct(lambda o: o.update(overrides=[rogue], changes=[rogue])), "intruder"),
         "时间上界": (direct(lambda o: o["clock"].update(known_horizon=2.0)), "上界"),
     }
     for label, (snapshot, needle) in cases.items():
@@ -1595,12 +1613,12 @@ def check_in_memory_snapshot_cannot_bypass_semantics():
         assert "覆盖层" in str(e)
     else:
         raise AssertionError("内存快照绕过了覆盖层重放检查")
-    rogue = StateDelta("tide-lamp", "holder", "tide-office", "executor", "越权")
+    rogue = StateDelta("tide-lamp", "holder", "tide-office", "intruder", "越权")
     try:
         Snapshot.build(source_fingerprint=content_fingerprint(base_text),
                        overrides=(rogue,), changes=(rogue,), **common)
     except SnapshotFormatError as e:
-        assert "executor" in str(e)
+        assert "intruder" in str(e)
     else:
         raise AssertionError("内存快照绕过了变更来源注册表")
 
@@ -1649,6 +1667,45 @@ def check_save_cleanup_only_removes_own_file():
         # 这次调用没有创建过文件，就不许删别人的
         assert target.read_bytes() == original
 
+def check_atomic_commit_all_and_state_version():
+    base = InitialState.from_state(load_world_state(GREY_HARBOR))
+    runtime = create_runtime(base)
+    assert runtime.state_version == 0
+    good = test_delta("tide-lamp", "holder", "tide-office")
+    bad = StateDelta("tide-lamp", "location", "harbor", "intruder", "非法来源")
+    try:
+        runtime.commit_all((good, bad))
+    except DeltaError:
+        pass
+    else:
+        raise AssertionError("commit_all 里有非法来源却没被拒绝")
+    assert runtime.overrides() == () and runtime.changes() == ()
+    assert runtime.state_version == 0
+    runtime.commit_all((good, test_delta("tide-lamp", "location", "grey-harbor")))
+    assert len(runtime.overrides()) == 2 and len(runtime.changes()) == 2
+    assert runtime.state_version == 1
+    runtime.commit(test_delta("tide-lamp", "holder", "lin-wan"))
+    assert runtime.state_version == 2
+    restored = create_runtime_from_snapshot(runtime.snapshot(snapshot_id="s",
+                                                            created_at="2026-01-01T00:00:00Z"))
+    assert restored.state_version == 0
+    import types
+    from simulation.runtime.deltas import EXECUTOR_WRITE_TOKEN
+    exec_rt = create_runtime(base)
+    exec_delta = StateDelta("tide-lamp", "holder", "tide-office", "executor", "事件", None, "ev-x")
+    try:
+        exec_rt.commit_all((exec_delta,))
+    except DeltaError:
+        pass
+    else:
+        raise AssertionError("普通 commit_all 竟能提交 executor 来源差分")
+    assert exec_rt.overrides() == ()
+    fake_rec = types.SimpleNamespace(event_id=types.SimpleNamespace(value="ev-x"))
+    exec_rt.commit_execution((exec_delta,), fake_rec, token=EXECUTOR_WRITE_TOKEN)
+    back = create_runtime_from_snapshot(exec_rt.snapshot(snapshot_id="s2",
+                                                        created_at="2026-01-01T00:00:00Z"))
+    assert back.override("holder", "tide-lamp").ref == "ev-x"
+
 
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
@@ -1688,6 +1745,7 @@ CHECKS = [
     ("依赖方向锁：runtime 不碰判定层与折叠实现，PR 01 不反向依赖", check_dependency_direction_lock),
     ("只读锁：除显式快照路径外没有写调用", check_read_only_lock),
     ("无硬编码锁：实现里没有灰港的 id 与 examples 路径", check_no_hardcoded_fixture),
+    ("原子提交 commit_all、状态版本与执行来源 ref", check_atomic_commit_all_and_state_version),
     ("R19 直接改共享基础状态：被拒绝，其他实例与缓存不受影响", check_r19_shared_state_cannot_be_mutated),
     ("R20 初始化后改外部传入的 WorldState：实例与缓存不受影响", check_r20_external_state_cannot_pollute_after_init),
     ("R27 已知上界为未知时同样缓存，不重复扫描", check_r27_unknown_horizon_is_cached),
