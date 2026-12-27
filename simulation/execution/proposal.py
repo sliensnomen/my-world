@@ -64,8 +64,8 @@ class EventProposal:
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value):
                 raise ProposalError(f"{name} 必须是非空字符串或 None，得到 {value!r}")
-        if not isinstance(self.origin, str) or not self.origin:
-            raise ProposalError(f"origin 必须是非空字符串，得到 {self.origin!r}")
+        if not isinstance(self.origin, str) or self.origin not in ORIGINS:
+            raise ProposalError(f"origin 必须是 {ORIGINS} 之一，得到 {self.origin!r}")
         if (isinstance(self.rule_version, bool) or not isinstance(self.rule_version, int)
                 or self.rule_version < 1):
             raise ProposalError(f"rule_version 必须是正整数，得到 {self.rule_version!r}")

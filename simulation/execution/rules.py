@@ -22,6 +22,12 @@ class EffectSpec:
     subject: str
     value: str
 
+    def __post_init__(self) -> None:
+        for name in ("axis", "subject", "value"):
+            val = getattr(self, name)
+            if not isinstance(val, str) or not val:
+                raise RuleError(f"EffectSpec.{name} 必须是非空字符串，得到 {val!r}")
+
 
 def version_condition(proposal, rule_version: int) -> ConditionResult:
     ok = proposal.rule_version == rule_version

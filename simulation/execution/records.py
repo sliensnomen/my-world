@@ -12,6 +12,7 @@ from simulation.runtime.deltas import StateDelta
 from simulation.runtime.serde import SnapshotError
 
 from .conditions import ConditionResult
+from .errors import ProposalError
 from .identity import EventId, as_event_id
 from .proposal import EventProposal
 from .validation import ValidationResult
@@ -86,7 +87,7 @@ class ExecutionRecord:
                 after=tuple((p[0], p[1], p[2]) for p in data["after"]),
                 deltas=deltas, parents=tuple(data["parents"]), reason=data["reason"],
             )
-        except (ValueError, TypeError, IndexError) as e:
+        except (ValueError, TypeError, IndexError, ProposalError) as e:
             raise SnapshotError(f"执行记录不合法：{e}") from e
         if proposal.digest() != record.proposal_digest:
             raise SnapshotError("执行记录里的提案与 proposal_digest 不符")

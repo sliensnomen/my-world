@@ -26,8 +26,8 @@
 - **普通入口拒绝正式来源**：`Runtime.commit` / `commit_all` 一律拒绝 `origin="executor"` 的差分
   （抛 `DeltaError`），也没有 `token` 参数可绕。
 - **测试覆盖不得隐藏正式结果**：`test-support` 差分若试图覆盖或撤回（`value=None`）当前已有的
-  `executor` 覆盖，直接抛 `DeltaError`，整个批次不落地。有效状态查询（`EffectiveWorld`）也只认
-  `origin="executor"` 的覆盖层。
+  `executor` 覆盖，直接抛 `DeltaError`，整个批次不落地。有效状态查询（`EffectiveWorld`）既认
+  `origin="executor"`，还要交叉核对运行实例账本（见下节「账本交叉核对」）。
 - **差分绑定事件身份**：`StateDelta.validate()` 要求 `origin="executor"` 时差分必须有非空 `ref`；
   `commit_execution` 进一步要求 `d.ref == record.event_id.value`，且事件 ID 不在账本索引中。
 - **差分与账本同成败**：`commit_execution` 先备份覆盖层、`changes`、`state_version`、账本与索引，
@@ -68,12 +68,23 @@ Both > False > Unknown > True）：
 `EffectiveWorld(runtime)` 在 PR 01 的基础状态之上叠加运行期覆盖层，查询单点用
 `runtime.override(axis, subject)` O(1) 完成（不每次收集整表覆盖）：
 
-- **只认 `origin="executor"` 的覆盖层**：PR 02 的 `test-support` 测试覆盖**不算**正式事件的事实来源。
+- **只认 `origin="executor"` 且有账本支撑的覆盖层**：PR 02 的 `test-support` 测试覆盖**不算**正式事件的
+  事实来源。即便来源字符串是 `executor`，采信前还必须满足：`delta.ref` 非空、
+  `runtime.execution_lookup(delta.ref)` 在权威账本里找得到该正式事件记录，且该记录的 `record.deltas`
+  里确有 `(delta.axis, delta.subject, delta.value)` 这一项。没有账本支撑的 `executor` 覆盖一律不采信，
+  回退基础状态且不给 `source="event"`。
+  - **堵住手写 PR 02 裸快照造「幽灵事实」**：外部用公开 `Snapshot.build` 或手写 JSON 经 `load_snapshot` +
+    `create_runtime_from_snapshot` 塞入带假 `ref` 的 `executor` 差分时，裸快照恢复本身允许搬运数据（PR 02
+    兼容行为保留），但实例的执行账本为空，`EffectiveWorld` 交叉核对不通过 → 回退基础值，后续交接也
+    不能被这条假覆盖支撑为 `Committed`（E52）。
+  - 差分重放 `replay()` 出的新实例会把被重放的历史记录原样挂到自身账本（不新建条目），因此重放实例
+    的 `EffectiveWorld` 同样能交叉核对到账本（E27、E37）。
 - `EffectiveValue` 字段分工：
   - `value` / `source` / `base_status` / `base_resolution` / `base_blocked_by` / `base_undecided`：当前
     有效值及其基础背景；
   - `direct_refs` / `event_id`：**当前有效值的直接来源**（运行期事件给 `("event:<id>",)` 与事件 ID；
-    基础值给对应卡片引用）；
+    基础值从**命中 `base_value` 的那个候选**的支持证据提取 `card:<id>` 元组并去重，不取 `candidates[0]`——
+    候选列表按值字典序排列，旧值字母序在前也不会拿错来源，E57）；
   - `evidence`：当前值的支持证据（来源为运行期事件时为空 `()`，不拿基础卡片证据冒充事件证据）；
   - `base_evidence`：被替代或沿用的**基础历史证据**单独保存在这里，供追溯与后续认知系统使用。
 - **不掩盖基础冲突与未决**：`base_undecided` 始终报告基础属性的状态。没有运行期事件覆盖时，基础
@@ -141,14 +152,22 @@ PR 01 的 `Existence` 是 `created` / `ended` 两个声明加窗口证据，按�
 
 | 情况 | 结果 |
 |---|---|
-| 提案结构错误、必要参数缺失（如无交付者、物品列表为空、地点缺失） | `Rejected`（E44） |
+| 提案结构错误、必要参数缺失（如无交付者、物品列表为空、地点缺失、origin 不在 `ORIGINS` 白名单） | `Rejected`（E44；`EventProposal` 构造抛 `ProposalError`，E58） |
 | 身份格式合法但必要实体存在性未知（完全无卡、无开窗记录的 ID） | `Unresolved`（E06、E45） |
 | 必要实体已明确不存在（存在窗口已关闭） | `Rejected`（E05） |
-| 必要前提为 `False`、越界写入、空效果、无状态差异、因果父事件不合法、同 ID 不同内容 | `Rejected` |
+| 必要前提为 `False`、越界写入、空效果、无状态差异、因果父事件不合法、效果写入目标不在实体索引中（不隐式创建实体）、同 ID 不同内容 | `Rejected` |
 | 必要前提 `Unknown`（含位置未知、无法证明可达、纯引用实体） | `Unresolved` |
 | 必要前提 `Both`（证据冲突、位置冲突） | `Conflict` |
 | 相同 ID 且内容相同的事件已提交过 | `Duplicate` |
-| 规则验证/效果生成自身抛异常（包成 `RuleExecutionFault` 或捕获后分类）、差分不合法导致提交失败 | `Error` |
+| 规则验证/效果生成或效果后处理（类型检查、`axis/subject/value` 访问、键哈希、差分构造）自身抛异常、效果非 `EffectSpec`、差分不合法导致提交失败 | `Error`（E56） |
+
+`EffectSpec` 自身在 `__post_init__` 校验 `axis`、`subject`、`value` 均为非空字符串（非法抛 `RuleError`）；
+即便规则绕过构造返回畸形效果（如 `object()`、不可哈希 subject），`execute()` 的效果处理保护区也会把
+异常捕获归为 `Error` 记入 `attempts`，不裸抛给调用方（E56）。
+
+`EventProposal.origin` 强制在白名单 `ORIGINS = ("author", "test", "decider", "llm")` 内。快照账本里若混入
+提案结构非法的记录，`ExecutionRecord.from_dict` 会把 `ProposalError` 包装成 `SnapshotError`，保证恢复
+入口只抛快照类错误（E58）。
 
 上表所有非 `Committed` 路径都**不抛未捕获异常到调用方、不写正式状态**，统一记入执行器进程内
 `attempts` 列表（`Duplicate` 也会记入 `attempts`，与文档一致）。持久化正式账本只记 `Committed`。
@@ -187,8 +206,8 @@ PR 01 的 `Existence` 是 `created` / `ended` 两个声明加窗口证据，按�
 
 | 操作 | 入口 | 做什么 | 不做什么 |
 |---|---|---|---|
-| **差分重放** | `engine.replay(base_source=None, records=None, *, target_clock=None)` | 从基础状态重建新 `Runtime`，按顺序同步每条记录 `world_time`（倒退抛 `SnapshotError`）并凭 token 写入差分，最后推进到 `target_clock`（若指定） | 不重新执行规则、不查 `before` 矛盾、不生成新账本 |
-| **历史一致性验证** | `engine.verify_history(runtime, records=None, *, registry=None)` | 逐条核对：序号 `== i` 连续唯一、事件 ID 不重复且 `rec.event_id == rec.proposal.event_id`、提案内容指纹一致、`rule_version` 与提案一致（可选 `registry` 核对 `rule_id`）、`world_time` 与提案 `at` 相容且不倒退、`before` 与此前历史模拟出的有效值一致、`after` 与 `deltas` 一一对应、差分 `origin/ref/at` 正确；最后核对 `executor` 差分序列与实例 `changes()` 完全一致、重放覆盖层与当前 `executor` 覆盖层一致 | 不重新执行历史规则（**规则重新执行验证留待后续阶段**） |
+| **差分重放** | `engine.replay(base_source=None, records=None, *, target_clock=None)` | 从基础状态重建新 `Runtime`，按顺序同步每条记录 `world_time`（倒退抛 `SnapshotError`）并凭 token 写入差分，最后推进到 `target_clock`（若指定），并把被重放的历史记录原样 `attach_execution_records` 到新实例账本供交叉核对 | 不重新执行规则、不查 `before` 矛盾、不生成新账本条目 |
+| **历史一致性验证** | `engine.verify_history(runtime, records=None, *, registry=None)` | 逐条核对：序号 `== i` 连续唯一、事件 ID 不重复且 `rec.event_id == rec.proposal.event_id`、提案内容指纹一致、`rule_version` 与提案一致（可选 `registry` 核对 `rule_id`）、`rule_id` 非空字符串、`rec.origin == proposal.origin`、`rec.parents == tuple(str(p) for p in proposal.parents)`、`rec.conditions` 非空且所有 `required=True` 条件状态为 `True`；`world_time is not None` 且等于提案 `at`、`delta.at == world_time` 且世界时间不倒退；`deltas` 与 `after` 非空、差分 `(axis, subject)` 键无重复、`before` 与 `after` 的有序键列与差分键列完全一致、`before` 各值与此前历史模拟出的有效值一致、`after` 值与差分值一致、差分 `origin/ref` 正确；最后核对 `executor` 差分序列与实例 `changes()` 完全一致、重放覆盖层与当前 `executor` 覆盖层一致 | 不重新执行历史规则（**规则重新执行验证留待后续阶段**） |
 | **差分重放 + 历史验证用于恢复** | `ExecutionSnapshot.restore()` / `load_execution_snapshot(path)` | 先在内嵌 PR 02 快照建出的临时实例上跑完整 `verify_history`，全部通过后才 `attach_execution_records` 挂上账本 | 任一步失败都不返回实例、不污染任何已有运行实例或执行器账本（E40） |
 
 - **执行快照格式独立**：`kind = "canonlint.execution-snapshot"`，`format_version = 1`，内嵌完整 PR 02
@@ -215,7 +234,7 @@ LLM 接入与训练、人物自主决策/信念/认知边界、张力调度、�
 - **执行快照内嵌完整状态与账本**：长历史下快照大小与创建/恢复时间随账本增长（见性能报告），增量
   快照优化留待后续 PR。
 - **覆盖层混合来源**：同一实例上若直接构造过 `test-support` 覆盖（仅限没有正式覆盖的键），有效状态
-  只认 `executor`；账本一致性也只核对 `executor` 覆盖层。
+  只认有账本支撑的 `executor` 覆盖；账本一致性也只核对 `executor` 覆盖层。
 - **读集完整自动验证未实现**：`read_axes` 尚未由引擎自动核对实际读取范围（见上表）。
 - **时钟未锚定历史**：`replay` 不凭空发明锚定时间。
 - **条件明细文本**：`ValidationResult.reasons` 在非 valid 时自动拼接各条件 detail，仅为人读。
@@ -234,8 +253,9 @@ LLM 接入与训练、人物自主决策/信念/认知边界、张力调度、�
 
 ## 测试、变异自证与性能
 
-`simulation/tests/run_execution_tests.py` 共 **63 项检查**：E01–E30、第一轮审计新增 **E31–E51**（21 项）、
-基础类型/四值/有效状态检查与守卫锁（依赖方向、只读、无硬编码）。E31–E51 对应审计验收：
+`simulation/tests/run_execution_tests.py` 共 **70 项检查**：E01–E30、第一轮审计新增 **E31–E51**（21 项）、
+第二轮审计新增 **E52–E58**（7 项），以及基础类型/四值/有效状态检查与守卫锁（依赖方向、只读、无硬编码）。
+E31–E51 对应第一轮审计验收：
 
 - E31–E33（P1）：普通来源写不进正式状态；测试覆盖不能隐藏正式结果；差分绑定事件 ID 且与账本同成败。
 - E34–E37（P2）：最终状态相同但中间 `before` 矛盾的历史被检出；序号/ID/规则版本一致；差分 `ref` 与时间
@@ -248,11 +268,29 @@ LLM 接入与训练、人物自主决策/信念/认知边界、张力调度、�
 - E49–E51（P7）：测试规则不调时间检查仍被引擎拦截未来/过去事件；空效果与无差异效果拒绝；自引用与不可
   解析父事件拒绝、合法父事件通过。
 
-**变异自证**：19 处定向变异全部使指定目标断言变红（原 8 处适配新代码 + 针对 P1–P7 新增 11 处），
-包括去掉 `commit_all` 来源拦截→E31、允许 `test-support` 覆盖→E32、去掉 `before` 连续性核对→E34、
-去掉差分 `ref` 核对→E36、跨实例放行→E38、去掉接收者位置条件→E41/E42、不捕未知实体 `KeyError`→E45、
-`origin_refs` 拆字符→E48、去掉引擎时间底线→E49、放行空/无差异效果→E50、放行非法父事件→E51。还原全部
-采用反向精确写回（不用 `git checkout` 冲掉未提交代码）。
+E52–E58 对应第二轮复检（全部经重封完整性哈希的快照文件或公开快照入口实测）：
+
+- E52（P1-1）：手写 PR 02 快照塞假 `ref` 的 `executor` 覆盖，`EffectiveWorld` 回退基础值、后续交接不因此
+  `Committed`；真实账本恢复后覆盖仍被正常采信。
+- E53（P1-2）：重封哈希后，`before` 为空、换成无关属性、重复键、`deltas/after` 空效果、`deltas` 重复键
+  均抛 `SnapshotError` 拒绝恢复。
+- E54（P1-2）：`world_time` 与 `at` 同设 `None`（配合同步 `at=None` 的内嵌 PR 02 快照隔离总账核对）、
+  `rec.parents` 篡改、`rec.origin` 不符、`conditions` 为空、必要前提非 `True`、`rule_id` 空均拒绝恢复。
+- E55（P2-1）：`validate` 与 `execute` 跨实例都抛 `ExecutionError`（E38 中也同步补了 `validate` 断言）。
+- E56（P2-2）：规则返回 `(object(),)` 或 subject 为 list 的畸形效果归 `Error` 并记 `attempts`，不向外抛
+  异常；非法 `EffectSpec` 构造抛 `RuleError`/`ValueError`。
+- E57（P2-3）：旧候选值字母序在前（`a` 在前、`z` 在后）时，基础值 `direct_refs` 取命中值 `z` 对应卡片
+  `("card:ev-mv-z",)`。
+- E58（P3）：快照内提案 `actor=""` 重封哈希后抛 `SnapshotError`（不抛 `ProposalError`）；`ORIGINS` 白名单
+  外 `origin` 拒绝；规则写不在实体索引的 `subject` 判 `Rejected` 且不创建实体。
+
+**变异自证**：33 处定向变异在单次完整运行中全部使指定目标断言变红（首轮 8 处 + 第一轮修复新增 11 处
++ 第二轮复检新增 14 处），涵盖 M01–M33。第二轮新增的 14 处分别为：不核对账本直接信覆盖→E52；允许重复
+键→E53；去掉键集合对应→E53；允许空差分→E53；允许 `world_time=None`→E54；去掉 `parents/origin` 核对→E54；
+去掉 `conditions` 核对→E54；`validate` 跨实例放行→E38/E55；效果后处理保护区漏捕异常→E56；去掉
+`EffectSpec` 校验→E56；`direct_refs` 退回 `candidates[0]`→E57；不包装 `ProposalError`→E58；不查 `ORIGINS`
+白名单→E58；放行写不存在实体→E58。E15 与 E53 的部分子用例专门配了隔离后续对账的测试环境，确保变异
+不是被别的守卫顺带兜住。还原全部采用反向精确写回（不用 `git checkout` 冲掉未提交代码）。
 
 `simulation/tests/bench_execution.py`（不进 CI）给出基础世界规模、历史长度、运行期覆盖规模三个维度的
 实测对照（具体数字见 PR 描述性能表）：结论只限定在实测范围内——有效查询用 O(1) 覆盖查找，不随覆盖

@@ -76,7 +76,16 @@ class EffectiveWorld:
         base_undecided = base.resolution not in ("determined", "assertion-only")
 
         delta = self._runtime.override(axis, subject)
-        override = delta if (delta is not None and delta.origin == "executor") else None
+        override = None
+        if delta is not None and delta.origin == "executor":
+            # 交叉核对运行实例的权威账本：没有对应正式事件记录支撑的 executor 覆盖不采信
+            # （例如手写 PR 02 快照塞入的假覆盖），回退基础状态且不标 source="event"。
+            record = (self._runtime.execution_lookup(delta.ref)
+                      if delta.ref else None)
+            if record is not None and any(
+                    d.axis == delta.axis and d.subject == delta.subject and d.value == delta.value
+                    for d in record.deltas):
+                override = delta
         if override is not None:
             # 当前值的直接支持来自正式事件本身（direct_refs / event_id）；
             # 基础历史证据只放进 base_evidence，不冒充当前值的支持证据。
@@ -86,12 +95,13 @@ class EffectiveWorld:
                 base_resolution=base.resolution, base_blocked_by=base.blocked_by,
                 base_undecided=base_undecided,
                 direct_refs=(f"event:{override.ref}",), base_evidence=base_evidence)
-        direct_refs = tuple(f"card:{e.card_id}" for e in (base.candidates[0].support if base.candidates else ())
-                            if base_value is not None) if base_value is not None else ()
+        base_support = tuple(ev for c in base.candidates if c.value == base_value
+                             for ev in c.support) if base_value is not None else ()
+        direct_refs = tuple(dict.fromkeys(
+            f"card:{e.card_id}" for e in base_support if e.card_id)) if base_value is not None else ()
         return EffectiveValue(
             axis=axis, subject=subject, value=base_value, source=base_source,
-            event_id=None, evidence=tuple(ev for c in base.candidates if c.value == base_value
-                                          for ev in c.support), base_status=base.status,
+            event_id=None, evidence=base_support, base_status=base.status,
             base_resolution=base.resolution, base_blocked_by=base.blocked_by,
             base_undecided=base_undecided, direct_refs=direct_refs, base_evidence=base_evidence)
 

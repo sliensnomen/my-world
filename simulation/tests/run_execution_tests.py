@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """simulation/execution（受控事件执行与世界状态转移）的回归网。
 
-E01–E30 验收场景 + 四值与有效状态基础检查 + 八处故障注入自证 + 依赖方向／只读／无硬编码锁。
+E01–E58 验收场景 + 四值与有效状态基础检查 + 依赖方向／只读／无硬编码锁（变异自证见 PR 报告）。
 不引 pytest。
 用法: python3 simulation/tests/run_execution_tests.py    退出码: 0=全绿 1=有偏差
 """
@@ -802,6 +802,24 @@ def check_e15():
         assert eff.effective("holder", "tongdeng").value == before_holder
         assert rt.state_version == 0 and rt.changes() == ()
 
+        # 直接考 commit_execution 事务原子性：第一条合法、第二条 axis 非法（validate 时才拦）
+        import dataclasses as _dc
+        rt2, _ = _runtime(Path(tmp) / "tx", harbor_world_files())
+        e2 = _engine(rt2)
+        base_rec = e2.execute(custody_proposal(event_id="tx-base", receiver="wangwu"), rt2).record
+        good = StateDelta("tongdeng", "custodian", "licheng", "executor", "批次1", 5.0, "tx-batch")
+        bad_axis = StateDelta("tongdeng", "location", "", "executor", "批次2坏值", 5.0, "tx-batch")
+        rec_tx = _dc.replace(base_rec, sequence=1, event_id=EventId("tx-batch"),
+                             deltas=(good, bad_axis))
+        snap_before = (rt2.overrides(), rt2.changes(), rt2.state_version, rt2.execution_records())
+        try:
+            rt2.commit_execution((good, bad_axis), rec_tx, token=EXECUTOR_WRITE_TOKEN)
+        except DeltaError:
+            pass
+        else:
+            raise AssertionError("含非法差分的 commit_execution 竟然成功")
+        assert (rt2.overrides(), rt2.changes(), rt2.state_version, rt2.execution_records()) == snap_before
+
 
 def check_e16():
     with tempfile.TemporaryDirectory() as tmp:
@@ -1304,6 +1322,13 @@ def check_e38():
         else:
             raise AssertionError("执行器跨实例执行没有被拒绝")
         assert rt_b.overrides() == () and ea.ledger == ()
+        try:
+            ea.validate(custody_proposal(), rt_b)
+        except ExecutionError as e:
+            assert "拒绝" in str(e)
+        else:
+            raise AssertionError("执行器跨实例 validate 没有被拒绝")
+        assert rt_b.overrides() == () and ea.ledger == ()
 
 
 def check_e39():
@@ -1615,6 +1640,316 @@ def check_e51():
 
 
 
+def _resealed_exec_doc(rt, records, mutate, *, base_rt=None):
+    from simulation.runtime.identity import content_fingerprint
+    from simulation.runtime.serde import canonical_json
+    from simulation.execution.snapshot import ExecutionSnapshot
+    doc = ExecutionSnapshot.capture(rt, records).to_document()
+    if base_rt is not None:
+        doc["pr02_document"] = base_rt.snapshot().document()
+    mutate(doc)
+    body = {k: v for k, v in doc.items() if k != "integrity"}
+    doc["integrity"] = content_fingerprint(canonical_json(body))
+    return doc
+
+
+def _assert_snapshot_rejected(tmp: Path, doc: dict, label: str, leaks: list):
+    from simulation.execution.snapshot import load_execution_snapshot
+    path = Path(tmp) / f"bad-{label}.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    try:
+        load_execution_snapshot(path)
+    except SnapshotError:
+        return
+    except Exception as e:
+        leaks.append(f"{label}: 抛了非 SnapshotError 的 {type(e).__name__}: {e}")
+        return
+    leaks.append(f"{label}: 坏历史竟被恢复接受")
+
+
+def check_e52():
+    from simulation.runtime import Snapshot
+    from simulation.runtime.store import load_snapshot
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp) / "clean", harbor_world_files())
+        base_snap = rt.snapshot()
+        fake_delta = StateDelta("tongdeng", "custodian", "wangwu", "executor",
+                                "外部伪造正式来源", 5.0, "ev-fake-json")
+        forged = Snapshot.build(
+            snapshot_id="forged-pr02", created_at="2026-01-01T00:00:00Z",
+            origin=base_snap.origin, source_fingerprint=base_snap.source_fingerprint,
+            base_state_text=base_snap.base_state_text(), clock=base_snap.clock(),
+            overrides=(fake_delta,), changes=(fake_delta,))
+        # 走公开手写 JSON 文件 + load_snapshot 通道
+        raw_path = Path(tmp) / "forged-pr02.json"
+        raw_path.write_text(json.dumps(forged.document()), encoding="utf-8")
+        rf = create_runtime_from_snapshot(load_snapshot(raw_path))
+        assert len(rf.execution_records()) == 0
+        eff = EffectiveWorld(rf).effective("custodian", "tongdeng")
+        assert eff.source != "event" and eff.event_id != "ev-fake-json", eff
+        assert eff.value == "licheng", eff
+
+        # 伪造覆盖不能支撑后续 wangwu -> zhangsan 正式交接
+        res = _engine(rf).execute(
+            custody_proposal(event_id="evil-hand", actor="wangwu", receiver="zhangsan"), rf)
+        assert res.status == "Rejected", (res.status, res.reasons)
+        assert EffectiveWorld(rf).effective("custodian", "tongdeng").value == "licheng"
+
+        # 正面控制：真实执行账本支撑的覆盖在快照恢复后仍然被采信
+        rt_ok, _ = _runtime(Path(tmp) / "ok", harbor_world_files())
+        e_ok = _engine(rt_ok)
+        assert e_ok.execute(custody_proposal(event_id="ev-real-1", receiver="wangwu"), rt_ok).status == "Committed"
+        from simulation.execution.snapshot import ExecutionSnapshot
+        rt_back = ExecutionSnapshot.capture(rt_ok, e_ok.ledger).restore()
+        eff_ok = EffectiveWorld(rt_back).effective("custodian", "tongdeng")
+        assert eff_ok.value == "wangwu" and eff_ok.source == "event" and eff_ok.event_id == "ev-real-1"
+
+
+def check_e53():
+    import dataclasses as _dc
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        e1 = _engine(rt)
+        assert e1.execute(custody_proposal(event_id="p2-one", receiver="wangwu"), rt).status == "Committed"
+        rec = e1.ledger[0]
+        clean_rt, _ = _runtime(Path(tmp) / "clean", harbor_world_files())
+        leaks = []
+
+        def swap_before_unrelated(doc):
+            # 值碰巧等于当前值（wangwu 的 custodian 为 None）→ 旧 before 值比对拦不住
+            doc["ledger"][0]["before"] = [["custodian", "wangwu", None]]
+
+        def dup_before(doc):
+            b = doc["ledger"][0]["before"][0]
+            doc["ledger"][0]["before"] = [b, b]
+
+        def empty_record(doc):
+            row = doc["ledger"][0]
+            row["before"], row["after"], row["deltas"] = [], [], []
+
+        from simulation.runtime import Snapshot
+        base_snap = clean_rt.snapshot()
+
+        def dup_delta_keys(doc):
+            row = doc["ledger"][0]
+            row["before"] = [row["before"][0], row["before"][0]]
+            row["deltas"] = [row["deltas"][0], row["deltas"][0]]
+            row["after"] = [row["after"][0], row["after"][0]]
+            # 内嵌 PR 02 的 changes 同步含两条重复差分、覆盖层取最终重放结果并重封完整性
+            dups = tuple(StateDelta.from_dict(d) for d in row["deltas"])
+            pr02 = Snapshot.build(
+                snapshot_id="pr02-dup-keys", created_at="2026-01-01T00:00:00Z",
+                origin=base_snap.origin, source_fingerprint=base_snap.source_fingerprint,
+                base_state_text=base_snap.base_state_text(), clock=base_snap.clock(),
+                overrides=(dups[-1],), changes=dups)
+            doc["pr02_document"] = pr02.document()
+            doc["state_version"] = 1
+
+        for label, mut in (
+            ("before为空", lambda d: d["ledger"][0].update(before=[])),
+            ("before换成无关属性", swap_before_unrelated),
+            ("before重复键", dup_before),
+            ("空效果记录", empty_record),
+            ("deltas重复键", dup_delta_keys),
+        ):
+            base = clean_rt if label == "空效果记录" else None
+            _assert_snapshot_rejected(
+                tmp, _resealed_exec_doc(rt, [rec], mut, base_rt=base), label, leaks)
+        assert not leaks, leaks
+
+
+def check_e54():
+    from simulation.execution import EventProposal
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        e1 = _engine(rt)
+        assert e1.execute(custody_proposal(event_id="p2-time", receiver="wangwu"), rt).status == "Committed"
+        rec = e1.ledger[0]
+
+        from simulation.runtime import Snapshot
+        base_rt, _ = _runtime(Path(tmp) / "base-for-null", harbor_world_files())
+        base_snap = base_rt.snapshot()
+
+        def null_time(doc):
+            row = doc["ledger"][0]
+            row["world_time"] = None
+            row["proposal"]["at"] = None
+            row["proposal_digest"] = EventProposal.from_dict(row["proposal"]).digest()
+            for d in row["deltas"]:
+                d["at"] = None
+            # 内嵌 PR 02 快照也同步为同一份 at=None 差分并重算完整性，排除被总账对账顺带拦截
+            forged_deltas = tuple(StateDelta.from_dict(d) for d in row["deltas"])
+            pr02 = Snapshot.build(
+                snapshot_id="pr02-null-time", created_at="2026-01-01T00:00:00Z",
+                origin=base_snap.origin, source_fingerprint=base_snap.source_fingerprint,
+                base_state_text=base_snap.base_state_text(), clock=base_snap.clock(),
+                overrides=forged_deltas, changes=forged_deltas)
+            doc["pr02_document"] = pr02.document()
+
+        cases = [
+            ("world_time与at为None", null_time),
+            ("rec.parents篡改", lambda d: d["ledger"][0].update(parents=["ev-nonexistent"])),
+            ("rec.origin与提案不符", lambda d: d["ledger"][0].update(origin="author")),
+            ("conditions为空", lambda d: d["ledger"][0].update(conditions=[])),
+            ("required条件非True", lambda d: d["ledger"][0]["conditions"][0].update(status=Status.UNKNOWN.value)),
+            ("rule_id为空", lambda d: d["ledger"][0].update(rule_id="")),
+        ]
+        leaks = []
+        for label, mut in cases:
+            _assert_snapshot_rejected(tmp, _resealed_exec_doc(rt, [rec], mut), label, leaks)
+        assert not leaks, leaks
+
+
+def check_e55():
+    from simulation.execution import ExecutionError
+    with tempfile.TemporaryDirectory() as tmp:
+        rt_a, _ = _runtime(Path(tmp) / "a", harbor_world_files())
+        rt_b, _ = _runtime(Path(tmp) / "b", harbor_world_files())
+        ea = _engine(rt_a)
+        for label, call in (
+            ("validate(prop, rt_b)", lambda: ea.validate(custody_proposal(), rt_b)),
+            ("execute(prop, rt_b)", lambda: ea.execute(custody_proposal(), rt_b)),
+        ):
+            try:
+                call()
+            except ExecutionError:
+                pass
+            else:
+                raise AssertionError(f"{label} 未抛 ExecutionError")
+        assert ea.validate(custody_proposal(), rt_a).verdict == "valid"
+        assert ea.validate(custody_proposal()).verdict == "valid"
+
+
+def check_e56():
+    from simulation.execution import EventRule
+    from simulation.execution.rules import EffectSpec
+    from simulation.execution.errors import RuleError
+
+    class BadEffectsRule(EventRule):
+        rule_id = "bad-effects"
+        version = 1
+        event_type = "bad_effects"
+        read_axes = ("custodian",)
+        write_axes = ("custodian",)
+        input_spec = "测试畸形效果"
+        payload = None
+
+        def check_inputs(self, proposal):
+            return ()
+
+        def preconditions(self, proposal, world):
+            return ()
+
+        def effects(self, proposal, world):
+            return self.payload
+
+    for label, payload in (
+        ("非EffectSpec对象", (object(),)),
+        ("subject为list的EffectSpec实例", (
+            (lambda: (lambda s: (object.__setattr__(s, "axis", "custodian"),
+                                  object.__setattr__(s, "subject", ["wangwu"]),
+                                  object.__setattr__(s, "value", "wangwu"), s)[-1])(object.__new__(EffectSpec)))(),
+        )),
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, _ = _runtime(Path(tmp), harbor_world_files())
+            rule = BadEffectsRule()
+            rule.payload = payload
+            from simulation.execution import EventProposal, ExecutionEngine
+            eng = ExecutionEngine(rt, rules=[rule])
+            prop = EventProposal(event_id=f"bad-{label}", event_type="bad_effects",
+                                 actor="licheng", at=5.0, origin="test")
+            res = eng.execute(prop, rt)  # 不得向外抛异常
+            assert res.status == "Error", (label, res.status, res.reasons)
+            assert eng.attempts and eng.attempts[-1].status == "Error"
+            assert rt.execution_records() == () and rt.overrides() == ()
+
+    for bad_args in (("custodian", ["wangwu"], "wangwu"), ("", "tongdeng", "wangwu"),
+                     ("custodian", "tongdeng", None), (123, "tongdeng", "wangwu")):
+        try:
+            EffectSpec(*bad_args)
+        except (RuleError, ValueError):
+            pass
+        else:
+            raise AssertionError(f"非法 EffectSpec 未在构造时被拒绝：{bad_args!r}")
+
+
+def check_e57():
+    from simulation.execution import EffectiveWorld
+    with tempfile.TemporaryDirectory() as tmp:
+        files = {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a", "location"),
+            "z": entity_card("z", "location"),
+            "ev-mv-a": event_card("ev-mv-a", "move", when_sort=1.0, object=("lamp",), to=("a",)),
+            "ev-mv-z": event_card("ev-mv-z", "move", when_sort=2.0, object=("lamp",), to=("z",)),
+        }
+        rt, _ = _runtime(Path(tmp), files, now=5.0)
+        base = rt.attribute("location", "lamp")
+        assert base.value == "z" and base.candidates[0].value == "a", [
+            (c.value, len(c.support)) for c in base.candidates]
+        eff = EffectiveWorld(rt).effective("location", "lamp")
+        assert eff.value == "z"
+        assert eff.evidence and all(e.card_id == "ev-mv-z" for e in eff.evidence)
+        assert eff.direct_refs == ("card:ev-mv-z",), eff.direct_refs
+
+
+def check_e58():
+    from simulation.execution import EventProposal, EventRule, ExecutionEngine
+    from simulation.execution.errors import ProposalError
+    from simulation.execution.rules import EffectSpec
+    from simulation.execution.proposal import ORIGINS
+
+    # 1. 快照里提案结构错（actor=""）→ load_execution_snapshot 抛 SnapshotError
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        e1 = _engine(rt)
+        e1.execute(custody_proposal(event_id="p3-prop", receiver="wangwu"), rt)
+        doc = _resealed_exec_doc(rt, e1.ledger,
+                                 lambda d: d["ledger"][0]["proposal"].update(actor=""))
+        leaks = []
+        _assert_snapshot_rejected(tmp, doc, "proposal结构错", leaks)
+        assert not leaks, leaks
+
+    # 2. ORIGINS 白名单落地
+    for origin in ORIGINS:
+        EventProposal(event_id=f"o-{origin}", event_type="t", origin=origin)
+    for bad_origin in ("arbitrary-string", "", None):
+        try:
+            EventProposal(event_id="o-bad", event_type="t", origin=bad_origin)
+        except ProposalError:
+            pass
+        else:
+            raise AssertionError(f"未在白名单的 origin 未被拒绝：{bad_origin!r}")
+
+    # 3. 规则写不在实体索引中的 subject → 拒绝且不创建缺失实体
+    class GhostWriteRule(EventRule):
+        rule_id = "ghost-write"
+        version = 1
+        event_type = "ghost_write"
+        read_axes = ("custodian",)
+        write_axes = ("custodian",)
+        input_spec = "写未知 subject 测试"
+
+        def check_inputs(self, proposal):
+            return ()
+
+        def preconditions(self, proposal, world):
+            return ()
+
+        def effects(self, proposal, world):
+            return (EffectSpec("custodian", "totally-unknown-id", "wangwu"),)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        eng = ExecutionEngine(rt, rules=[GhostWriteRule()])
+        res = eng.execute(EventProposal(event_id="ghost-1", event_type="ghost_write",
+                                        at=5.0, origin="test"), rt)
+        assert res.status == "Rejected", (res.status, res.reasons)
+        assert rt.execution_records() == () and rt.overrides() == ()
+        assert "totally-unknown-id" not in rt.state().entities
+
+
 CHECKS = [
     ("事件身份类型与混用拒绝", check_event_identity_types),
     ("提案校验、内容指纹与禁带差分/验证结果", check_proposal_validation_and_digest),
@@ -1679,6 +2014,13 @@ CHECKS = [
     ("E49 规则不查时间时执行器仍拦截未来与过去事件", check_e49),
     ("E50 空效果与无状态差异效果不得提交", check_e50),
     ("E51 自引用与不可解析父事件拒绝、合法父事件通过", check_e51),
+    ("E52 裸快照伪造 executor 覆盖不采信也不支撑交接", check_e52),
+    ("E53 历史验证核对 before/after/deltas 非空、键集与去重", check_e53),
+    ("E54 历史验证核对时间非空、parents/origin/conditions/rule_id", check_e54),
+    ("E55 validate 与 execute 都强制运行实例绑定", check_e55),
+    ("E56 畸形效果归 Error 不裸抛、EffectSpec 构造校验", check_e56),
+    ("E57 基础值 direct_refs 取命中值候选而非首候选", check_e57),
+    ("E58 提案异常包装、ORIGINS 白名单与禁写不存在实体", check_e58),
 
 
 ]

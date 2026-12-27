@@ -18,7 +18,7 @@ from .errors import ExecutionError, ProposalError, RuleError, RuleExecutionFault
 from .proposal import EventProposal
 from .records import (COMMITTED, CONFLICT, DUPLICATE, ERROR, REJECTED, UNRESOLVED,
                       ExecutionRecord, ExecutionResult)
-from .rules import RuleRegistry, time_condition
+from .rules import EffectSpec, RuleRegistry, time_condition
 from .validation import ValidationResult
 
 _VERDICT_STATUS = {
@@ -81,7 +81,7 @@ class ExecutionEngine:
     def validate(self, proposal: EventProposal, runtime: Runtime | None = None) -> ValidationResult:
         if not isinstance(proposal, EventProposal):
             raise ProposalError(f"提案必须是 EventProposal，得到 {type(proposal).__name__}")
-        rt = self._runtime if runtime is None else runtime
+        rt = self._check_bound(runtime)
         digest = proposal.digest()
         try:
             rule = self.registry.get(proposal.event_type, proposal.rule_version)
@@ -158,48 +158,62 @@ class ExecutionEngine:
                 status=ERROR, event_id=proposal.event_id, validation=vr,
                 reasons=(f"规则效果生成出错（未写入正式状态）：{type(e).__name__}: {e}",)))
 
-        bad_axes = sorted({spec.axis for spec in effects if spec.axis not in rule.write_axes})
-        if bad_axes:
-            return self._remember(ExecutionResult(
-                status=REJECTED, event_id=proposal.event_id, validation=vr,
-                reasons=(f"规则越界写入：声明写 {list(rule.write_axes)}，却试图修改 {bad_axes}",)))
-        if not effects:
-            return self._remember(ExecutionResult(
-                status=REJECTED, event_id=proposal.event_id, validation=vr,
-                reasons=("事件未产生任何效果（空效果不得提交为正式事件）",)))
-
-        seen: set[tuple[str, str]] = set()
-        for spec in effects:
-            ident = (spec.axis, spec.subject)
-            if ident in seen:
+        try:
+            if any(not isinstance(spec, EffectSpec) for spec in effects):
+                raise TypeError("规则效果必须是 EffectSpec 实例")
+            bad_axes = sorted({spec.axis for spec in effects if spec.axis not in rule.write_axes})
+            if bad_axes:
                 return self._remember(ExecutionResult(
-                    status=ERROR, event_id=proposal.event_id, validation=vr,
-                    reasons=(f"一次事件对同一属性 {ident} 给出多个写入，无法原子确定",)))
-            seen.add(ident)
+                    status=REJECTED, event_id=proposal.event_id, validation=vr,
+                    reasons=(f"规则越界写入：声明写 {list(rule.write_axes)}，却试图修改 {bad_axes}",)))
+            if not effects:
+                return self._remember(ExecutionResult(
+                    status=REJECTED, event_id=proposal.event_id, validation=vr,
+                    reasons=("事件未产生任何效果（空效果不得提交为正式事件）",)))
 
-        before_world = EffectiveWorld(rt)
-        before = tuple((spec.axis, spec.subject, before_world.effective(spec.axis, spec.subject).value)
-                       for spec in effects)
-        if all(old == spec.value for (_, _, old), spec in zip(before, effects)):
+            entities = rt.state().entities
+            ghost_subjects = sorted({spec.subject for spec in effects if spec.subject not in entities})
+            if ghost_subjects:
+                return self._remember(ExecutionResult(
+                    status=REJECTED, event_id=proposal.event_id, validation=vr,
+                    reasons=(f"效果写入目标不在实体索引中，禁止隐式创建缺失实体：{ghost_subjects}",)))
+
+            seen: set[tuple[str, str]] = set()
+            for spec in effects:
+                ident = (spec.axis, spec.subject)
+                if ident in seen:
+                    return self._remember(ExecutionResult(
+                        status=ERROR, event_id=proposal.event_id, validation=vr,
+                        reasons=(f"一次事件对同一属性 {ident} 给出多个写入，无法原子确定",)))
+                seen.add(ident)
+
+            before_world = EffectiveWorld(rt)
+            before = tuple((spec.axis, spec.subject, before_world.effective(spec.axis, spec.subject).value)
+                           for spec in effects)
+            if all(old == spec.value for (_, _, old), spec in zip(before, effects)):
+                return self._remember(ExecutionResult(
+                    status=REJECTED, event_id=proposal.event_id, validation=vr,
+                    reasons=("事件效果与当前有效状态无差异（无实际状态差异不得提交）",)))
+
+            clock_now = rt.clock().now
+            deltas = tuple(
+                StateDelta(subject=spec.subject, axis=spec.axis, value=spec.value,
+                           origin="executor",
+                           reason=f"{proposal.event_type}@{rule.version} ({key})",
+                           at=clock_now, ref=key)
+                for spec in effects)
+            after = tuple((spec.axis, spec.subject, spec.value) for spec in effects)
+            record = ExecutionRecord(
+                sequence=len(self.ledger), event_id=proposal.event_id, proposal=proposal,
+                proposal_digest=digest, rule_id=rule.rule_id, rule_version=rule.version,
+                runtime_id=str(rt.runtime_id), world_time=clock_now, origin=proposal.origin,
+                conditions=vr.conditions, reads=vr.reads, before=before, after=after,
+                deltas=deltas, parents=tuple(str(p) for p in proposal.parents),
+                reason="; ".join(extra_reasons) or "前置条件全部成立，原子提交")
+        except Exception as e:  # noqa: BLE001 —— 畸形效果/处理异常一律归 Error，不裸抛调用方
             return self._remember(ExecutionResult(
-                status=REJECTED, event_id=proposal.event_id, validation=vr,
-                reasons=("事件效果与当前有效状态无差异（无实际状态差异不得提交）",)))
-
-        clock_now = rt.clock().now
-        deltas = tuple(
-            StateDelta(subject=spec.subject, axis=spec.axis, value=spec.value,
-                       origin="executor",
-                       reason=f"{proposal.event_type}@{rule.version} ({key})",
-                       at=clock_now, ref=key)
-            for spec in effects)
-        after = tuple((spec.axis, spec.subject, spec.value) for spec in effects)
-        record = ExecutionRecord(
-            sequence=len(self.ledger), event_id=proposal.event_id, proposal=proposal,
-            proposal_digest=digest, rule_id=rule.rule_id, rule_version=rule.version,
-            runtime_id=str(rt.runtime_id), world_time=clock_now, origin=proposal.origin,
-            conditions=vr.conditions, reads=vr.reads, before=before, after=after,
-            deltas=deltas, parents=tuple(str(p) for p in proposal.parents),
-            reason="; ".join(extra_reasons) or "前置条件全部成立，原子提交")
+                status=ERROR, event_id=proposal.event_id, validation=vr,
+                reasons=(f"规则效果校验与转换出错（未写入正式状态）：{type(e).__name__}: {e}",)))
 
         # 正式状态与账本同事务：一起成功或一起回滚
         try:
@@ -231,7 +245,7 @@ class ExecutionEngine:
         raise SnapshotError(f"无法从 {type(base_source).__name__} 重建基础运行实例")
 
     def replay(self, base_source=None, records=None, *, target_clock=None) -> Runtime:
-        """**差分重放**：按账本顺序把已提交差分写进新实例并同步世界时钟（不重新执行规则）。"""
+        """**差分重放**：按账本顺序把已提交差分写进新实例、同步世界时钟并把被重放记录原样挂上新实例账本（不重新执行规则）。"""
         source = self._runtime if base_source is None else base_source
         runtime = self._runtime_from_base(source)
         items = list(self.ledger if records is None else records)
@@ -244,6 +258,11 @@ class ExecutionEngine:
             runtime.replay_executor_deltas(record.deltas, token=EXECUTOR_WRITE_TOKEN)
         if target_clock is not None:
             runtime.advance_clock(target_clock)
+        try:
+            # 把被重放的历史记录原样挂到新实例账本（不新建条目），使 EffectiveWorld 能交叉核对
+            runtime.attach_execution_records(items)
+        except ValueError as e:
+            raise SnapshotError(f"差分重放历史记录结构不完整：{e}") from e
         return runtime
 
     def verify_history(self, runtime: Runtime, records=None, *, registry=None) -> None:
@@ -266,6 +285,16 @@ class ExecutionEngine:
                 raise SnapshotError(f"记录 `{rec.event_id.value}` 的提案与指纹不符")
             if rec.rule_version != rec.proposal.rule_version:
                 raise SnapshotError(f"记录 `{rec.event_id.value}` 的规则版本与提案不符")
+            if not isinstance(rec.rule_id, str) or not rec.rule_id:
+                raise SnapshotError(f"记录 `{rec.event_id.value}` 的 rule_id 必须是非空字符串")
+            if rec.origin != rec.proposal.origin:
+                raise SnapshotError(f"记录 `{rec.event_id.value}` 的 origin 与提案不一致")
+            if tuple(rec.parents) != tuple(str(p) for p in rec.proposal.parents):
+                raise SnapshotError(f"记录 `{rec.event_id.value}` 的 parents 与提案不一致")
+            if not rec.conditions:
+                raise SnapshotError(f"记录 `{rec.event_id.value}` 的验证条件记录为空")
+            if any(c.required and c.status is not Status.TRUE for c in rec.conditions):
+                raise SnapshotError(f"记录 `{rec.event_id.value}` 存在未成立的必要前提条件")
             if registry is not None:
                 rule = registry.get(rec.proposal.event_type, rec.rule_version)
                 if rule.rule_id != rec.rule_id:
@@ -285,13 +314,25 @@ class ExecutionEngine:
         applied: list[StateDelta] = []
         for rec in items:
             key = rec.event_id.value
-            # 时间相容：提案时间、事件时间、差分时间一致
-            if rec.world_time is not None and rec.proposal.at != rec.world_time:
+            # 时间相容：已提交正式记录必须有确定世界时间，提案时间、事件时间、差分时间一致
+            if rec.world_time is None:
+                raise SnapshotError(f"事件 `{key}` 的正式记录缺少已确定的世界时间 world_time")
+            if rec.proposal.at != rec.world_time:
                 raise SnapshotError(f"事件 `{key}` 的时间与提案请求时间不相容")
-            if last_time is not None and rec.world_time is not None and rec.world_time < last_time:
+            if last_time is not None and rec.world_time < last_time:
                 raise SnapshotError("账本世界时间出现倒退")
-            if rec.world_time is not None:
-                last_time = rec.world_time
+            last_time = rec.world_time
+
+            if not rec.deltas or not rec.after:
+                raise SnapshotError(f"事件 `{key}` 的正式差分或执行后状态为空（空效果不得入账）")
+            dkeys = tuple((d.axis, d.subject) for d in rec.deltas)
+            akeys = tuple((axis, subject) for axis, subject, _ in rec.after)
+            bkeys = tuple((axis, subject) for axis, subject, _ in rec.before)
+            if len(set(dkeys)) != len(dkeys):
+                raise SnapshotError(f"事件 `{key}` 的差分包含重复的属性键")
+            if bkeys != dkeys or akeys != dkeys:
+                raise SnapshotError(
+                    f"事件 `{key}` 的 before/after 键集合与差分键集合不一致或顺序不对应")
 
             for axis, subject, old_value in rec.before:
                 actual_before = eff_val(axis, subject)
@@ -299,8 +340,6 @@ class ExecutionEngine:
                     raise SnapshotError(
                         f"事件 `{key}` 的执行前状态与此前历史产生的有效状态矛盾："
                         f"{axis}/{subject} 此前为 {actual_before!r}，记录声称 {old_value!r}")
-            if len(rec.after) != len(rec.deltas):
-                raise SnapshotError(f"事件 `{key}` 的执行后状态条数与差分条数不符")
             for (axis, subject, value), delta in zip(rec.after, rec.deltas):
                 if delta.axis != axis or delta.subject != subject or delta.value != value:
                     raise SnapshotError(f"事件 `{key}` 的执行后状态与对应差分不一致")
