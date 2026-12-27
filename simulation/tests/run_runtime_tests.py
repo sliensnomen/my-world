@@ -23,8 +23,8 @@ sys.path.insert(0, str(ROOT))
 
 from simulation.runtime import (ALLOWED_ORIGINS, ClockError, DeltaError,  # noqa: E402
                                 IdentityError, RuntimeId, SnapshotId, StateDelta,
-                                WorldClock, content_fingerprint, new_runtime_id,
-                                new_snapshot_id)
+                                WorldClock, as_runtime_id, as_snapshot_id,
+                                content_fingerprint, new_runtime_id, new_snapshot_id)
 from simulation.runtime.clock import checked_number  # noqa: E402
 from simulation.runtime.testsupport import test_delta  # noqa: E402
 from simulation.runtime.serde import (SnapshotError, canonical_json,  # noqa: E402
@@ -1332,6 +1332,198 @@ def check_r28_concurrent_save_allows_only_one():
         assert loaded.payload == expected.payload
 
 
+def _ordered_world(tmp: Path) -> Path:
+    return make_world(tmp, {
+        "lamp": entity_card("lamp", "item"),
+        "a": entity_card("a"),
+        "office": entity_card("office", "faction"),
+        "ev-1": event_card("ev-1", "transfer", when_sort=1.0,
+                           by=("office",), to=("a",), object=("lamp",)),
+        "ev-2": event_card("ev-2", "transfer", when_sort=10.0,
+                           by=("office",), to=("a",), object=("lamp",)),
+    })
+
+
+def check_r30_horizon_is_bound_to_base_timeline():
+    with tempfile.TemporaryDirectory() as tmp:
+        world = _ordered_world(Path(tmp))
+        state = load_world_state(world)
+        runtime = create_runtime(state)
+        assert runtime.clock().known_horizon == 10.0
+        runtime.advance_clock(12.0)
+        good = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z").document()
+        base_text = state_to_text(state)
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            unordered_world = make_world(Path(tmp2), {
+                "lamp": entity_card("lamp", "item"),
+                "a": entity_card("a"),
+                "office": entity_card("office", "faction"),
+                "ev-1": event_card("ev-1", "transfer",
+                                   by=("office",), to=("a",), object=("lamp",)),
+            })
+            unordered = create_runtime(load_world_state(unordered_world))
+            assert unordered.clock().known_horizon is None
+            unordered.advance_clock(6.0)
+            forged = _resealed(
+                unordered.snapshot(snapshot_id="u", created_at="2026-01-01T00:00:00Z").document(),
+                lambda d: d["payload"]["clock"].update(known_horizon=5.0))
+
+    cases = {
+        "上界过低": _resealed(good, lambda d: d["payload"]["clock"].update(known_horizon=4.0)),
+        "上界过高": _resealed(good, lambda d: d["payload"]["clock"].update(
+            known_horizon=20.0, now=25.0)),
+        "有序历史却声明未知": _resealed(good, lambda d: d["payload"]["clock"].update(
+            known_horizon=None)),
+        "无序历史伪造上界": forged,
+    }
+    for label, document in cases.items():
+        try:
+            Snapshot.from_document(document)
+        except SnapshotFormatError as e:
+            assert "上界" in str(e), (label, str(e))
+        else:
+            raise AssertionError(f"{label} 却没被拒绝")
+
+    # 公开的内存恢复入口同样受约束：直接构造的快照不能绕过
+    in_memory = Snapshot.build(
+        snapshot_id="m", created_at="2026-01-01T00:00:00Z",
+        origin=SnapshotOrigin("runtime", None, None),
+        source_fingerprint=content_fingerprint(base_text),
+        base_state_text=base_text,
+        clock=WorldClock(12.0, 4.0, "explicit"),
+        overrides=(), changes=())
+    try:
+        create_runtime_from_snapshot(in_memory)
+    except SnapshotFormatError as e:
+        assert "上界" in str(e)
+    else:
+        raise AssertionError("内存快照恢复绕过了上界绑定")
+
+
+def check_r31_nested_values_are_frozen():
+    state = load_world_state(GREY_HARBOR)
+    data = json.loads(state_to_text(state))
+    by_id = {item["card_id"]: item for item in data["timeline"]}
+    by_id["ev-tide-create"]["when"] = [1, [2, 3]]
+    by_id["ev-tide-move"]["event_kind"] = {"a": {"b": 1}}
+    crafted = canonical_json(data)
+    snapshot = Snapshot.build(
+        snapshot_id="n", created_at="2026-01-01T00:00:00Z",
+        origin=SnapshotOrigin("runtime", None, None),
+        source_fingerprint=content_fingerprint(crafted),
+        base_state_text=crafted,
+        clock=WorldClock(None, 4.0),
+        overrides=(), changes=())
+    left = create_runtime_from_snapshot(snapshot)
+    right = create_runtime_from_snapshot(snapshot)
+    entries = {e.card_id: e for e in left.state().timeline}
+    # 嵌套结构被递归冻结：一层层都改不动
+    for label, mutate in (("外层列表", lambda: entries["ev-tide-create"].when.append(9)),
+                          ("内层列表", lambda: entries["ev-tide-create"].when[1].append(9)),
+                          ("外层字典", lambda: entries["ev-tide-move"].event_kind.__setitem__(
+                              "x", 1)),
+                          ("内层字典", lambda: entries["ev-tide-move"].event_kind["a"].__setitem__(
+                              "c", 2))):
+        try:
+            mutate()
+        except (TypeError, AttributeError):
+            pass
+        else:
+            raise AssertionError(f"嵌套结构居然可以被修改：{label}")
+    # 异常证据内容保留（不丢弃），且序列化往返稳定
+    text = state_to_text(left.state())
+    payload = json.loads(text)
+    by_id = {item["card_id"]: item for item in payload["timeline"]}
+    assert by_id["ev-tide-create"]["when"] == str([1, [2, 3]])
+    assert by_id["ev-tide-move"]["event_kind"] == str({"a": {"b": 1}})
+    assert state_to_text(state_from_text(text)) == text
+    # 其他实例与历史快照不受影响
+    assert right.state().to_dict() == left.state().to_dict()
+    assert snapshot.state().to_dict() == left.state().to_dict()
+    # PR 01 的处理语义不变：除被改的两个字段外，其余原样（排序依据、腿、形状错标记）
+    original = {e.card_id: e for e in state.timeline}
+    assert entries["ev-tide-create"].when_sort == original["ev-tide-create"].when_sort
+    assert entries["ev-tide-create"].leg("object") == original["ev-tide-create"].leg("object")
+    assert entries["ev-tide-move"].ordering is original["ev-tide-move"].ordering
+    assert entries["ev-tide-move"].shape_errors == original["ev-tide-move"].shape_errors
+
+
+def check_in_memory_snapshot_cannot_bypass_semantics():
+    state = load_world_state(GREY_HARBOR)
+    base_text = state_to_text(state)
+    origin = SnapshotOrigin("runtime", None, None)
+    common = dict(snapshot_id="m", created_at="2026-01-01T00:00:00Z", origin=origin,
+                  base_state_text=base_text, clock=WorldClock(None, 4.0))
+    try:
+        Snapshot.build(source_fingerprint="0" * 64, overrides=(), changes=(), **common)
+    except SnapshotFormatError as e:
+        assert "来源" in str(e)
+    else:
+        raise AssertionError("内存快照绕过了来源绑定")
+    try:
+        Snapshot.build(source_fingerprint=content_fingerprint(base_text),
+                       overrides=(test_delta("tide-lamp", "holder", "tide-office"),),
+                       changes=(), **common)
+    except SnapshotFormatError as e:
+        assert "覆盖层" in str(e)
+    else:
+        raise AssertionError("内存快照绕过了覆盖层重放检查")
+    rogue = StateDelta("tide-lamp", "holder", "tide-office", "executor", "越权")
+    try:
+        Snapshot.build(source_fingerprint=content_fingerprint(base_text),
+                       overrides=(rogue,), changes=(rogue,), **common)
+    except SnapshotFormatError as e:
+        assert "executor" in str(e)
+    else:
+        raise AssertionError("内存快照绕过了变更来源注册表")
+
+
+def check_identity_rejects_empty_and_wrong_types():
+    for make in (lambda: RuntimeId(""), lambda: RuntimeId(1), lambda: RuntimeId(None),
+                 lambda: SnapshotId(""), lambda: SnapshotId(1), lambda: SnapshotId(None)):
+        try:
+            make()
+        except IdentityError:
+            pass
+        else:
+            raise AssertionError("身份没拒绝空值或错误类型")
+    for bad in ("", None, 1, [], {}):
+        for coerce in (as_runtime_id, as_snapshot_id):
+            try:
+                coerce(bad)
+            except IdentityError:
+                pass
+            else:
+                raise AssertionError(f"身份转换没拒绝 {bad!r}")
+
+
+def check_save_cleanup_only_removes_own_file():
+    snapshot = create_runtime(load_world_state(GREY_HARBOR)).snapshot(
+        snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "s.json"
+        target.write_text("别人的文件", encoding="utf-8")
+        original = target.read_bytes()
+        original_mkdir = Path.mkdir
+
+        def failing(self, *args, **kwargs):
+            raise OSError("模拟目录创建失败")
+
+        Path.mkdir = failing
+        try:
+            try:
+                save_snapshot(snapshot, target)
+            except SnapshotIOError:
+                pass
+            else:
+                raise AssertionError("写失败却没报错")
+        finally:
+            Path.mkdir = original_mkdir
+        # 这次调用没有创建过文件，就不许删别人的
+        assert target.read_bytes() == original
+
+
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
     ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
@@ -1381,6 +1573,11 @@ CHECKS = [
     ("R25 变更来源未注册：恢复时同样拒绝", check_r25_unregistered_origin_rejected_on_restore),
     ("R26 覆盖层与变更历史不一致：拒绝", check_r26_overrides_must_match_history),
     ("R28 并发保存同一路径：只允许一个成功", check_r28_concurrent_save_allows_only_one),
+    ("R30 已知上界与基础时间线绑定：过低、过高、错误为 None、伪造", check_r30_horizon_is_bound_to_base_timeline),
+    ("R31 嵌套列表与字典被递归冻结，不污染共享状态", check_r31_nested_values_are_frozen),
+    ("直接构造的内存快照不能绕过来源绑定与覆盖层重放", check_in_memory_snapshot_cannot_bypass_semantics),
+    ("身份类型拒绝空值与错误类型", check_identity_rejects_empty_and_wrong_types),
+    ("写失败时只清理本次调用创建的文件", check_save_cleanup_only_removes_own_file),
 ]
 
 

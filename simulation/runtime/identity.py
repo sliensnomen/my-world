@@ -2,6 +2,7 @@
 
 运行身份与快照身份是各自的类型，不能互相赋值；逻辑内容指纹是 sha256 十六进制，
 **不含**身份与创建时间——所以「相同逻辑状态、不同运行身份」的指纹相同。
+两种身份都拒绝空值与错误类型（`IdentityError`）。
 """
 from __future__ import annotations
 
@@ -10,11 +11,19 @@ import uuid
 from dataclasses import dataclass
 
 
+class IdentityError(ValueError):
+    """身份类型混用或非法。"""
+
+
 @dataclass(frozen=True)
 class RuntimeId:
     """一次运行实例的身份。"""
 
     value: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.value, str) or not self.value:
+            raise IdentityError(f"运行身份必须是非空字符串，得到 {self.value!r}")
 
     def __str__(self) -> str:
         return self.value
@@ -26,12 +35,12 @@ class SnapshotId:
 
     value: str
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.value, str) or not self.value:
+            raise IdentityError(f"快照身份必须是非空字符串，得到 {self.value!r}")
+
     def __str__(self) -> str:
         return self.value
-
-
-class IdentityError(ValueError):
-    """身份类型混用或非法。"""
 
 
 def new_runtime_id() -> RuntimeId:

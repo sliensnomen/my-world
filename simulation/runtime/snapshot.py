@@ -19,6 +19,7 @@ from simulation.world import WorldState
 
 from .clock import ClockError, WorldClock
 from .deltas import DeltaError, StateDelta
+from .horizon import known_horizon
 from .identity import (RuntimeId, SnapshotId, as_runtime_id, as_snapshot_id,
                        content_fingerprint)
 from .serde import SnapshotError, canonical_json, state_from_text
@@ -50,6 +51,19 @@ def _check_overrides_match_history(overrides, changes) -> None:
         current[key] = delta
     if current != _replay(changes):
         raise SnapshotFormatError("覆盖层与变更历史不一致：当前覆盖层不是变更历史的重放结果")
+
+
+def check_horizon_binding(declared, state):
+    """声明的已知上界必须等于基础时间线的实际上界；返回实际上界。
+
+    有序历史不得声明上界未知，无序历史不得凭空声明具体上界。文件加载与公开的内存恢复
+    入口都走这一条。
+    """
+    actual = known_horizon(state)
+    if canonical_json(declared) != canonical_json(actual):
+        raise SnapshotFormatError(
+            f"声明的已知上界 {declared!r} 与基础时间线的实际上界 {actual!r} 不符")
+    return actual
 
 
 class SnapshotFormatError(SnapshotError):
@@ -110,6 +124,19 @@ class Snapshot:
               source_fingerprint: str, base_state_text: str, clock: WorldClock,
               overrides, changes) -> "Snapshot":
         identity = as_snapshot_id(snapshot_id)
+        overrides = tuple(overrides)
+        changes = tuple(changes)
+        # 直接构造的内存快照不能绕过文件加载时的语义校验
+        for label, items in (("overrides", overrides), ("changes", changes)):
+            for i, delta in enumerate(items):
+                try:
+                    delta.validate()
+                except DeltaError as e:
+                    raise SnapshotFormatError(f"{label}[{i}] 不合法：{e}") from e
+        if content_fingerprint(base_state_text) != source_fingerprint:
+            raise SnapshotFormatError("来源指纹与基础状态内容不符："
+                                      "source_fingerprint 不是这份基础状态的指纹")
+        _check_overrides_match_history(overrides, changes)
         payload_obj = {
             "base_state": base_state_text,
             "changes": [delta.to_dict() for delta in changes],
@@ -244,7 +271,8 @@ class Snapshot:
         changes = snapshot.changes()
         _check_overrides_match_history(overrides, changes)
         try:
-            state_from_text(payload_obj["base_state"])
+            state = state_from_text(payload_obj["base_state"])
         except SnapshotError as e:
             raise SnapshotFormatError(f"payload.base_state 不是合法的世界状态：{e}") from e
+        check_horizon_binding(snapshot.clock().known_horizon, state)
         return snapshot

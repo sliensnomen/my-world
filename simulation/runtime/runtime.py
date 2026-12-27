@@ -27,10 +27,11 @@ from simulation.world import WorldState
 
 from .clock import ANCHOR_UNANCHORED, WorldClock
 from .deltas import ALLOWED_ORIGINS, DeltaError, StateDelta
+from .horizon import known_horizon as _known_horizon
 from .identity import (RuntimeId, SnapshotId, as_runtime_id, as_snapshot_id,
                        content_fingerprint, new_runtime_id, new_snapshot_id)
 from .serde import state_from_text, state_to_text
-from .snapshot import Snapshot, SnapshotOrigin
+from .snapshot import Snapshot, SnapshotOrigin, check_horizon_binding
 
 
 def _frozen_state(state: WorldState) -> WorldState:
@@ -84,8 +85,9 @@ class InitialState:
     def from_snapshot(cls, snapshot: Snapshot) -> "InitialState":
         text = snapshot.base_state_text()
         frozen = _frozen_state(state_from_text(text))
-        return cls(frozen, text, snapshot.source_fingerprint,
-                   snapshot.clock().known_horizon)
+        # 恢复入口与文件加载遵守同一条约束：声明的上界必须等于基础时间线的实际上界
+        actual = check_horizon_binding(snapshot.clock().known_horizon, frozen)
+        return cls(frozen, text, snapshot.source_fingerprint, actual)
 
 
 @dataclass(frozen=True)
@@ -94,13 +96,6 @@ class RuntimeOrigin:
 
     kind: str  # "initial" | "snapshot"
     parent_snapshot_id: SnapshotId | None = None
-
-
-def _known_horizon(state: WorldState) -> float | int | None:
-    """初始世界时间线上最大的 when_sort；没有可定序事件则为 None（未知不转成零）。"""
-    times = [entry.when_sort for entry in state.timeline
-             if entry.ordering is Ordering.WHEN_SORT and entry.when_sort is not None]
-    return max(times) if times else None
 
 
 def _utc_now() -> str:

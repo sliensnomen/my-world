@@ -43,18 +43,21 @@ def save_snapshot(snapshot: Snapshot, path) -> Path:
     if reason:
         raise SnapshotIOError(reason)
     text = json.dumps(snapshot.document(), ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    created = False
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with open(target, "x", encoding="utf-8") as handle:
+            created = True
             handle.write(text)
     except FileExistsError as e:
         raise SnapshotIOError(f"目标已存在，快照不可覆盖：{target}") from e
     except OSError as e:
-        try:
-            if target.exists():
+        # 只清理**本次调用创建**的文件：没创建过就不许删别人的
+        if created:
+            try:
                 target.unlink()
-        except OSError:
-            pass
+            except OSError:
+                pass
         raise SnapshotIOError(f"写快照失败：{e}") from e
     return target
 

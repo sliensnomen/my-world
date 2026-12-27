@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 from simulation.evidence import (Anomaly, Attribute, Candidate, Claim, Entity, Evidence,
@@ -25,6 +26,53 @@ RESTORED_ROOT = Path("<snapshot>")
 
 class SnapshotError(ValueError):
     """快照内容不合法（基类）。"""
+
+
+class _FrozenList(tuple):
+    """不可变列表：`str()` / `repr()` 与原列表一致，所以序列化文本不变。"""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return repr(list(self))
+
+    __str__ = __repr__
+
+
+class _FrozenDict(Mapping):
+    """不可变字典：`str()` / `repr()` 与原字典一致，所以序列化文本不变。"""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data):
+        self._data = dict(data)
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return repr(self._data)
+
+    __str__ = __repr__
+
+
+def _freeze(value):
+    """把 JSON 值里的可变容器递归换成不可变等价物；标量原样保留。
+
+    异常结构**不丢弃**：冻结后的 `str()` 与原结构一致，所以 PR 01 的序列化文本不变，
+    残缺证据的内容照旧保留。
+    """
+    if isinstance(value, list):
+        return _FrozenList(_freeze(item) for item in value)
+    if isinstance(value, dict):
+        return _FrozenDict({key: _freeze(item) for key, item in value.items()})
+    return value
 
 
 def canonical_json(data) -> str:
@@ -110,8 +158,8 @@ def evidence_from_dict(data, where: str = "evidence") -> Evidence:
         card_status=_str(_require(data, "card_status", where), f"{where}.card_status",
                          allow_none=True),
         source_field=_str(_require(data, "source_field", where), f"{where}.source_field"),
-        event_kind=_require(data, "event_kind", where),
-        when=_require(data, "when", where),
+        event_kind=_freeze(_require(data, "event_kind", where)),
+        when=_freeze(_require(data, "when", where)),
         when_sort=_number_or_none(_require(data, "when_sort", where), f"{where}.when_sort"),
         ordering=_enum(_require(data, "ordering", where), Ordering, f"{where}.ordering"),
         superseded_by=_str(_require(data, "superseded_by", where), f"{where}.superseded_by",
@@ -222,8 +270,8 @@ def timeline_entry_from_dict(data, where: str = "timeline") -> TimelineEntry:
                          allow_none=True),
         superseded_by=_str(_require(data, "superseded_by", where), f"{where}.superseded_by",
                            allow_none=True),
-        event_kind=_require(data, "event_kind", where),
-        when=_require(data, "when", where),
+        event_kind=_freeze(_require(data, "event_kind", where)),
+        when=_freeze(_require(data, "when", where)),
         when_sort=_number_or_none(_require(data, "when_sort", where), f"{where}.when_sort"),
         ordering=_enum(_require(data, "ordering", where), Ordering, f"{where}.ordering"),
         unorderable_reason=_str(_require(data, "unorderable_reason", where),
