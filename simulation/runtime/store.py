@@ -1,8 +1,9 @@
-"""快照持久化：显式路径、拒绝写进世界目录与 `.git`、拒绝覆盖已有文件。
+"""快照持久化：显式路径、拒绝写进世界目录与 `.git`、排他创建不覆盖。
 
 持久化必须落在**显式指定的模拟存储位置**：不污染作者的原始卡片、世界目录与 Git 历史。
-快照不可变，所以目标已存在时一律拒绝覆盖。读写只用 JSON 文本，不使用任何任意对象
-反序列化机制。
+快照不可变，所以用**排他创建**（`open(..., "x")`）落盘——两个实例同时写同一路径只有一个
+成功，后来者拿不到覆盖的机会；写入中途失败时删掉半截文件，不留下会被误认为完整快照的
+残留。读写只用 JSON 文本，不使用任何任意对象反序列化机制。
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ class SnapshotIOError(SnapshotError):
 
 
 def _refuse_reason(target: Path) -> str | None:
-    """目标路径落在世界目录或 `.git` 里就拒绝。"""
+    """目标路径（按解析后的真实路径）落在世界目录或 `.git` 里就拒绝。"""
     for ancestor in (target.parent, *target.parent.parents):
         if ancestor.name == ".git":
             return f"不得把快照写进 Git 目录：{ancestor}"
@@ -35,18 +36,25 @@ def _refuse_reason(target: Path) -> str | None:
 def save_snapshot(snapshot: Snapshot, path) -> Path:
     """把快照写到显式路径；拒绝世界目录、`.git`、已存在的目标与目录。"""
     target = Path(path)
-    if target.is_dir():
+    resolved = target.resolve()
+    if resolved.is_dir():
         raise SnapshotIOError(f"目标是目录，不能写快照：{target}")
-    if target.exists():
-        raise SnapshotIOError(f"目标已存在，快照不可覆盖：{target}")
-    reason = _refuse_reason(target)
+    reason = _refuse_reason(resolved)
     if reason:
         raise SnapshotIOError(reason)
     text = json.dumps(snapshot.document(), ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        with open(target, "x", encoding="utf-8") as handle:
+            handle.write(text)
+    except FileExistsError as e:
+        raise SnapshotIOError(f"目标已存在，快照不可覆盖：{target}") from e
     except OSError as e:
+        try:
+            if target.exists():
+                target.unlink()
+        except OSError:
+            pass
         raise SnapshotIOError(f"写快照失败：{e}") from e
     return target
 

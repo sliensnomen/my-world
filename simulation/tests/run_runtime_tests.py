@@ -25,7 +25,7 @@ from simulation.runtime import (ALLOWED_ORIGINS, ClockError, DeltaError,  # noqa
                                 IdentityError, RuntimeId, SnapshotId, StateDelta,
                                 WorldClock, content_fingerprint, new_runtime_id,
                                 new_snapshot_id)
-from simulation.runtime.clock import finite_number  # noqa: E402
+from simulation.runtime.clock import checked_number  # noqa: E402
 from simulation.runtime.testsupport import test_delta  # noqa: E402
 from simulation.runtime.serde import (SnapshotError, canonical_json,  # noqa: E402
                                       state_from_text, state_to_text)
@@ -147,8 +147,16 @@ def check_clock_rules():
         raise AssertionError("时间倒退却没被拒绝")
     assert running.advance(5.0).now == 5.0
     assert running.advance(7.0).now == 7.0
-    # 恢复来的时钟保持 restored 标记
-    assert WorldClock(3.0, None, "restored").advance(3.0).anchor == "restored"
+    # V1 不产生 restored 锚定标记：构造与载入都拒绝
+    for make in (lambda: WorldClock(3.0, None, "restored"),
+                 lambda: WorldClock.from_dict({"now": 3.0, "known_horizon": None,
+                                               "anchor": "restored"})):
+        try:
+            make()
+        except ClockError:
+            pass
+        else:
+            raise AssertionError("restored 锚定标记却没被拒绝")
     # 非有限数字一律拒绝
     for bad in (True, False, float("nan"), float("inf"), "3", None, [1]):
         try:
@@ -158,7 +166,7 @@ def check_clock_rules():
         else:
             raise AssertionError(f"非有限时间却没被拒绝：{bad!r}")
     # 往返
-    data = WorldClock(2.0, 5.0, "explicit").to_dict()
+    data = WorldClock(6.0, 5.0, "explicit").to_dict()
     assert WorldClock.from_dict(data).to_dict() == data
     assert WorldClock.from_dict({"now": None, "known_horizon": None,
                                  "anchor": "unanchored"}).now is None
@@ -171,7 +179,10 @@ def check_clock_rules():
             pass
         else:
             raise AssertionError(f"坏时钟数据却没被拒绝：{bad!r}")
-    assert finite_number(3, "x") == 3.0
+    # 数值类型原样保留：整数不转成浮点数
+    assert checked_number(3, "x") == 3
+    assert isinstance(checked_number(3, "x"), int)
+    assert isinstance(checked_number(3.0, "x"), float)
 
 
 def check_delta_validation_and_round_trip():
@@ -1042,9 +1053,9 @@ def check_read_only_lock():
                     and node.func.id == "open"):
                 problems.append(f"{path.name}: 出现 open()")
     assert not problems, "；".join(problems)
-    # store.py 的写必须先过拒绝规则
+    # store.py 的写必须先过拒绝规则，且用排他创建
     source = (RUNTIME_DIR / "store.py").read_text(encoding="utf-8")
-    assert source.index("_refuse_reason(target)") < source.index("write_text")
+    assert source.index("_refuse_reason(resolved)") < source.index('open(target, "x"')
     assert "looks_like_world" in source
 
 
@@ -1159,6 +1170,168 @@ def check_r29_identity_types_are_not_mixable():
     assert Snapshot.from_document(snapshot.document()).snapshot_id == SnapshotId("s")
 
 
+def _resealed(document: dict, mutate) -> dict:
+    """改内容但重算内容指纹与完整性——文档「自洽」，只剩语义问题可挑。"""
+    data = copy.deepcopy(document)
+    mutate(data)
+    data["content_fingerprint"] = content_fingerprint(canonical_json(data["payload"]))
+    body = {key: value for key, value in data.items() if key != "integrity"}
+    data["integrity"] = content_fingerprint(canonical_json(body))
+    return data
+
+
+def check_r21_integer_time_round_trip_keeps_fingerprint():
+    with tempfile.TemporaryDirectory() as tmp:
+        world = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=4,
+                                  by=("office",), to=("a",), object=("lamp",)),
+        })
+        runtime = create_runtime(load_world_state(world))
+        assert runtime.clock().known_horizon == 4
+        assert isinstance(runtime.clock().known_horizon, int)
+        runtime.advance_clock(5)
+        snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+        restored = create_runtime_from_snapshot(snapshot)
+        again = restored.snapshot(snapshot_id="s2", created_at="2026-01-02T00:00:00Z")
+    assert isinstance(restored.clock().now, int)
+    assert restored.clock().now == 5
+    assert again.content_fingerprint == snapshot.content_fingerprint
+
+
+def check_r22_large_and_mixed_numbers_do_not_lose_precision():
+    # 混合类型各自保留：4 是 int，4.0 是 float
+    integer = WorldClock(4, None, "explicit")
+    decimal = WorldClock(4.0, None, "explicit")
+    assert isinstance(integer.now, int) and isinstance(decimal.now, float)
+    assert isinstance(WorldClock.from_dict(integer.to_dict()).now, int)
+    assert isinstance(WorldClock.from_dict(decimal.to_dict()).now, float)
+    # 边界值精确保留
+    edge = WorldClock(None, 2 ** 53, "unanchored")
+    assert WorldClock.from_dict(edge.to_dict()).known_horizon == 2 ** 53
+    # 超出双精度安全整数范围：明确拒绝，不静默丢精度
+    for bad in (2 ** 53 + 1, -(2 ** 53) - 1):
+        try:
+            WorldClock(None, bad, "unanchored")
+        except ClockError as e:
+            assert "2**53" in str(e)
+        else:
+            raise AssertionError(f"超出范围的大整数却没被拒绝：{bad}")
+    with tempfile.TemporaryDirectory() as tmp:
+        world = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=9007199254740993,
+                                  by=("office",), to=("a",), object=("lamp",)),
+        })
+        try:
+            create_runtime(load_world_state(world))
+        except (ClockError, SnapshotError) as e:
+            assert "2**53" in str(e)
+        else:
+            raise AssertionError("世界里的大整数时间却没被拒绝")
+
+
+def check_r23_clock_invariants_rejected_on_load():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    runtime.advance_clock(6.0)
+    good = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z").document()
+    cases = {
+        "早于已知上界": _resealed(good, lambda d: d["payload"]["clock"].update(now=2.0)),
+        "未锚定却有 now": _resealed(good, lambda d: d["payload"]["clock"].update(
+            anchor="unanchored")),
+        "已锚定却无 now": _resealed(good, lambda d: d["payload"]["clock"].update(now=None)),
+        "未知锚定标记": _resealed(good, lambda d: d["payload"]["clock"].update(anchor="restored")),
+    }
+    for label, document in cases.items():
+        try:
+            Snapshot.from_document(document)
+        except SnapshotFormatError as e:
+            assert str(e), label
+        else:
+            raise AssertionError(f"{label} 却没被拒绝")
+
+
+def check_r24_source_fingerprint_must_match_base_state():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    good = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z").document()
+    document = _resealed(good, lambda d: (
+        d.update(source_fingerprint="0" * 64),
+        d["payload"].update(source_fingerprint="0" * 64)))
+    try:
+        Snapshot.from_document(document)
+    except SnapshotFormatError as e:
+        assert "来源" in str(e) or "source" in str(e)
+    else:
+        raise AssertionError("来源指纹与基础状态不符却没被拒绝")
+
+
+def check_r25_unregistered_origin_rejected_on_restore():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    runtime.commit(test_delta("tide-lamp", "holder", "tide-office"))
+    good = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z").document()
+    document = _resealed(good, lambda d: (
+        d["payload"]["overrides"][0].update(origin="executor"),
+        d["payload"]["changes"][0].update(origin="executor")))
+    try:
+        Snapshot.from_document(document)
+    except SnapshotFormatError as e:
+        assert "executor" in str(e)
+    else:
+        raise AssertionError("未登记的变更来源在恢复时却没被拒绝")
+
+
+def check_r26_overrides_must_match_history():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    runtime.commit(test_delta("tide-lamp", "holder", "tide-office"))
+    good = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z").document()
+    # 覆盖层说灯归林晚，历史说最后一笔交给港务局——正常运行路径产生不了这种状态
+    document = _resealed(good, lambda d: d["payload"]["overrides"][0].update(value="lin-wan"))
+    try:
+        Snapshot.from_document(document)
+    except SnapshotFormatError as e:
+        assert "覆盖层" in str(e) or "历史" in str(e)
+    else:
+        raise AssertionError("覆盖层与变更历史不一致却没被拒绝")
+
+
+def check_r28_concurrent_save_allows_only_one():
+    import threading
+
+    base = InitialState.from_state(load_world_state(GREY_HARBOR))
+    first = create_runtime(base)
+    second = create_runtime(base)
+    second.commit(test_delta("tide-lamp", "holder", "tide-office"))
+    snapshots = [first.snapshot(snapshot_id="a", created_at="2026-01-01T00:00:00Z"),
+                 second.snapshot(snapshot_id="b", created_at="2026-01-01T00:00:00Z")]
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "s.json"
+        results: list[tuple[str, str]] = []
+
+        def worker(snapshot):
+            try:
+                save_snapshot(snapshot, target)
+                results.append(("ok", str(snapshot.snapshot_id)))
+            except SnapshotIOError:
+                results.append(("refused", str(snapshot.snapshot_id)))
+
+        threads = [threading.Thread(target=worker, args=(snapshots[i % 2],))
+                   for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        winners = [r for r in results if r[0] == "ok"]
+        assert len(winners) == 1, results
+        loaded = load_snapshot(target)
+        assert str(loaded.snapshot_id) == winners[0][1]
+        expected = snapshots[0] if winners[0][1] == "a" else snapshots[1]
+        assert loaded.payload == expected.payload
+
+
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
     ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
@@ -1201,6 +1374,13 @@ CHECKS = [
     ("R20 初始化后改外部传入的 WorldState：实例与缓存不受影响", check_r20_external_state_cannot_pollute_after_init),
     ("R27 已知上界为未知时同样缓存，不重复扫描", check_r27_unknown_horizon_is_cached),
     ("R29 运行身份与快照身份混用：明确拒绝", check_r29_identity_types_are_not_mixable),
+    ("R21 整数时间往返：内容指纹稳定", check_r21_integer_time_round_trip_keeps_fingerprint),
+    ("R22 大整数与混合数字类型：不静默丢精度", check_r22_large_and_mixed_numbers_do_not_lose_precision),
+    ("R23 世界时间早于已知上界或锚定状态矛盾：加载时拒绝", check_r23_clock_invariants_rejected_on_load),
+    ("R24 来源指纹与基础状态不符：拒绝", check_r24_source_fingerprint_must_match_base_state),
+    ("R25 变更来源未注册：恢复时同样拒绝", check_r25_unregistered_origin_rejected_on_restore),
+    ("R26 覆盖层与变更历史不一致：拒绝", check_r26_overrides_must_match_history),
+    ("R28 并发保存同一路径：只允许一个成功", check_r28_concurrent_save_allows_only_one),
 ]
 
 

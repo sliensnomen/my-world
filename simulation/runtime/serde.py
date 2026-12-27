@@ -16,7 +16,7 @@ from simulation.evidence import (Anomaly, Attribute, Candidate, Claim, Entity, E
 from simulation.timeline import TimelineEntry
 from simulation.world import WorldState
 
-from .clock import finite_number
+from .clock import checked_number
 from .deltas import AXES
 
 #: 恢复出来的状态没有世界目录；`root` 是元数据，不进内容指纹。
@@ -70,7 +70,7 @@ def _number_or_none(value, where: str):
     if value is None:
         return None
     try:
-        return finite_number(value, f"{where} ")
+        return checked_number(value, f"{where} ")
     except ValueError as e:
         raise SnapshotError(str(e)) from e
 

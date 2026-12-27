@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from .clock import ClockError, WorldClock, finite_number
+from .clock import ClockError, WorldClock, checked_number
 from .deltas import ALLOWED_ORIGINS, AXES, DeltaError, StateDelta
 from .identity import (IdentityError, RuntimeId, SnapshotId, as_runtime_id,
                        as_snapshot_id, content_fingerprint, new_runtime_id,
@@ -25,8 +25,8 @@ __all__ = [
     "InitialState", "Runtime", "RuntimeId", "RuntimeOrigin", "SNAPSHOT_FORMAT_VERSION",
     "Snapshot", "SnapshotError", "SnapshotFormatError", "SnapshotIOError", "SnapshotId",
     "SnapshotIntegrityError", "SnapshotOrigin", "StateDelta", "WorldClock",
-    "as_runtime_id", "as_snapshot_id", "canonical_json", "content_fingerprint",
-    "create_runtime", "create_runtime_from_snapshot", "finite_number", "load_snapshot",
-    "new_runtime_id", "new_snapshot_id", "save_snapshot", "state_from_text",
-    "state_to_text",
+    "as_runtime_id", "as_snapshot_id", "canonical_json", "checked_number",
+    "content_fingerprint", "create_runtime", "create_runtime_from_snapshot",
+    "load_snapshot", "new_runtime_id", "new_snapshot_id", "save_snapshot",
+    "state_from_text", "state_to_text",
 ]

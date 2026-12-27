@@ -35,16 +35,17 @@ def card(entry_id: str, type_: str) -> str:
             f"ai_assisted: false\n---\n\n{BODY}\n")
 
 
-def transfer(entry_id: str, when_sort: float, obj: str, to: str) -> str:
+def transfer(entry_id: str, when_sort, obj: str, to: str) -> str:
+    sort_line = "" if when_sort is None else f"when_sort: {when_sort}\n"
     return (f"---\nid: {entry_id}\ntitle: {entry_id}\ntype: event\n"
             f"author: t\ndate: 2026-01-01\nstatus: canon\nload_bearing: false\n"
-            f"when_sort: {when_sort}\nevent_kind: transfer\n"
+            f"{sort_line}event_kind: transfer\n"
             f"by:\n- {to}\nto:\n- {to}\nobject:\n- {obj}\n"
             f"canon_refs: []\nconflicts_with: []\ndepends_on: []\nsuperseded_by: null\n"
             f"ai_assisted: false\n---\n\n{BODY}\n")
 
 
-def build_world(root: Path, n: int) -> Path:
+def build_world(root: Path, n: int, *, unordered: bool = False) -> Path:
     entries = root / "entries"
     for kind in ("items", "characters", "events", "locations"):
         (entries / kind).mkdir(parents=True, exist_ok=True)
@@ -56,7 +57,8 @@ def build_world(root: Path, n: int) -> Path:
         (entries / "characters" / f"who-{i}.md").write_text(card(f"who-{i}", "character"),
                                                             encoding="utf-8")
         (entries / "events" / f"ev-{i}.md").write_text(
-            transfer(f"ev-{i}", float(i), f"obj-{i}", f"who-{i}"), encoding="utf-8")
+            transfer(f"ev-{i}", None if unordered else float(i), f"obj-{i}", f"who-{i}"),
+            encoding="utf-8")
     return root
 
 
@@ -70,9 +72,9 @@ def _timed(fn):
     return result, elapsed, peak
 
 
-def measure(n: int) -> dict:
+def measure(n: int, *, unordered: bool = False) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
-        world = build_world(Path(tmp) / "world", n)
+        world = build_world(Path(tmp) / "world", n, unordered=unordered)
         base, t_base, peak_base = _timed(lambda: InitialState.from_state(load_world_state(world)))
 
         create = {}
@@ -98,13 +100,15 @@ def measure(n: int) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    sizes = [int(x) for x in argv] or [500, 2000, 6000]
-    print("规模对照实验（本机单次测量；时间单位秒，内存为 tracemalloc 峰值 MB）")
+    unordered = "--unordered" in argv
+    sizes = [int(x) for x in argv if x != "--unordered"] or [500, 2000, 6000]
+    label = "无序时间线（事件缺 when_sort）" if unordered else "有序时间线"
+    print(f"规模对照实验 · {label}（本机单次测量；时间单位秒，内存为 tracemalloc 峰值 MB）")
     for n in sizes:
-        row = measure(n)
+        row = measure(n, unordered=unordered)
         base_t, base_m = row["base"]
         print(f"\n== 世界规模 {n} 个客体（{n * 3 + 1} 张卡）")
-        print(f"  读入并缓存载荷：{base_t:.3f}s / {base_m / 1e6:.1f}MB")
+        print(f"  读入、冻结并缓存载荷：{base_t:.3f}s / {base_m / 1e6:.1f}MB")
         for count, (elapsed, peak) in row["create"].items():
             print(f"  创建 {count:>4} 个实例：{elapsed:.3f}s / {peak / 1e6:.1f}MB"
                   f"（平均 {elapsed / count * 1000:.3f} ms/个）")

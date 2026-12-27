@@ -28,6 +28,30 @@ ORIGIN_KINDS = ("initial", "runtime", "snapshot")
 PAYLOAD_KEYS = ("base_state", "changes", "clock", "overrides", "source_fingerprint")
 
 
+def _replay(changes) -> dict:
+    """按提交顺序重放变更历史，得到应有的覆盖层。"""
+    out: dict = {}
+    for delta in changes:
+        key = (delta.axis, delta.subject)
+        if delta.value is None:
+            out.pop(key, None)
+        else:
+            out[key] = delta
+    return out
+
+
+def _check_overrides_match_history(overrides, changes) -> None:
+    """当前覆盖层必须是变更历史的重放结果——正常运行路径产生不了别的组合。"""
+    current: dict = {}
+    for delta in overrides:
+        key = (delta.axis, delta.subject)
+        if key in current:
+            raise SnapshotFormatError(f"覆盖层里同一属性出现两次：{key}")
+        current[key] = delta
+    if current != _replay(changes):
+        raise SnapshotFormatError("覆盖层与变更历史不一致：当前覆盖层不是变更历史的重放结果")
+
+
 class SnapshotFormatError(SnapshotError):
     """快照格式不兼容、字段缺失或类型错。"""
 
@@ -212,9 +236,13 @@ class Snapshot:
         # 语义一致性：坏数据在加载时就被拒绝，而不是等到取状态时
         if payload_obj["source_fingerprint"] != document["source_fingerprint"]:
             raise SnapshotFormatError("payload.source_fingerprint 与文档的 source_fingerprint 不一致")
+        if content_fingerprint(payload_obj["base_state"]) != document["source_fingerprint"]:
+            raise SnapshotFormatError("来源指纹与基础状态内容不符："
+                                      "source_fingerprint 不是这份基础状态的指纹")
         snapshot.clock()
-        snapshot.overrides()
-        snapshot.changes()
+        overrides = snapshot.overrides()
+        changes = snapshot.changes()
+        _check_overrides_match_history(overrides, changes)
         try:
             state_from_text(payload_obj["base_state"])
         except SnapshotError as e:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .clock import finite_number
+from .clock import checked_number
 
 AXES = ("holder", "custodian", "location")
 ORIGIN_TEST_SUPPORT = "test-support"
@@ -44,9 +44,13 @@ class StateDelta:
             raise DeltaError(f"origin 必须是非空字符串，得到 {self.origin!r}")
         if not isinstance(self.reason, str):
             raise DeltaError(f"reason 必须是字符串，得到 {self.reason!r}")
+        if self.origin not in ALLOWED_ORIGINS:
+            # 提交与恢复走同一条校验：未登记的来源在两边都被拒绝
+            raise DeltaError(f"未登记的来源 {self.origin!r}："
+                             f"V1 只接受 {sorted(ALLOWED_ORIGINS)}")
         if self.at is not None:
             try:
-                finite_number(self.at, "at ")
+                checked_number(self.at, "at ")
             except ValueError as e:
                 raise DeltaError(str(e)) from e
 
