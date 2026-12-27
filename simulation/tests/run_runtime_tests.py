@@ -35,6 +35,8 @@ from simulation.runtime.snapshot import (SNAPSHOT_FORMAT_VERSION, Snapshot,  # n
                                          SnapshotOrigin)
 from simulation.runtime.runtime import (InitialState, create_runtime,  # noqa: E402
                                         create_runtime_from_snapshot)
+from simulation.runtime.store import (SnapshotIOError, load_snapshot,  # noqa: E402
+                                      save_snapshot)
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -687,6 +689,252 @@ def check_state_is_shared_and_copy_is_private():
     assert runtime.state().to_dict() != private.to_dict()
 
 
+# ---- 5. 持久化与恢复（R08、R10、R12–R14、R17、R18） ------------------------
+
+def _undecided_runtime():
+    tmp = tempfile.TemporaryDirectory()
+    world = _undecided_world(Path(tmp.name))
+    runtime = create_runtime(load_world_state(world))
+    runtime.commit(test_delta("lamp", "holder", "a", reason="运行期声明"))
+    runtime.advance_clock(6.0)
+    return tmp, runtime
+
+
+def check_save_and_load_round_trip():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    runtime.commit(test_delta("tide-lamp", "holder", "tide-office"))
+    runtime.advance_clock(5.0)
+    snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "store" / "s.json"
+        save_snapshot(snapshot, path)
+        loaded = load_snapshot(path)
+    assert loaded.payload == snapshot.payload
+    assert loaded.snapshot_id == snapshot.snapshot_id
+    assert loaded.integrity == snapshot.integrity
+    assert loaded.content_fingerprint == snapshot.content_fingerprint
+
+
+def check_r08_save_restore_keeps_evidence_semantics():
+    tmp, runtime = _undecided_runtime()
+    try:
+        snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+        with tempfile.TemporaryDirectory() as store_dir:
+            path = Path(store_dir) / "s.json"
+            save_snapshot(snapshot, path)
+            restored = create_runtime_from_snapshot(load_snapshot(path))
+        for axis in ("holder", "custodian", "location"):
+            _assert_attribute_equal(restored.attribute(axis, "lamp"),
+                                    runtime.attribute(axis, "lamp"), axis)
+        assert restored.overrides() == runtime.overrides()
+        assert restored.changes() == runtime.changes()
+        assert restored.clock().to_dict() == runtime.clock().to_dict()
+        assert [a.kind for a in restored.state().anomalies] == \
+               [a.kind for a in runtime.state().anomalies]
+    finally:
+        tmp.cleanup()
+
+
+def check_r10_source_world_changes_do_not_affect_snapshot():
+    with tempfile.TemporaryDirectory() as tmp:
+        world = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0,
+                                  by=("office",), to=("a",), object=("lamp",)),
+        })
+        state = load_world_state(world)
+        snapshot = create_runtime(state).snapshot(snapshot_id="s",
+                                                 created_at="2026-01-01T00:00:00Z")
+        path = Path(tmp) / "store" / "s.json"
+        save_snapshot(snapshot, path)
+        before = snapshot.state().to_dict()
+        # 原始资料被修改：换持有人，再加一笔移交
+        (world / "entries" / "a.md").write_text(
+            entity_card("a", extra="owns:\n- lamp"), encoding="utf-8")
+        (world / "entries" / "ev-give2.md").write_text(
+            event_card("ev-give2", "transfer", when_sort=2.0,
+                       by=("office",), to=("office",), object=("lamp",)),
+            encoding="utf-8")
+        changed = load_world_state(world)
+        assert changed.to_dict() != before
+        loaded = load_snapshot(path)
+        assert loaded.state().to_dict() == before
+        assert loaded.content_fingerprint == snapshot.content_fingerprint
+
+
+def check_r12_corrupt_or_incompatible_files_are_rejected():
+    snapshot = create_runtime(load_world_state(GREY_HARBOR)).snapshot(
+        snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    with tempfile.TemporaryDirectory() as tmp:
+        good = Path(tmp) / "good.json"
+        save_snapshot(snapshot, good)
+        text = good.read_text(encoding="utf-8")
+
+        def write(name: str, content: str) -> Path:
+            path = Path(tmp) / name
+            path.write_text(content, encoding="utf-8")
+            return path
+
+        cases = {
+            "坏 JSON": (write("bad.json", text[: len(text) // 2]), SnapshotFormatError),
+            "未知版本": (write("v9.json", text.replace('"format_version": 1',
+                                                      '"format_version": 9')),
+                         SnapshotFormatError),
+            "缺字段": (write("missing.json", text.replace('"integrity"', '"_x"')),
+                       SnapshotFormatError),
+            "被改动": (write("tampered.json", text.replace('"snapshot_id": "s"',
+                                                           '"snapshot_id": "z"')),
+                       SnapshotIntegrityError),
+        }
+        for label, (path, expected) in cases.items():
+            try:
+                load_snapshot(path)
+            except expected as e:
+                assert str(e), label
+            else:
+                raise AssertionError(f"{label} 却没被拒绝")
+        for label, path in (("文件不存在", Path(tmp) / "nope.json"),
+                            ("路径是目录", Path(tmp))):
+            try:
+                load_snapshot(path)
+            except SnapshotIOError:
+                pass
+            else:
+                raise AssertionError(f"{label} 却没被拒绝")
+
+
+def check_r13_restore_after_world_deleted():
+    with tempfile.TemporaryDirectory() as tmp:
+        world = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0,
+                                  by=("office",), to=("a",), object=("lamp",)),
+        })
+        state = load_world_state(world)
+        snapshot = create_runtime(state).snapshot(snapshot_id="s",
+                                                 created_at="2026-01-01T00:00:00Z")
+        path = Path(tmp) / "store" / "s.json"
+        save_snapshot(snapshot, path)
+        shutil.rmtree(world)
+        assert not world.exists()
+        restored = create_runtime_from_snapshot(load_snapshot(path))
+        assert restored.state().to_dict() == state.to_dict()
+        assert restored.attribute("holder", "lamp").value == "a"
+
+
+def check_r14_restore_in_new_process():
+    state = load_world_state(GREY_HARBOR)
+    snapshot = create_runtime(state).snapshot(snapshot_id="s",
+                                              created_at="2026-01-01T00:00:00Z")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "s.json"
+        save_snapshot(snapshot, path)
+        script = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from simulation.runtime import create_runtime_from_snapshot, load_snapshot\n"
+            "from simulation.runtime.identity import content_fingerprint\n"
+            "from simulation.runtime.serde import state_to_text\n"
+            f"snap = load_snapshot({str(path)!r})\n"
+            "rt = create_runtime_from_snapshot(snap)\n"
+            "print(content_fingerprint(state_to_text(rt.state())))\n"
+            "print(snap.content_fingerprint)\n"
+        )
+        out = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                             text=True, cwd=str(ROOT))
+    assert out.returncode == 0, out.stderr
+    state_fp, content_fp = out.stdout.split()
+    assert state_fp == content_fingerprint(state_to_text(state))
+    assert content_fp == snapshot.content_fingerprint
+
+
+def check_r17_blockers_survive_restore():
+    tmp, runtime = _undecided_runtime()
+    try:
+        snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+        restored = create_runtime_from_snapshot(snapshot)
+        for axis in ("holder", "custodian", "location"):
+            assert restored.attribute(axis, "lamp").blocked_by == \
+                runtime.attribute(axis, "lamp").blocked_by, axis
+        assert restored.attribute("location", "lamp").blocked_by  # 确有阻塞原因
+        original = runtime.state().existence("lamp")
+        back = restored.state().existence("lamp")
+        assert [e.card_id for e in back.unordered] == [e.card_id for e in original.unordered]
+        assert [e.card_id for e in back.blocked] == [e.card_id for e in original.blocked]
+        assert [a.kind for a in restored.state().anomalies] == \
+               [a.kind for a in runtime.state().anomalies]
+    finally:
+        tmp.cleanup()
+
+
+def check_r18_same_instant_events_keep_no_order():
+    with tempfile.TemporaryDirectory() as tmp:
+        world = make_world(Path(tmp), {
+            "lamp": entity_card("lamp", "item"),
+            "a": entity_card("a"),
+            "b": entity_card("b"),
+            "office": entity_card("office", "faction"),
+            "ev-c": event_card("ev-c", "transfer", when_sort=2.0,
+                               by=("office",), to=("a",), object=("lamp",)),
+            "ev-a": event_card("ev-a", "transfer", when_sort=2.0,
+                               by=("office",), to=("b",), object=("lamp",)),
+            "ev-b": event_card("ev-b", "transfer", when_sort=2.0,
+                               by=("office",), to=("a",), object=("lamp",)),
+        })
+        state = load_world_state(world)
+        snapshot = create_runtime(state).snapshot(snapshot_id="s",
+                                                 created_at="2026-01-01T00:00:00Z")
+        restored = create_runtime_from_snapshot(snapshot).state()
+    assert [e.card_id for e in restored.timeline] == [e.card_id for e in state.timeline]
+    for card_id in ("ev-a", "ev-b", "ev-c"):
+        assert restored.same_instant_peers(card_id) == state.same_instant_peers(card_id)
+        assert len(restored.same_instant_peers(card_id)) == 2
+    # 同刻多笔不同受方：冲突保留，不按 id 裁决
+    holder = restored.holder("lamp")
+    assert holder.resolution == "conflict" and holder.value is None
+    assert {c.value for c in holder.candidates} == {"a", "b"}
+
+
+def check_persistence_refusals():
+    snapshot = create_runtime(load_world_state(GREY_HARBOR)).snapshot(
+        snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    with tempfile.TemporaryDirectory() as tmp:
+        world = make_world(Path(tmp), {"lamp": entity_card("lamp", "item")})
+        git_dir = Path(tmp) / "repo" / ".git"
+        git_dir.mkdir(parents=True)
+        target = Path(tmp) / "s.json"
+
+        refused = {
+            "写进世界目录": world / "entries" / "s.json",
+            "写进 .git": git_dir / "s.json",
+            "路径是目录": Path(tmp),
+        }
+        for label, path in refused.items():
+            try:
+                save_snapshot(snapshot, path)
+            except SnapshotIOError:
+                pass
+            else:
+                raise AssertionError(f"{label} 却没被拒绝")
+        assert not (world / "entries" / "s.json").exists()
+        assert not (git_dir / "s.json").exists()
+
+        save_snapshot(snapshot, target)
+        original = target.read_bytes()
+        try:
+            save_snapshot(snapshot, target)
+        except SnapshotIOError:
+            pass
+        else:
+            raise AssertionError("覆盖已有文件却没被拒绝")
+        assert target.read_bytes() == original
+        assert load_snapshot(target).payload == snapshot.payload
+
+
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
     ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
@@ -711,6 +959,15 @@ CHECKS = [
     ("R16 来源不同但当前值相同：证据不合并", check_r16_same_value_different_provenance_is_not_merged),
     ("提交边界与覆盖层（含撤回）", check_commit_boundary_and_overrides),
     ("基础状态共享只读，state_copy 私有", check_state_is_shared_and_copy_is_private),
+    ("保存与加载往返一致", check_save_and_load_round_trip),
+    ("R08 保存并恢复：未知、冲突、候选与证据完整保留", check_r08_save_restore_keeps_evidence_semantics),
+    ("R10 原始资料被修改：已保存快照不受影响", check_r10_source_world_changes_do_not_affect_snapshot),
+    ("R12 损坏或不兼容的快照明确拒绝", check_r12_corrupt_or_incompatible_files_are_rejected),
+    ("R13 删除原始世界目录后仍能恢复", check_r13_restore_after_world_deleted),
+    ("R14 独立新进程恢复", check_r14_restore_in_new_process),
+    ("R17 未定序端点、残缺与身份冲突：阻塞原因恢复前后一致", check_r17_blockers_survive_restore),
+    ("R18 同一时刻多条事件：不虚构先后", check_r18_same_instant_events_keep_no_order),
+    ("持久化拒绝规则：世界目录、.git、覆盖、目录", check_persistence_refusals),
 ]
 
 
