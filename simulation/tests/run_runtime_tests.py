@@ -27,6 +27,9 @@ from simulation.runtime import (ALLOWED_ORIGINS, ClockError, DeltaError,  # noqa
                                 new_snapshot_id)
 from simulation.runtime.clock import finite_number  # noqa: E402
 from simulation.runtime.testsupport import test_delta  # noqa: E402
+from simulation.runtime.serde import (SnapshotError, canonical_json,  # noqa: E402
+                                      state_from_text, state_to_text)
+from simulation import load_world_state  # noqa: E402
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -195,10 +198,149 @@ def check_delta_validation_and_round_trip():
     made.validate()
 
 
+# ---- 2. 状态序列化与重建 --------------------------------------------------
+
+def _undecided_world(tmp: Path) -> Path:
+    """一个把未决信息都占齐的世界：同刻冲突、断言、未定序端点、残缺事件、身份冲突、多值受方。"""
+    return make_world(tmp, {
+        "lamp": entity_card("lamp", "item"),
+        "a": entity_card("a"),
+        "b": entity_card("b"),
+        "office": entity_card("office", "faction"),
+        "harbor": entity_card("harbor", "location"),
+        "jia": entity_card("jia", extra="owns:\n- lamp"),
+        "ev-1": event_card("ev-1", "transfer", when_sort=2.0,
+                           by=("office",), to=("a",), object=("lamp",)),
+        "ev-2": event_card("ev-2", "transfer", when_sort=2.0,
+                           by=("office",), to=("b",), object=("lamp",)),
+        "ev-destroy": event_card("ev-destroy", "destroy", object=("lamp",)),
+        "ev-broken": event_card("ev-broken", "move", when_sort=3.0, object=("lamp",),
+                                extra='to:\n- harbor\n- 123'),
+        "dup-1": event_card("ev-dup", "custody", when_sort=4.0,
+                            by=("office",), to=("a",), object=("lamp",)),
+        "dup-2": event_card("ev-dup", "custody", when_sort=4.0,
+                            by=("office",), to=("b",), object=("lamp",)),
+        "ev-multi": event_card("ev-multi", "move", when_sort=5.0,
+                               object=("lamp",), to=("harbor", "office")),
+    })
+
+
+def _assert_attribute_equal(restored, original, label: str) -> None:
+    assert restored.resolution == original.resolution, label
+    assert restored.status is original.status, label
+    assert restored.value == original.value, label
+    assert restored.blocked_by == original.blocked_by, label
+    assert restored.gaps == original.gaps, label
+    assert [c.value for c in restored.candidates] == [c.value for c in original.candidates], label
+    for rc, oc in zip(restored.candidates, original.candidates):
+        assert rc.status is oc.status, f"{label}/{rc.value}"
+        for field in ("support", "negation", "superseded", "unorderable",
+                      "incomplete", "identity_conflict"):
+            assert [e.to_dict() for e in getattr(rc, field)] == \
+                   [e.to_dict() for e in getattr(oc, field)], f"{label}/{rc.value}/{field}"
+
+
+def check_state_round_trip_grey_harbor():
+    state = load_world_state(GREY_HARBOR)
+    text = state_to_text(state)
+    restored = state_from_text(text)
+    assert restored.to_dict() == state.to_dict()
+    assert state_to_text(restored) == text
+    _assert_attribute_equal(restored.holder("tide-lamp"), state.holder("tide-lamp"), "holder")
+    assert restored.same_instant_peers("ev-tide-transfer") == \
+        state.same_instant_peers("ev-tide-transfer")
+
+
+def check_round_trip_keeps_undecided_information():
+    with tempfile.TemporaryDirectory() as tmp:
+        state = load_world_state(_undecided_world(Path(tmp)))
+        restored = state_from_text(state_to_text(state))
+    assert restored.to_dict() == state.to_dict()
+    # 逐项核验，不只看整体相等
+    _assert_attribute_equal(restored.holder("lamp"), state.holder("lamp"), "holder")
+    _assert_attribute_equal(restored.custodian("lamp"), state.custodian("lamp"), "custodian")
+    _assert_attribute_equal(restored.location("lamp"), state.location("lamp"), "location")
+    assert state.holder("lamp").resolution == "conflict"
+    assert "existence-unordered" in state.location("lamp").blocked_by
+    assert "incomplete-evidence" in state.location("lamp").blocked_by
+    assert "identity-conflict" in state.custodian("lamp").blocked_by
+    original_ex = state.existence("lamp")
+    restored_ex = restored.existence("lamp")
+    assert [e.card_id for e in restored_ex.unordered] == [e.card_id for e in original_ex.unordered]
+    assert [e.card_id for e in restored_ex.blocked] == [e.card_id for e in original_ex.blocked]
+    assert restored_ex.created.status is original_ex.created.status
+    assert restored_ex.ended.status is original_ex.ended.status
+    assert [a.kind for a in restored.anomalies] == [a.kind for a in state.anomalies]
+    assert restored.same_instant_peers("ev-1") == ("ev-2",)
+
+
+def check_rebuild_ignores_derived_fields():
+    state = load_world_state(GREY_HARBOR)
+    original = state.to_dict()
+    data = json.loads(state_to_text(state))
+    for per in data["attributes"].values():
+        for attr in per.values():
+            attr["status"] = "Both"
+            attr["resolution"] = "conflict"
+            attr["value"] = "ghost"
+            attr["blocked_by"] = ["conflict"]
+            attr["gaps"] = ["假的缺口"]
+            for candidate in attr["candidates"]:
+                candidate["status"] = "False"
+    for existence in data["existence"].values():
+        existence["interval"] = [99.0, 1.0]
+        existence["interval_conflict"] = True
+        existence["created"]["status"] = "Both"
+        existence["ended"]["status"] = "Both"
+    rebuilt = state_from_text(canonical_json(data))
+    assert rebuilt.to_dict() == original
+
+
+def check_serde_rejects_malformed():
+    state = load_world_state(GREY_HARBOR)
+    good = json.loads(state_to_text(state))
+
+    def broken(mutate) -> str:
+        data = copy.deepcopy(good)
+        mutate(data)
+        # 用宽容的 dump 造坏文本：非有限数字要能进到解析之后的校验层
+        return json.dumps(data, ensure_ascii=False, sort_keys=True)
+
+    cases = {
+        "缺顶层字段": broken(lambda d: d.pop("entities")),
+        "顶层类型错": broken(lambda d: d.update(entities=[])),
+        "未知枚举取值": broken(lambda d: d["timeline"][0].update(ordering="weird")),
+        "证据缺字段": broken(lambda d: d["timeline"][0].pop("rel")),
+        "候选证据不是列表": broken(lambda d: d["attributes"]["holder"]["tide-lamp"].update(
+            candidates={})),
+        "非有限数字": broken(lambda d: d["timeline"][0].update(when_sort=float("nan"))),
+        "未知属性轴": broken(lambda d: d["attributes"].update(owner={})),
+        "时间线腿不是对象": broken(lambda d: d["timeline"][0].update(legs=[])),
+        "issues 不是字符串列表": broken(lambda d: d.update(issues=[1])),
+    }
+    for label, text in cases.items():
+        try:
+            state_from_text(text)
+        except SnapshotError as e:
+            assert str(e), label
+        else:
+            raise AssertionError(f"{label} 却没被拒绝")
+    try:
+        state_from_text("{不是 JSON")
+    except SnapshotError as e:
+        assert "JSON" in str(e)
+    else:
+        raise AssertionError("坏 JSON 却没被拒绝")
+
+
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
     ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
     ("状态变化校验与来源注册表", check_delta_validation_and_round_trip),
+    ("状态往返：灰港逐字段一致", check_state_round_trip_grey_harbor),
+    ("往返保留未决信息：冲突、候选、证据、阻塞原因、异常", check_round_trip_keeps_undecided_information),
+    ("重建忽略派生字段", check_rebuild_ignores_derived_fields),
+    ("坏数据明确拒绝并点名", check_serde_rejects_malformed),
 ]
 
 
