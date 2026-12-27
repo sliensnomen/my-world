@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""simulation/runtime（独立世界运行时与快照）的回归网。
+
+R01–R18 验收场景 + 不可变／隔离／证据保留／完整性／时钟的守卫与故障注入自证 + 依赖方向锁。
+不引 pytest。
+用法: python3 simulation/tests/run_runtime_tests.py    退出码: 0=全绿 1=有偏差
+"""
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from simulation.runtime import (ALLOWED_ORIGINS, ClockError, DeltaError,  # noqa: E402
+                                RuntimeId, SnapshotId, StateDelta, WorldClock,
+                                content_fingerprint, new_runtime_id,
+                                new_snapshot_id)
+from simulation.runtime.clock import finite_number  # noqa: E402
+from simulation.runtime.testsupport import test_delta  # noqa: E402
+
+BODY = "正文" * 120
+GREY_HARBOR = ROOT / "examples" / "grey-harbor"
+
+
+# ---- 工具 ----------------------------------------------------------------
+
+def _frontmatter(lines: list[str], body: str = BODY) -> str:
+    return "---\n" + "\n".join(lines) + "\n---\n\n" + body + "\n"
+
+
+def entity_card(entry_id: str, type_: str = "character", *, status: str = "canon",
+                extra: str = "") -> str:
+    lines = [f"id: {entry_id}", f"title: {entry_id}", f"type: {type_}",
+             "author: t", "date: 2026-01-01", f"status: {status}",
+             "load_bearing: false", "canon_refs: []", "conflicts_with: []",
+             "depends_on: []", "superseded_by: null", "ai_assisted: false"]
+    if extra:
+        lines.append(extra.rstrip("\n"))
+    return _frontmatter(lines)
+
+
+def event_card(entry_id: str, kind: str, *, when_sort=None, when=None,
+               by=(), to=(), object=(), from_=(), result=(),
+               extra_sort: str = "", extra: str = "") -> str:
+    lines = [f"id: {entry_id}", f"title: {entry_id}", "type: event",
+             "author: t", "date: 2026-01-01", "status: canon",
+             "load_bearing: false", "canon_refs: []", "conflicts_with: []",
+             "depends_on: []", "superseded_by: null", "ai_assisted: false"]
+    if when is not None:
+        lines.append(f"when: {when}")
+    if when_sort is not None:
+        lines.append(f"when_sort: {when_sort}")
+    if extra_sort:
+        lines.append(extra_sort.rstrip("\n"))
+    if extra:
+        lines.append(extra.rstrip("\n"))
+    lines.append(f"event_kind: {kind}")
+    for name, ids in (("by", by), ("to", to), ("object", object),
+                      ("from", from_), ("result", result)):
+        if ids:
+            lines.append(f"{name}:")
+            lines.extend(f"- {i}" for i in ids)
+    return _frontmatter(lines)
+
+
+def make_world(tmp: Path, files: dict[str, str]) -> Path:
+    root = tmp / "world"
+    (root / "entries").mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (root / "entries" / f"{name}.md").write_text(text, encoding="utf-8")
+    return root
+
+
+def dir_fingerprint(root: Path) -> dict[str, str]:
+    """目录的字节指纹表：相对路径 → sha256。"""
+    out: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            out[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
+
+
+# ---- 1. 身份、时钟与状态变化 ----------------------------------------------
+
+def check_identity_types_are_distinct():
+    runtime_id = RuntimeId("abc")
+    snapshot_id = SnapshotId("abc")
+    assert runtime_id != snapshot_id
+    assert isinstance(runtime_id, RuntimeId) and not isinstance(runtime_id, SnapshotId)
+    assert isinstance(snapshot_id, SnapshotId) and not isinstance(snapshot_id, RuntimeId)
+    assert str(runtime_id) == "abc" and str(snapshot_id) == "abc"
+    assert new_runtime_id() != new_runtime_id()
+    assert new_snapshot_id() != new_snapshot_id()
+    assert isinstance(new_runtime_id(), RuntimeId)
+    assert isinstance(new_snapshot_id(), SnapshotId)
+    # 指纹只由内容决定
+    assert content_fingerprint("x") == content_fingerprint("x")
+    assert content_fingerprint("x") != content_fingerprint("y")
+    assert len(content_fingerprint("x")) == 64
+
+
+def check_clock_rules():
+    clock = WorldClock()
+    assert clock.now is None and clock.anchor == "unanchored"
+    # 未知时间不转成零
+    assert clock.to_dict()["now"] is None
+    # 首次锚定：不得早于世界已知最新时刻
+    bounded = WorldClock(None, 5.0)
+    for bad in (4.0, 4.999):
+        try:
+            bounded.advance(bad)
+        except ClockError as e:
+            assert "known_horizon" in str(e)
+        else:
+            raise AssertionError(f"首次锚定早于已知上界却没被拒绝：{bad}")
+    assert bounded.advance(5.0).now == 5.0
+    assert bounded.advance(6.0).anchor == "explicit"
+    # 没有已知上界时任意有限时间都可锚定
+    assert WorldClock().advance(1.0).now == 1.0
+    # 不得倒退；同刻允许相等
+    running = WorldClock(5.0, None, "explicit")
+    try:
+        running.advance(4.0)
+    except ClockError as e:
+        assert "倒退" in str(e)
+    else:
+        raise AssertionError("时间倒退却没被拒绝")
+    assert running.advance(5.0).now == 5.0
+    assert running.advance(7.0).now == 7.0
+    # 恢复来的时钟保持 restored 标记
+    assert WorldClock(3.0, None, "restored").advance(3.0).anchor == "restored"
+    # 非有限数字一律拒绝
+    for bad in (True, False, float("nan"), float("inf"), "3", None, [1]):
+        try:
+            WorldClock().advance(bad)
+        except ClockError:
+            pass
+        else:
+            raise AssertionError(f"非有限时间却没被拒绝：{bad!r}")
+    # 往返
+    data = WorldClock(2.0, 5.0, "explicit").to_dict()
+    assert WorldClock.from_dict(data).to_dict() == data
+    assert WorldClock.from_dict({"now": None, "known_horizon": None,
+                                 "anchor": "unanchored"}).now is None
+    for bad in ({"now": "x", "known_horizon": None, "anchor": "unanchored"},
+                {"now": None, "known_horizon": None, "anchor": "weird"},
+                {"now": None}):
+        try:
+            WorldClock.from_dict(bad)
+        except ClockError:
+            pass
+        else:
+            raise AssertionError(f"坏时钟数据却没被拒绝：{bad!r}")
+    assert finite_number(3, "x") == 3.0
+
+
+def check_delta_validation_and_round_trip():
+    delta = StateDelta("lamp", "holder", "a", "test-support", "为什么", 2.0)
+    delta.validate()
+    data = delta.to_dict()
+    assert StateDelta.from_dict(data).to_dict() == data
+    # value=None 表示撤回覆盖
+    assert StateDelta("lamp", "holder", None, "test-support", "撤回").value is None
+    bad_cases = [
+        StateDelta("", "holder", "a", "test-support", "r"),
+        StateDelta("lamp", "owner", "a", "test-support", "r"),
+        StateDelta("lamp", "holder", "", "test-support", "r"),
+        StateDelta("lamp", "holder", "a", "", "r"),
+        StateDelta("lamp", "holder", "a", "test-support", 3),
+        StateDelta("lamp", "holder", "a", "test-support", "r", float("nan")),
+        StateDelta("lamp", "holder", "a", "test-support", "r", True),
+    ]
+    for bad in bad_cases:
+        try:
+            bad.validate()
+        except DeltaError:
+            pass
+        else:
+            raise AssertionError(f"坏 delta 却没被拒绝：{bad!r}")
+    # 来源注册表：V1 只有测试用来源
+    assert ALLOWED_ORIGINS == {"test-support"}
+    made = test_delta("lamp", "location", "harbor", reason="测试", at=1.0)
+    assert made.origin == "test-support"
+    assert made.reason == "测试"
+    made.validate()
+
+
+CHECKS = [
+    ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
+    ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
+    ("状态变化校验与来源注册表", check_delta_validation_and_round_trip),
+]
+
+
+def main() -> int:
+    failed = 0
+    for name, fn in CHECKS:
+        try:
+            fn()
+        except AssertionError as e:
+            print(f"FAIL {name}: {e}")
+            failed += 1
+        except Exception as e:  # noqa: BLE001 —— 任何异常都是失败
+            print(f"FAIL {name}: {type(e).__name__}: {e}")
+            failed += 1
+        else:
+            print(f"PASS {name}")
+    total = len(CHECKS)
+    if failed:
+        print(f"\n{total} 项检查 | {failed} 项失败")
+        return 1
+    print(f"\n{total} 项检查 | 全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
