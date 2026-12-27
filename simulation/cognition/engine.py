@@ -657,9 +657,6 @@ class CognitionEngine:
         check_time(cutoff, "to_time")
         if cutoff is None or cutoff > now:
             raise CognitionError(f"投递时间参数 {cutoff} 越过当前世界时钟 {now}")
-        if d.status != "pending":
-            self._pending_queue.discard(delivery_id)
-            return False
         return self._deliver_one(delivery_id, now)
 
     def fail_delivery(self, delivery_id: str) -> None:

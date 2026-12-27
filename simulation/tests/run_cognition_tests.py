@@ -2002,28 +2002,29 @@ def check_c65():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = make_rt(tmp, now=5.0)
         eng = CognitionEngine(rt)
-        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1),
-                                BeliefClaim("holder", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
         eng.send_message(message_id="corr1", sender="a", receiver="s",
                          claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=2)],
                          deliver_at=2, sent_time=2, update_mode="correct")
-        eng.send_message(message_id="corr2", sender="a", receiver="s",
-                         claims=[BeliefClaim("holder", "tongdeng", "zhangsan", fact_time=3)],
-                         deliver_at=3, sent_time=3, update_mode="correct")
+        eng.send_message(message_id="other-ev", sender="b", receiver="s",
+                         claims=[BeliefClaim("location", "tongdeng", "matou", fact_time=2)],
+                         deliver_at=2, sent_time=2, update_mode="accept")
         eng.deliver_due()
-        assert len(eng.revisions_of("s")) == 2
+        assert len(eng.revisions_of("s")) == 1
         doc = CognitionSnapshot.capture(eng).to_document()
+        # 单独把另一条观察产生的证据 seq 塞进修正记录 added_ev_seqs（不动 source_obs_seq / 撤旧列表）
+        m_dict = doc["cognition"]["minds"][0]
+        foreign_ev_seq = max(ev["seq"] for ev in m_dict["evidence"])
+        assert foreign_ev_seq not in m_dict["revisions"][0]["added_ev_seqs"]
 
-        # 交换两条修正记录的 source_obs_seq（或把 added_ev_seqs 换成另一观察产生的证据），使来源观察与新增证据不对应
-        def swap_rev_obs(d):
-            revs = d["cognition"]["minds"][0]["revisions"]
-            revs[0]["source_obs_seq"], revs[1]["source_obs_seq"] = revs[1]["source_obs_seq"], revs[0]["source_obs_seq"]
-        bad = _tamper_reseal(doc, swap_rev_obs)
+        def add_foreign(d):
+            d["cognition"]["minds"][0]["revisions"][0]["added_ev_seqs"].append(foreign_ev_seq)
+        bad = _tamper_reseal(doc, add_foreign)
         try:
             CognitionSnapshot.from_document(bad).restore()
         except SnapshotError:
             return
-        raise AssertionError("字段 修正记录 source_obs_seq 与新增证据来源观察不一致却仍恢复成功")
+        raise AssertionError("字段 修正记录引用了非本来源观察产生的证据却仍恢复成功")
 
 
 def check_c66():
