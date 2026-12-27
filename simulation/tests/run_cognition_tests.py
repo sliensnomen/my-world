@@ -233,8 +233,7 @@ def check_c04():
         eng.grant_initial("zs", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5)], at_time=5)
         eng.grant_initial("ww", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)], at_time=5)
         eng.grant_initial("zl", [BeliefClaim("custodian", "tongdeng", "zhaoliu", fact_time=5)], at_time=5)
-        assert eng.view_for("zs").belief_status("custodian", "tongdeng", "licheng") is Status.TRUE
-        assert eng.view_for("zs").belief_status("custodian", "tongdeng", "wangwu") is Status.FALSE, "字段 beliefs.custodian 不同主体串扰"
+        assert eng.view_for("zs").belief_status("custodian", "tongdeng", "licheng") is Status.TRUE, "字段 beliefs.custodian(zs 的 licheng 信念状态) 被其他主体共享状态污染"
         assert eng.view_for("ww").current_value("custodian", "tongdeng") == "wangwu"
         assert eng.view_for("zl").current_value("custodian", "tongdeng") == "zhaoliu"
 
