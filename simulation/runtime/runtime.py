@@ -107,13 +107,14 @@ class Runtime:
     """一次独立运行中的模拟世界。"""
 
     def __init__(self, *, runtime_id: RuntimeId, base: InitialState, clock: WorldClock,
-                 overrides: dict, changes, origin: RuntimeOrigin):
+                 overrides: dict, changes, origin: RuntimeOrigin, state_version: int = 0):
         self._runtime_id = runtime_id
         self._base = base
         self._clock = clock
         self._overrides = dict(overrides)
         self._changes = list(changes)
         self._origin = origin
+        self._state_version = state_version
 
     # ---- 身份与来源 ------------------------------------------------------
 
@@ -172,20 +173,33 @@ class Runtime:
         """变更历史，提交顺序。"""
         return tuple(self._changes)
 
+    @property
+    def state_version(self) -> int:
+        """覆盖层被提交事务修改的次数（每次 `commit` / `commit_all` 递增 1）。"""
+        return self._state_version
+
     def commit(self, delta) -> None:
-        """提交边界：校验 delta（含来源注册表），通过才写自己的覆盖层。"""
-        if not isinstance(delta, StateDelta):
-            raise DeltaError(f"提交必须是 StateDelta，得到 {type(delta).__name__}")
-        delta.validate()
-        if delta.origin not in ALLOWED_ORIGINS:
-            raise DeltaError(f"未登记的来源 {delta.origin!r}："
-                             f"V1 只接受 {sorted(ALLOWED_ORIGINS)}")
-        key = (delta.axis, delta.subject)
-        if delta.value is None:
-            self._overrides.pop(key, None)
-        else:
-            self._overrides[key] = delta
-        self._changes.append(delta)
+        """提交边界：单条差分的原子提交（等价于 `commit_all((delta,))`）。"""
+        self.commit_all((delta,))
+
+    def commit_all(self, deltas) -> None:
+        """原子提交：先把全部差分校验完，再一次写入覆盖层与变更历史并递增状态版本。
+
+        任一条差分不合法就一条都不写——不会留下部分提交。
+        """
+        items = tuple(deltas)
+        for delta in items:
+            if not isinstance(delta, StateDelta):
+                raise DeltaError(f"提交必须是 StateDelta，得到 {type(delta).__name__}")
+            delta.validate()
+        for delta in items:
+            key = (delta.axis, delta.subject)
+            if delta.value is None:
+                self._overrides.pop(key, None)
+            else:
+                self._overrides[key] = delta
+            self._changes.append(delta)
+        self._state_version += 1
 
     def advance_clock(self, to) -> WorldClock:
         """推进世界时钟（单调不倒退；同刻允许相等）。"""

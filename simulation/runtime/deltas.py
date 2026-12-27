@@ -3,8 +3,8 @@
 V1 的状态变化是**运行期覆盖层**：它不进入 PR 01 的证据体系，不改四值与形态，因此不会
 自动补全未知、不会自动选候选、不会消除冲突、不会把作者断言升级为经过事件验证的事实。
 
-提交边界由 `ALLOWED_ORIGINS` 把关——V1 只登记测试用来源，测试用变化因此不能成为绕过未来
-事件验证器的正式业务入口。PR 03 的执行器要提交变更，先在这里登记自己的来源。
+提交边界由 `ALLOWED_ORIGINS` 把关：测试用来源（`test-support`）与正式事件执行来源
+（`executor`）分开登记——测试覆盖不会自动成为正式事件的事实来源。其它来源一律拒绝。
 """
 from __future__ import annotations
 
@@ -14,8 +14,9 @@ from .clock import checked_number
 
 AXES = ("holder", "custodian", "location")
 ORIGIN_TEST_SUPPORT = "test-support"
-#: 允许提交来源的注册表。V1 只有测试用来源；PR 03 登记执行器来源。
-ALLOWED_ORIGINS = frozenset({ORIGIN_TEST_SUPPORT})
+ORIGIN_EXECUTOR = "executor"
+#: 允许提交来源的注册表：测试用来源与正式事件执行来源。其它来源一律拒绝。
+ALLOWED_ORIGINS = frozenset({ORIGIN_TEST_SUPPORT, ORIGIN_EXECUTOR})
 
 
 class DeltaError(ValueError):
@@ -32,6 +33,7 @@ class StateDelta:
     origin: str
     reason: str
     at: float | None = None
+    ref: str | None = None
 
     def validate(self) -> None:
         if not isinstance(self.subject, str) or not self.subject:
@@ -44,6 +46,8 @@ class StateDelta:
             raise DeltaError(f"origin 必须是非空字符串，得到 {self.origin!r}")
         if not isinstance(self.reason, str):
             raise DeltaError(f"reason 必须是字符串，得到 {self.reason!r}")
+        if self.ref is not None and (not isinstance(self.ref, str) or not self.ref):
+            raise DeltaError(f"ref 必须是非空字符串或 None，得到 {self.ref!r}")
         if self.origin not in ALLOWED_ORIGINS:
             # 提交与恢复走同一条校验：未登记的来源在两边都被拒绝
             raise DeltaError(f"未登记的来源 {self.origin!r}："
@@ -56,7 +60,8 @@ class StateDelta:
 
     def to_dict(self) -> dict:
         return {"subject": self.subject, "axis": self.axis, "value": self.value,
-                "origin": self.origin, "reason": self.reason, "at": self.at}
+                "origin": self.origin, "reason": self.reason, "at": self.at,
+                "ref": self.ref}
 
     @classmethod
     def from_dict(cls, data) -> "StateDelta":
@@ -67,6 +72,6 @@ class StateDelta:
         if missing:
             raise DeltaError(f"状态变化缺字段 {missing}")
         delta = cls(data["subject"], data["axis"], data["value"], data["origin"],
-                    data["reason"], data.get("at"))
+                    data["reason"], data.get("at"), data.get("ref"))
         delta.validate()
         return delta
