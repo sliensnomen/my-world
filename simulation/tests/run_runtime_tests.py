@@ -935,6 +935,129 @@ def check_persistence_refusals():
         assert load_snapshot(target).payload == snapshot.payload
 
 
+# ---- 6. 不可变性、隔离性与守卫锁（R04、R11） ------------------------------
+
+RUNTIME_DIR = ROOT / "simulation" / "runtime"
+FORBIDDEN_IMPORTS = {"judges", "canonlint", "classlint", "spine", "unified", "econ",
+                     "serve", "re", "yaml", "subprocess", "pickle"}
+WRITE_ATTRS = {"write_text", "write_bytes", "writelines", "mkdir", "unlink", "rmdir",
+               "rename", "touch", "chmod", "symlink_to", "copy", "copytree", "rmtree",
+               "move", "replace"}
+FORBIDDEN_TEXT = ("lin-wan", "tide-lamp", "tide-office", "grey-harbor", "ev-tide",
+                  "灰港", "examples/")
+
+
+def _imports(tree) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def check_r04_runtime_changes_leave_world_files_untouched():
+    with tempfile.TemporaryDirectory() as tmp:
+        world = _undecided_world(Path(tmp))
+        before = dir_fingerprint(world)
+        runtime = create_runtime(load_world_state(world))
+        runtime.commit(test_delta("lamp", "holder", "a"))
+        runtime.advance_clock(9.0)
+        snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+        create_runtime_from_snapshot(snapshot).commit(test_delta("lamp", "location", "harbor"))
+        assert dir_fingerprint(world) == before
+
+
+def check_r11_mutating_snapshot_data_does_not_pollute():
+    state = load_world_state(GREY_HARBOR)
+    runtime = create_runtime(state)
+    snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    other = create_runtime_from_snapshot(snapshot)
+    expected = state.to_dict()
+
+    # 改物化出的状态
+    materialized = snapshot.state()
+    materialized.entities.clear()
+    materialized.attributes.clear()
+    materialized.existences.clear()
+    # 改载荷与文档（每次都是新对象）
+    payload = snapshot.payload_dict()
+    payload["base_state"] = "{}"
+    payload["overrides"].append({"x": 1})
+    document = snapshot.document()
+    document["payload"]["base_state"] = "{}"
+    document["integrity"] = "0" * 64
+    # 改物化出的证据字典
+    evidence = snapshot.state().holder("tide-lamp").candidates[0].support[0].to_dict()
+    evidence["card_id"] = "篡改"
+
+    assert snapshot.base_state_text() != "{}"
+    assert snapshot.overrides() == ()
+    assert snapshot.document()["integrity"] != "0" * 64
+    assert snapshot.state().to_dict() == expected
+    assert snapshot.state().holder("tide-lamp").candidates[0].support[0].card_id != "篡改"
+    # 其他实例也不受影响
+    assert other.state().to_dict() == expected
+    assert other.overrides() == ()
+
+
+def check_dependency_direction_lock():
+    problems: list[str] = []
+    for path in sorted(RUNTIME_DIR.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for name in sorted(_imports(tree)):
+            if name in FORBIDDEN_IMPORTS:
+                problems.append(f"{path.name} 不得 import {name}")
+        for node in ast.walk(tree):
+            module = getattr(node, "module", None)
+            if isinstance(node, ast.ImportFrom) and module in {"simulation.state", "state"}:
+                problems.append(f"{path.name} 不得依赖 PR 01 的折叠实现 simulation.state")
+            if isinstance(node, ast.Import) and any(
+                    alias.name == "simulation.state" for alias in node.names):
+                problems.append(f"{path.name} 不得依赖 PR 01 的折叠实现 simulation.state")
+    # PR 01 的模块不得反向依赖运行时
+    for path in sorted((ROOT / "simulation").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and \
+                    node.module.split(".")[0] == "runtime":
+                problems.append(f"{path.name} 不得 import simulation.runtime")
+            if isinstance(node, ast.Import) and any(
+                    alias.name.startswith("simulation.runtime") for alias in node.names):
+                problems.append(f"{path.name} 不得 import simulation.runtime")
+    assert not problems, "；".join(problems)
+
+
+def check_read_only_lock():
+    problems: list[str] = []
+    for path in sorted(RUNTIME_DIR.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if path.name == "store.py":
+            continue  # 唯一允许写的地方：显式给定的快照路径
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in WRITE_ATTRS:
+                problems.append(f"{path.name}: 出现写调用 .{node.attr}")
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "open"):
+                problems.append(f"{path.name}: 出现 open()")
+    assert not problems, "；".join(problems)
+    # store.py 的写必须先过拒绝规则
+    source = (RUNTIME_DIR / "store.py").read_text(encoding="utf-8")
+    assert source.index("_refuse_reason(target)") < source.index("write_text")
+    assert "looks_like_world" in source
+
+
+def check_no_hardcoded_fixture():
+    problems: list[str] = []
+    for path in sorted(RUNTIME_DIR.glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for needle in FORBIDDEN_TEXT:
+            if needle in text:
+                problems.append(f"{path.name}: 出现 {needle!r}")
+    assert not problems, "；".join(problems)
+
+
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
     ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
@@ -968,6 +1091,11 @@ CHECKS = [
     ("R17 未定序端点、残缺与身份冲突：阻塞原因恢复前后一致", check_r17_blockers_survive_restore),
     ("R18 同一时刻多条事件：不虚构先后", check_r18_same_instant_events_keep_no_order),
     ("持久化拒绝规则：世界目录、.git、覆盖、目录", check_persistence_refusals),
+    ("R04 修改运行实例：原始世界文件不变", check_r04_runtime_changes_leave_world_files_untouched),
+    ("R11 修改快照嵌套数据：不污染快照或其他实例", check_r11_mutating_snapshot_data_does_not_pollute),
+    ("依赖方向锁：runtime 不碰判定层与折叠实现，PR 01 不反向依赖", check_dependency_direction_lock),
+    ("只读锁：除显式快照路径外没有写调用", check_read_only_lock),
+    ("无硬编码锁：实现里没有灰港的 id 与 examples 路径", check_no_hardcoded_fixture),
 ]
 
 
