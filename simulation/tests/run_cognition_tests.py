@@ -1,0 +1,1683 @@
+#!/usr/bin/env python3
+"""simulation/cognition（主体观察、信息传播、信念与认知隔离）独立回归套件。
+
+C01–C52 + 成对隐藏世界重点实验 + 依赖方向／只读／无硬编码守卫锁（不引 pytest）。
+用法: python3 simulation/tests/run_cognition_tests.py    退出码: 0=全绿 1=有失败
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import sys
+import tempfile
+from dataclasses import FrozenInstanceError, replace
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from simulation import Status, load_world_state  # noqa: E402
+from simulation.runtime import SnapshotError, create_runtime  # noqa: E402
+from simulation.execution import (EventProposal, ExecutionEngine,  # noqa: E402
+                                  EffectiveWorld)
+from simulation.execution.conditions import ConditionResult  # noqa: E402
+from simulation.execution.custody import CustodyTransferRule  # noqa: E402
+from simulation.execution.relocation import RelocationRule  # noqa: E402
+from simulation.execution.rules import EffectSpec, EventRule  # noqa: E402
+from simulation.execution.snapshot import ExecutionSnapshot  # noqa: E402
+
+from simulation.cognition import (BeliefClaim, BeliefPolicy, CognitionAuditor,  # noqa: E402
+                                  CognitionEngine, CognitionError,
+                                  CognitionSnapshot, CognitionSnapshotError,
+                                  DeliveryId, FeedbackRule, MessageId,
+                                  ObservationId, SubjectView, VisibilityRule,
+                                  load_cognition_snapshot, save_cognition_snapshot)
+from simulation.cognition.identity import as_observation_id  # noqa: E402
+from simulation.cognition.memory import Mind  # noqa: E402
+
+BODY = "正文" * 80
+
+
+# ---- 测试夹具工具 ---------------------------------------------------------
+
+def _fm(lines, body=BODY):
+    return "---\n" + "\n".join(lines) + f"\n---\n\n{body}\n"
+
+
+def card(eid, type_="character", extra=""):
+    lines = [f"id: {eid}", f"title: {eid}", f"type: {type_}", "author: t", "date: 2026-01-01",
+             "status: canon", "load_bearing: false", "canon_refs: []", "conflicts_with: []",
+             "depends_on: []", "superseded_by: null", "ai_assisted: false"]
+    if extra:
+        lines.append(extra.rstrip("\n"))
+    return _fm(lines)
+
+
+def ev_card(eid, kind, *, ws=1.0, by=(), to=(), obj=()):
+    lines = [f"id: {eid}", f"title: {eid}", "type: event", "author: t", "date: 2026-01-01",
+             "status: canon", "load_bearing: false", f"when_sort: {ws}", f"event_kind: {kind}"]
+    for name, ids in (("by", by), ("to", to), ("object", obj)):
+        if ids:
+            lines.append(f"{name}:")
+            lines.extend(f"- {x}" for x in ids)
+    return _fm(lines)
+
+
+def harbor_files(*, zhangsan_at="matou", extra=None):
+    files = {
+        "licheng": card("licheng", "character", "owns:\n- tongdeng"),
+        "wangwu": card("wangwu"),
+        "zhangsan": card("zhangsan"),
+        "zhaoliu": card("zhaoliu"),
+        "tongdeng": card("tongdeng", "item"),
+        "matou": card("matou", "location"),
+        "cangku": card("cangku", "location"),
+        "ev-custody": ev_card("ev-custody", "custody", by=("licheng",), to=("licheng",), obj=("tongdeng",)),
+        "ev-ml": ev_card("ev-ml", "move", obj=("licheng",), to=("matou",)),
+        "ev-mw": ev_card("ev-mw", "move", obj=("wangwu",), to=("matou",)),
+        "ev-mz": ev_card("ev-mz", "move", obj=("zhangsan",), to=(zhangsan_at,)),
+        "ev-mzl": ev_card("ev-mzl", "move", obj=("zhaoliu",), to=("matou",)),
+        "ev-mo": ev_card("ev-mo", "move", obj=("tongdeng",), to=("matou",)),
+    }
+    if extra:
+        files.update(extra)
+    return files
+
+
+def make_world(tmp: Path, files: dict[str, str]) -> Path:
+    root = Path(tmp) / f"world-{len(list(Path(tmp).glob('world-*')))}"
+    (root / "entries").mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (root / "entries" / f"{name}.md").write_text(text, encoding="utf-8")
+    return root
+
+
+def dir_hashes(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def make_rt(tmp: Path, files=None, now=5.0):
+    world = make_world(tmp, files or harbor_files())
+    rt = create_runtime(load_world_state(world))
+    if now is not None:
+        rt.advance_clock(now)
+    return rt, world
+
+
+def std_rules():
+    return [
+        VisibilityRule(rule_id="vr-part", event_type="custody_transfer",
+                       observation_type="participant", receiver_mode="roles",
+                       match_roles=("actor", "receiver"), priority=10,
+                       visible_fields=("custodian", "place", "objects"), label="交接双方"),
+        VisibilityRule(rule_id="vr-wit", event_type="custody_transfer",
+                       observation_type="witness", receiver_mode="at_location",
+                       watchers=("zhaoliu", "zhangsan", "licheng"),
+                       require_same_location=True, priority=5,
+                       visible_fields=("custodian",), label="现场目击"),
+    ]
+
+
+def exec_engine(rt, extra_rules=(), edges=(("matou", "cangku"), ("cangku", "matou"))):
+    return ExecutionEngine(rt, rules=[CustodyTransferRule(),
+                                      RelocationRule(edges=edges), *extra_rules])
+
+
+def reloc_prop(eid, mover="licheng", to="cangku", from_="matou", at=5.0):
+    params = {"to": to}
+    if from_ is not None:
+        params["from"] = from_
+    return EventProposal(event_id=eid, event_type="relocation", actor=mover,
+                         objects=(mover,), at=at, params=params, origin="test")
+
+
+class SecretCustodyRule(CustodyTransferRule):
+    rule_id = "secret-custody"
+    event_type = "secret_transfer"
+    input_spec = "秘密交接测试"
+
+
+class LockedFailRule(EventRule):
+    rule_id = "locked-fail"
+    version = 1
+    event_type = "open_vault"
+    read_axes = ("location",)
+    write_axes = ("location",)
+    input_spec = "测试带秘密原因的失败"
+
+    def check_inputs(self, proposal):
+        return (ConditionResult("input_ok", Status.TRUE, detail="ok"),)
+
+    def preconditions(self, proposal, world):
+        return (ConditionResult("key_owned", Status.FALSE,
+                                detail="钥匙已被王五秘密取走藏在仓库暗格"),)
+
+    def effects(self, proposal, world):
+        return (EffectSpec("location", proposal.objects[0] if proposal.objects else "x", "cangku"),)
+
+
+# ---- A. 基础认知 C01–C08 --------------------------------------------------
+
+def check_c01():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.instantiate_subject("s-a")
+        eng.instantiate_subject("s-b")
+        eng.instantiate_subject("s-a")  # 幂等
+        assert eng.created_subjects() == ("s-a", "s-b"), f"字段 created_subjects: {eng.created_subjects()}"
+        eng.grant_initial("s-a", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)],
+                          at_time=1)
+        assert len(eng.view_for("s-a").observations) == 1
+        assert len(eng.view_for("s-b").observations) == 0, "字段 s-b.observations 被共享污染"
+        assert eng.view_for("s-b").belief_status("custodian", "tongdeng", "licheng") is Status.UNKNOWN
+        assert ObservationId("x") != MessageId("x"), "字段 身份类型 混用相等"
+        try:
+            as_observation_id(MessageId("x"))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("字段 身份转换 接受了 MessageId")
+
+
+def check_c02():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.instantiate_subject("s")
+        v = eng.view_for("s")
+        assert EffectiveWorld(rt).effective("custodian", "tongdeng").value == "licheng"
+        st = v.belief_status("custodian", "tongdeng", "wangwu")
+        assert st is Status.UNKNOWN, f"字段 belief.status 未授予信息变为了 {st}"
+        assert v.belief_status("custodian", "tongdeng", "licheng") is Status.UNKNOWN
+        assert v.current_value("custodian", "tongdeng") is None, "字段 current_value 未知却给了值"
+
+
+def check_c03():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("p", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        v = eng.view_for("p")
+        assert v.belief_status("custodian", "tongdeng", "licheng") is Status.TRUE
+        assert v.belief_status("custodian", "tongdeng", "wangwu") is Status.FALSE, "字段 排他否定 False 不符合 3.2 表"
+        assert v.belief_status("holder", "tongdeng", "wangwu") is Status.UNKNOWN
+        # 明确否定 + 正向支持 → Both
+        eng.grant_initial("q", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1),
+                                BeliefClaim("custodian", "tongdeng", "licheng", negate=True, fact_time=1)], at_time=1)
+        assert eng.view_for("q").belief_status("custodian", "tongdeng", "licheng") is Status.BOTH
+        # 与客观世界 3.2 示例对照
+        e03 = exec_engine(rt)
+        assert e03.execute(EventProposal(event_id="e-1", event_type="custody_transfer",
+                                         actor="licheng", participants=(("receiver", "wangwu"),),
+                                         objects=("tongdeng",), at=5, location="matou",
+                                         origin="test"), rt).status == "Committed"
+        eng.grant_initial("zs", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        eng.sync()
+        aud = CognitionAuditor(eng)
+        c1 = aud.compare("zs", "custodian", "tongdeng", "wangwu")
+        c2 = aud.compare("zs", "custodian", "tongdeng", "licheng")
+        assert (c1.objective_status, c1.subject_belief_status) == (Status.TRUE, Status.FALSE), f"字段 3.2表王五: {c1}"
+        assert (c2.objective_status, c2.subject_belief_status) == (Status.FALSE, Status.TRUE), f"字段 3.2表李成: {c2}"
+        eng2 = CognitionEngine(rt, policy=BeliefPolicy(non_exclusive_axes=("tag",)))
+        eng2.grant_initial("m", [BeliefClaim("tag", "x", "red", fact_time=1)], at_time=1)
+        assert eng2.view_for("m").belief_status("tag", "x", "blue") is Status.UNKNOWN, "字段 non_exclusive_axes 非排他轴误用排他否定"
+
+
+def check_c04():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("zs", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5)], at_time=5)
+        eng.grant_initial("ww", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)], at_time=5)
+        eng.grant_initial("zl", [BeliefClaim("custodian", "tongdeng", "zhaoliu", fact_time=5)], at_time=5)
+        assert eng.view_for("zs").belief_status("custodian", "tongdeng", "licheng") is Status.TRUE
+        assert eng.view_for("zs").belief_status("custodian", "tongdeng", "wangwu") is Status.FALSE, "字段 beliefs.custodian 不同主体串扰"
+        assert eng.view_for("ww").current_value("custodian", "tongdeng") == "wangwu"
+        assert eng.view_for("zl").current_value("custodian", "tongdeng") == "zhaoliu"
+
+
+def check_c05():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, world = make_rt(tmp)
+        before_files = dir_hashes(world)
+        e03 = exec_engine(rt)
+        assert e03.execute(EventProposal(event_id="h0", event_type="custody_transfer",
+                                         actor="licheng", participants=(("receiver", "wangwu"),),
+                                         objects=("tongdeng",), at=5, location="matou",
+                                         origin="test"), rt).status == "Committed"
+        ledger_before = rt.execution_records()
+        changes_before = rt.changes()
+        eng = CognitionEngine(rt)
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5),
+                                BeliefClaim("exists", "nonexistent-thing", "true", fact_time=5)], at_time=5)
+        assert eng.view_for("s").current_value("custodian", "tongdeng") == "licheng"
+        assert EffectiveWorld(rt).effective("custodian", "tongdeng").value == "wangwu", "字段 objective.custodian 被错误信念改写"
+        assert rt.execution_records() == ledger_before, "字段 objective.ledger 被认知模块改动"
+        assert rt.changes() == changes_before, "字段 objective.changes 被认知模块改动"
+        assert dir_hashes(world) == before_files, "字段 author.files 被改写"
+
+
+def check_c06():
+    with tempfile.TemporaryDirectory() as tmp:
+        extra = {
+            "granary-ruin": card("granary-ruin", "location"),
+            "ev-destroy": ev_card("ev-destroy", "destroy", ws=1.0, obj=("granary-ruin",)),
+        }
+        rt, _ = make_rt(tmp, harbor_files(extra=extra))
+        n_entities = len(rt.state().entities)
+        assert "granary-ruin" in rt.state().entities
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="m-ruin", sender="ww", receiver="licheng",
+                         claims=[BeliefClaim("exists", "granary-ruin", "true", fact_time=5)],
+                         deliver_at=6, sent_time=5, visible_origin="传闻")
+        eng.send_message(message_id="m-fake", sender="ww", receiver="licheng",
+                         claims=[BeliefClaim("exists", "secret-granary", "true", fact_time=5)],
+                         deliver_at=6, sent_time=5, visible_origin="传闻")
+        eng.deliver_due(6)
+        assert len(rt.state().entities) == n_entities, f"字段 objective.entities 数量增加: {n_entities}->{len(rt.state().entities)}"
+        v_l = eng.view_for("licheng")
+        assert "secret-granary" in v_l.known_referent_ids(), "字段 local_referents 未建立局部指称"
+        assert v_l.belief_status("exists", "secret-granary", "true") is Status.TRUE
+        assert v_l.belief_status("exists", "granary-ruin", "true") is Status.TRUE
+        assert eng.view_for("wangwu").belief_status("exists", "secret-granary", "true") is Status.UNKNOWN
+        aud = CognitionAuditor(eng)
+        ce1 = aud.compare_existence("licheng", "granary-ruin")
+        ce2 = aud.compare_existence("licheng", "secret-granary")
+        assert ce1.objective_existence is Status.FALSE, f"字段 客观明确不存在 映射为 {ce1.objective_existence}"
+        assert ce2.objective_existence is Status.UNKNOWN, f"字段 客观存在性未知 映射为 {ce2.objective_existence}"
+
+
+def check_c07():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5)], at_time=5)
+        before = (eng.created_subjects(), eng.observations_of("s"), eng.evidence_history("s"),
+                  eng.consumed_count, eng.view_for("s").to_json())
+        v = eng.view_for("s")
+        for _ in range(20):
+            v.belief("custodian", "tongdeng", "wangwu")
+            v.current_value("custodian", "tongdeng")
+            v.query_object("tongdeng")
+            v.to_dict()
+            v.to_json()
+            eng.view_for("never-instantiated")
+            eng.view_for("s")
+        after = (eng.created_subjects(), eng.observations_of("s"), eng.evidence_history("s"),
+                 eng.consumed_count, eng.view_for("s").to_json())
+        assert before == after, "字段 query_readonly 查询改变了后台或视图状态"
+
+
+def check_c08():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt1, _ = make_rt(Path(tmp) / "a")
+        rt2, _ = make_rt(Path(tmp) / "b")
+        e1 = CognitionEngine(rt1)
+        e2 = CognitionEngine(rt2)
+        e1.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5)], at_time=5)
+        e2.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)], at_time=5)
+        assert e1.view_for("s").current_value("custodian", "tongdeng") == "licheng"
+        assert e2.view_for("s").current_value("custodian", "tongdeng") == "wangwu", "字段 跨运行实例信念串扰"
+        m1 = e1._minds["s"]
+        m2 = e2._minds["s"]
+        assert m1 is not m2 and m1.runtime_key != m2.runtime_key, "字段 runtime_key 未隔离"
+
+
+# ---- B. 观察与信息传播 C09–C20 ---------------------------------------------
+
+def check_c09():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        porter_rule = VisibilityRule(
+            rule_id="vr-porter", event_type="custody_transfer", observation_type="participant",
+            receiver_mode="roles", match_roles=("receiver",), visible_fields=("objects",),
+            label="搬运范围")
+        eng = CognitionEngine(rt, visibility_rules=[porter_rule])
+        e03 = exec_engine(rt)
+        assert e03.execute(EventProposal(event_id="p1", event_type="custody_transfer",
+                                         actor="licheng", participants=(("receiver", "wangwu"),),
+                                         objects=("tongdeng",), at=5, location="matou",
+                                         origin="test"), rt).status == "Committed"
+        eng.sync()
+        v = eng.view_for("wangwu")
+        assert len(v.observations) == 1, f"字段 participant.observations 数: {len(v.observations)}"
+        fields = tuple(k for k, _ in v.observations[0].content)
+        assert fields == ("objects",), f"字段 obs.content.fields 超出声明范围: {fields}"
+        assert v.belief_status("custodian", "tongdeng", "wangwu") is Status.UNKNOWN, "字段 porter.belief.custodian 从不该见字段生成了信念"
+
+
+def check_c10():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, harbor_files(zhangsan_at="cangku"))
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        eng.instantiate_subject("zhangsan")  # 已实例化在引擎 _minds 里，但无观察权限
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="e1", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng.sync()
+        assert len(eng.view_for("zhangsan").observations) == 0, f"字段 张三.observations 未目击却收到 {len(eng.view_for('zhangsan').observations)}"
+        assert eng.view_for("zhangsan").belief_status("custodian", "tongdeng", "wangwu") is Status.UNKNOWN
+
+
+def check_c11():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, harbor_files(zhangsan_at="cangku"))
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="e1", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng.sync()
+        v = eng.view_for("zhaoliu")
+        assert len(v.observations) == 1, "字段 赵六.observations 合法目击者未收到观察"
+        assert v.observations[0].observation_type == "witness"
+        assert v.belief_status("custodian", "tongdeng", "wangwu") is Status.TRUE
+
+
+def check_c12():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)  # 张三也在 matou，与秘密事件同地点
+        sec_rule = VisibilityRule(rule_id="vr-sec", event_type="secret_transfer",
+                                  observation_type="participant", receiver_mode="audience",
+                                  audience=("licheng",), visible_fields=("custodian",))
+        eng = CognitionEngine(rt, visibility_rules=[sec_rule])
+        e03 = exec_engine(rt, extra_rules=[SecretCustodyRule()])
+        r = e03.execute(EventProposal(event_id="sec1", event_type="secret_transfer",
+                                      actor="licheng", participants=(("receiver", "wangwu"),),
+                                      objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        assert r.status == "Committed"
+        eng.sync()
+        assert len(eng.view_for("zhangsan").observations) == 0, "字段 同地点秘密事件 未授权主体收到了观察"
+        assert len(eng.view_for("licheng").observations) == 1, "字段 audience 指定受众未收到观察"
+
+
+def check_c13():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="e1", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng.sync()
+        c_lc = tuple(k for k, _ in eng.view_for("licheng").observations[0].content)
+        c_zl = tuple(k for k, _ in eng.view_for("zhaoliu").observations[0].content)
+        assert c_lc == ("custodian", "objects", "place"), f"字段 参与者content 优先级规则未生效: {c_lc}"
+        assert c_zl == ("custodian",), f"字段 目击者content 与参与者无区分: {c_zl}"
+        assert len(eng.view_for("licheng").observations) == 1, "字段 同一主体多规则命中生成了重复观察"
+
+
+def check_c14():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("zs", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        before = eng.view_for("zs").to_json()
+        eng.send_message(message_id="m-delay", sender="ww", receiver="zs",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)],
+                         deliver_at=20, sent_time=5)
+        eng.send_message(message_id="m-due-now", sender="ww", receiver="zs",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=6)],
+                         deliver_at=5, sent_time=5)
+        assert eng.view_for("zs").to_json() == before, "字段 send_message 发送时提前更新了接收者视图"
+        assert eng.pending_delivery_count() == 2
+        assert all(d.status == "pending" for d in eng.deliveries()), "字段 delivery.status 发送后未保持 pending"
+
+
+def check_c15():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="m1", sender="ww", receiver="zs",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)],
+                         deliver_at=15, sent_time=5)
+        assert eng.deliver_due(14) == 0
+        assert len(eng.view_for("zs").messages) == 0
+        assert eng.deliver_due(15) == 1
+        v = eng.view_for("zs")
+        assert v.belief_status("custodian", "tongdeng", "wangwu") is Status.TRUE
+        assert v.messages[0].received_time == 15, f"字段 message.received_time: {v.messages[0].received_time}"
+
+
+def check_c16():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="m1", sender="ww", receiver="zs",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu")],
+                         deliver_at=10, sent_time=5)
+        did = "m1::zs"
+        assert eng.deliver_delivery(did, 10) is True
+        assert eng.deliver_delivery(did, 10) is False, "字段 deliver_delivery 重复投递第二次仍生效"
+        assert eng.deliver_due(10) == 0
+        eng.send_message(message_id="m1", sender="ww", receiver="zs",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu")],
+                         deliver_at=10, sent_time=5)
+        n_obs = len(eng.view_for("zs").observations)
+        assert n_obs == 1, f"字段 observations.count 重复消息生成了 {n_obs} 条观察"
+        try:
+            eng.send_message(message_id="m1", sender="ww", receiver="zs",
+                             claims=[BeliefClaim("custodian", "tongdeng", "licheng")],
+                             deliver_at=10, sent_time=5)
+        except CognitionError:
+            pass
+        else:
+            raise AssertionError("字段 message_id 同 ID 不同内容未拒绝")
+
+
+def check_c17():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="multi", sender="ww", receiver=("zs", "zl"),
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu")],
+                         deliver_at={"zs": 12, "zl": 20}, sent_time=10)
+        assert eng.deliver_due(15) == 1
+        assert len(eng.view_for("zs").messages) == 1
+        assert len(eng.view_for("zl").messages) == 0, "字段 分接收者投递 赵六被提前投递"
+        st = {d.receiver: d.status for d in eng.deliveries()}
+        assert st == {"zs": "delivered", "zl": "pending"}, f"字段 delivery.status 分布: {st}"
+        assert eng.deliver_due(20) == 1
+        assert len(eng.view_for("zl").messages) == 1
+
+
+def check_c18():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        before = eng.view_for("zs").to_json()
+        eng.send_message(message_id="msg-secret-eta", sender="ww", receiver="zs",
+                         claims=[BeliefClaim("grain_shortage", "qinghe", "secret-payload-xyz")],
+                         deliver_at=999, sent_time=5, text="绝密payload内容")
+        v = eng.view_for("zs")
+        assert v.to_json() == before, "字段 未送达消息改变了 SubjectView"
+        j = v.to_json()
+        for forbidden in ("secret-payload-xyz", "msg-secret-eta", "999", "绝密payload内容"):
+            assert forbidden not in j, f"字段 延迟消息泄露内容/ID/ETA: {forbidden}"
+
+
+def check_c19():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="e1", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="lie", sender="lc", receiver="zs",
+                         claims=[BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5)],
+                         deliver_at=6, sent_time=5)
+        eng.deliver_due(6)
+        cmp = CognitionAuditor(eng).compare("zs", "custodian", "tongdeng", "licheng")
+        assert cmp.objective_status is Status.FALSE and cmp.subject_belief_status is Status.TRUE, f"字段 错误消息传递 cmp: {cmp}"
+
+
+def check_c20():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="m-t1", sender="a", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)],
+                         deliver_at=2, sent_time=2)
+        eng.send_message(message_id="m-t2", sender="a", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=2)],
+                         deliver_at=3, sent_time=3)
+        eng.deliver_due(3)
+        v = eng.view_for("s")
+        st_now = v.belief_status("custodian", "tongdeng", "wangwu")
+        assert st_now is Status.TRUE, f"字段 不同事实时间被混判冲突: {st_now}"
+        assert v.current_value("custodian", "tongdeng") == "wangwu"
+        assert v.belief_status("custodian", "tongdeng", "licheng", fact_time=1) is Status.TRUE
+
+
+# ---- C. 信念更新 C21–C28 ---------------------------------------------------
+
+def check_c21():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="mr", sender="ww", receiver="zs",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu")],
+                         deliver_at=6, sent_time=5, update_mode="record_only")
+        eng.deliver_due(6)
+        v = eng.view_for("zs")
+        assert len(v.observations) == 1, "字段 record_only 未保留观察"
+        assert len(v.messages) == 1
+        st = v.belief_status("custodian", "tongdeng", "wangwu")
+        assert st is Status.UNKNOWN, f"字段 record_only 未采信观察却改变了 belief.status: {st}"
+
+
+def check_c22():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="c1", sender="a", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)],
+                         deliver_at=6, sent_time=6, update_mode="keep_conflict")
+        eng.send_message(message_id="c2", sender="b", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5)],
+                         deliver_at=6, sent_time=6, update_mode="keep_conflict")
+        eng.deliver_due(6)
+        v = eng.view_for("s")
+        st_w = v.belief_status("custodian", "tongdeng", "wangwu")
+        st_l = v.belief_status("custodian", "tongdeng", "licheng")
+        assert st_w is Status.BOTH, f"字段 belief.status(wangwu) 冲突未保留 Both: {st_w}"
+        assert st_l is Status.BOTH, f"字段 belief.status(licheng) 冲突未保留 Both: {st_l}"
+        assert v.current_value("custodian", "tongdeng") is None, "字段 current_value 冲突时取了某一个值"
+
+
+def check_c23():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        eng.send_message(message_id="fix", sender="a", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=2)],
+                         deliver_at=3, sent_time=3, update_mode="correct")
+        eng.deliver_due(3)
+        v = eng.view_for("s")
+        assert v.current_value("custodian", "tongdeng") == "wangwu"
+        assert v.belief_status("custodian", "tongdeng", "licheng") is Status.FALSE
+        assert len(v.revisions) == 1 and len(v.revisions[0].retracted_ev_ids) >= 1, f"字段 view.revisions 未记录撤旧: {v.revisions}"
+        hist = eng.evidence_history("s")
+        retracted_old = [e for e in hist if e.value == "licheng" and e.retracted_by is not None]
+        assert len(retracted_old) == 1, f"字段 memory 旧信念证据被物理删除或未标撤旧: {hist}"
+        traces = CognitionAuditor(eng).trace_belief("s", "custodian", "tongdeng", "licheng",
+                                                   include_retracted=True)
+        assert len(traces) == 1 and not traces[0].active, "字段 audit.trace 旧信念痕迹丢失"
+
+
+def check_c24():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, harbor_files(zhangsan_at="cangku"))
+        # 无针对张三的可见规则（或张三在异地），客观交接后张三认知不应被后台改
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        eng.grant_initial("zhangsan", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="h", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng.sync()
+        # 再测一次：即使授予 record_only 的客观观察，未采信也不改信念
+        v = eng.view_for("zhangsan")
+        assert v.current_value("custodian", "tongdeng") == "licheng", f"字段 current_value 被客观变化自动覆盖: {v.current_value('custodian','tongdeng')}"
+        assert v.belief_status("custodian", "tongdeng", "wangwu") is Status.FALSE, "字段 belief.status 被客观真相覆盖"
+
+
+def check_c25():
+    with tempfile.TemporaryDirectory() as tmp:
+        for mode in ("accept", "correct"):
+            rt, _ = make_rt(Path(tmp) / mode)
+            eng = CognitionEngine(rt)
+            eng.send_message(message_id="new", sender="a", receiver="s",
+                             claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=20)],
+                             deliver_at=21, sent_time=21, update_mode="accept")
+            eng.deliver_due(21)
+            eng.send_message(message_id="old", sender="a", receiver="s",
+                             claims=[BeliefClaim("custodian", "tongdeng", "licheng", fact_time=10)],
+                             deliver_at=30, sent_time=30, update_mode=mode)
+            eng.deliver_due(30)
+            cur = eng.view_for("s").current_value("custodian", "tongdeng")
+            assert cur == "wangwu", f"字段 current_value ({mode}) 被旧事实时间报告顶回: {cur}"
+
+
+def check_c26():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="ev-real-9", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng.sync()
+        v = eng.view_for("wangwu")
+        ans = v.belief("custodian", "tongdeng", "wangwu")
+        assert ans.evidence_refs and any(r.startswith("obs-1@") for r in ans.evidence_refs), f"字段 view 证据引用: {ans.evidence_refs}"
+        traces = CognitionAuditor(eng).trace_belief("wangwu", "custodian", "tongdeng", "wangwu")
+        assert traces and traces[0].source_event_id == "ev-real-9", f"字段 后台source_event_id 追溯错误: {traces}"
+
+
+def check_c27():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        ledger_before = rt.execution_records()
+        changes_before = rt.changes()
+        sv_before = rt.state_version
+        n_ent = len(rt.state().entities)
+        eng = CognitionEngine(rt)
+        for i in range(3):
+            eng.send_message(message_id=f"wrong-{i}", sender="liar", receiver=f"subj-{i}",
+                             claims=[BeliefClaim("custodian", "tongdeng", "licheng")],
+                             deliver_at=6, sent_time=5)
+        eng.deliver_due(6)
+        assert rt.execution_records() == ledger_before and rt.changes() == changes_before
+        assert rt.state_version == sv_before, f"字段 objective.state_version 被认知改变: {rt.state_version} != {sv_before}"
+        assert len(rt.state().entities) == n_ent, "字段 objective.entities 被错误理论修改"
+        assert EffectiveWorld(rt).effective("custodian", "tongdeng").value == "licheng"
+
+
+def check_c28():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="forgery-1", sender="hidden-forger-007", receiver="zs",
+                         claims=[BeliefClaim("custodian", "tongdeng", "zhangsan")],
+                         deliver_at=6, sent_time=5, claimed_sender="wangwu",
+                         visible_origin="王五名义来信", actual_origin="forged-document")
+        eng.deliver_due(6)
+        j = eng.view_for("zs").to_json()
+        for leak in ("forged-document", "hidden-forger-007", "伪造", "actual_origin"):
+            assert leak not in j, f"字段 view JSON 泄露真实来源: {leak}"
+        assert "王五名义来信" in j and "wangwu" in j
+        trace = CognitionAuditor(eng).trace_belief("zs", "custodian", "tongdeng", "zhangsan")[0]
+        assert trace.actual_origin == "forged-document" and trace.visible_origin == "王五名义来信", f"字段 后台溯源来源字段: {trace}"
+
+
+# ---- D. 认知隔离 C29–C37 ---------------------------------------------------
+
+def _paired_runtimes(tmp: Path):
+    """构造两个客观状态不同（库存指向不同 + 隐藏实体有无不同）的运行实例。"""
+    extra_a = {
+        "lv-10": card("lv-10", "location"), "lv-20": card("lv-20", "location"),
+        "stock-qh": card("stock-qh", "item"), "stock-bs": card("stock-bs", "item"),
+        "mv-sq": ev_card("mv-sq", "move", obj=("stock-qh",), to=("lv-10",)),
+        "mv-sb": ev_card("mv-sb", "move", obj=("stock-bs",), to=("lv-20",)),
+    }
+    extra_b = dict(extra_a)
+    extra_b["mv-sq"] = ev_card("mv-sq", "move", obj=("stock-qh",), to=("lv-20",))
+    extra_b["mv-sb"] = ev_card("mv-sb", "move", obj=("stock-bs",), to=("lv-10",))
+    extra_b["hidden-vault"] = card("hidden-vault", "item")
+    extra_b["mv-hv"] = ev_card("mv-hv", "move", obj=("hidden-vault",), to=("cangku",))
+    rt_a, _ = make_rt(Path(tmp) / "A", harbor_files(extra=extra_a), now=5.0)
+    rt_b, _ = make_rt(Path(tmp) / "B", harbor_files(extra=extra_b), now=5.0)
+    return rt_a, rt_b
+
+
+def check_c29():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt_a, rt_b = _paired_runtimes(tmp)
+        assert EffectiveWorld(rt_a).effective("location", "stock-qh").value == "lv-10"
+        assert EffectiveWorld(rt_b).effective("location", "stock-qh").value == "lv-20"
+        ea, eb = CognitionEngine(rt_a), CognitionEngine(rt_b)
+        for eng in (ea, eb):
+            eng.grant_initial("officer", [BeliefClaim("grain_shortage", "v", "true", fact_time=1)], at_time=1)
+            eng.send_message(message_id="m-same", sender="c1", receiver="officer",
+                             claims=[BeliefClaim("grain_shortage", "w", "true")],
+                             deliver_at=3, sent_time=2, visible_origin="口头报告")
+            eng.deliver_due(3)
+        va, vb = ea.view_for("officer"), eb.view_for("officer")
+        for field_name, x, y in (
+            ("known_referents", va.known_referents, vb.known_referents),
+            ("beliefs", va.beliefs, vb.beliefs),
+            ("observations", va.observations, vb.observations),
+            ("messages", va.messages, vb.messages),
+            ("to_dict", va.to_dict(), vb.to_dict()),
+            ("to_json", va.to_json(), vb.to_json()),
+            ("fingerprint", va.fingerprint(), vb.fingerprint()),
+        ):
+            assert x == y, f"成对隐藏世界字段 {field_name} 不一致（疑似泄漏）"
+
+
+def check_c30():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt_a, rt_b = _paired_runtimes(tmp)
+        ea = CognitionEngine(rt_a)
+        eb = CognitionEngine(rt_b, visibility_rules=[VisibilityRule(
+            rule_id="only-secret", event_type="relocation", observation_type="witness",
+            receiver_mode="audience", audience=("other-secret-person",), visible_fields=("place",))])
+        for e in (ea, eb):
+            e.grant_initial("officer", [BeliefClaim("x", "k", "v", fact_time=1)], at_time=1)
+        base_json = ea.view_for("officer").to_json()
+        assert eb.view_for("officer").to_json() == base_json
+        # 在 B 世界秘密执行多个正式事件（推进 B 的 state_version 与全局账本序号），不授予 officer 观察
+        e03b = exec_engine(rt_b)
+        for i in range(3):
+            t = 6 + i
+            rt_b.advance_clock(t)
+            dst, src = ("cangku", "matou") if i % 2 == 0 else ("matou", "cangku")
+            r = e03b.execute(reloc_prop(f"hidden-reloc-{i}", mover="wangwu", to=dst, from_=src, at=t), rt_b)
+            assert r.status == "Committed", r.reasons
+        eb.sync()
+        vb = eb.view_for("officer")
+        assert rt_b.state_version > rt_a.state_version, "前置：隐藏事件应已改变客观 state_version"
+        assert vb.local_version == ea.view_for("officer").local_version, f"字段 local_version 随隐藏事件改变: {vb.local_version}"
+        assert vb.to_json() == base_json, "字段 隐藏事件改变了主体可见视图或编号"
+
+
+def check_c31():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt_a, rt_b = _paired_runtimes(tmp)
+        ea, eb = CognitionEngine(rt_a), CognitionEngine(rt_b)
+        vb, va = eb.view_for("s"), ea.view_for("s")
+        q_hidden = vb.query_object("hidden-vault")
+        q_absent = va.query_object("hidden-vault")
+        q_nonexist = vb.query_object("definitely-not-an-object-xyz")
+        assert q_hidden == q_absent, f"字段 query_object 跨世界泄露存在性: {q_hidden} != {q_absent}"
+        assert (q_hidden.known, q_hidden.attributes) == (q_nonexist.known, q_nonexist.attributes), f"字段 query_object 与不存在对象返回不同: {q_hidden} / {q_nonexist}"
+        assert "hidden-vault" not in vb.known_referent_ids(), "字段 known_referents 泄露隐藏实体"
+        assert vb.belief_status("location", "hidden-vault", "cangku") is Status.UNKNOWN
+
+
+def check_c32():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("alice", [BeliefClaim("token", "private-item", "alice-only-token-xyz", fact_time=5)], at_time=5)
+        eng.grant_initial("bob", [BeliefClaim("token", "other-item", "bob-token", fact_time=5)], at_time=5)
+        vb = eng.view_for("bob")
+        assert "alice-only-token-xyz" not in vb.to_json(), "字段 其他角色信念值出现在视图中"
+        assert vb.belief_status("token", "private-item", "alice-only-token-xyz") is Status.UNKNOWN
+        assert not hasattr(vb, "engine") and not hasattr(vb, "minds") and not hasattr(vb, "_runtime")
+        assert not hasattr(vb, "other_subject_view")
+        try:
+            CognitionAuditor("not-an-engine")
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("字段 审计器 未校验后台引擎类型")
+
+
+def check_c33():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="m-visible", sender="a", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu")],
+                         deliver_at=10, sent_time=5)
+        eng.deliver_due(10)
+        base = eng.view_for("s").to_json()
+        # 加入多条未到期与失败消息（含给别人的消息），视图必须逐字节不变
+        eng.send_message(message_id="pending-1", sender="x", receiver="s",
+                         claims=[BeliefClaim("secret_axis", "s1", "pending-secret-val-1")],
+                         deliver_at=50, sent_time=10)
+        eng.send_message(message_id="pending-2", sender="x", receiver="s",
+                         claims=[BeliefClaim("secret_axis", "s2", "pending-secret-val-2")],
+                         deliver_at=20, sent_time=10)
+        eng.fail_delivery("pending-2::s")
+        eng.send_message(message_id="to-other", sender="x", receiver="somebody-else",
+                         claims=[BeliefClaim("secret_axis", "s3", "other-secret")],
+                         deliver_at=50, sent_time=10)
+        assert eng.view_for("s").to_json() == base, "字段 未投递消息数量/内容造成可见差异"
+        assert eng.deliver_due(60) == 2  # pending-1 与 to-other 到期，failed 的 pending-2 不投递
+        v_after = eng.view_for("s")
+        assert "pending-secret-val-1" in v_after.to_json() and "pending-secret-val-2" not in v_after.to_json()
+
+
+def check_c34():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        e03 = exec_engine(rt, extra_rules=[LockedFailRule()])
+        res = e03.execute(EventProposal(event_id="fail-1", event_type="open_vault",
+                                        actor="zhangsan", objects=("tongdeng",),
+                                        at=5, origin="test"), rt)
+        assert res.status == "Rejected" and any("钥匙已被王五" in r for r in res.reasons), f"前置：后台应拒绝并含秘密原因 {res.reasons}"
+        eng = CognitionEngine(rt)
+        # 未授权该失败类型反馈
+        assert not eng.record_action_feedback("zhangsan", res, visible_feedback="门没有打开",
+                                              rule=FeedbackRule(rule_id="fb-no", allowed_statuses=("Unresolved",)))
+        assert len(eng.view_for("zhangsan").observations) == 0
+        # 授权后只见给定可见文本
+        assert eng.record_action_feedback("zhangsan", res, visible_feedback="门没有打开",
+                                          rule=FeedbackRule(rule_id="fb-yes", allowed_statuses=("Rejected",)))
+        j = eng.view_for("zhangsan").to_json()
+        assert "门没有打开" in j, "字段 授权反馈 可见文本未进入视图"
+        assert "钥匙" not in j and "暗格" not in j and "reasons" not in j, "字段 C34 后台拒绝原因泄露给主体"
+
+
+def check_c35():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5)], at_time=5)
+        v = eng.view_for("s")
+        # 顶层字段不可写
+        try:
+            v.local_version = 999
+        except (FrozenInstanceError, AttributeError):
+            pass
+        else:
+            raise AssertionError("字段 view.local_version 可被赋值")
+        # 嵌套冻结 dataclass 不可写
+        try:
+            v.observations[0].origin_label = "篡改"
+        except (FrozenInstanceError, AttributeError):
+            pass
+        else:
+            raise AssertionError("字段 嵌套 ObservationView 可被赋值")
+        # 元组不可按位置替换
+        try:
+            v.beliefs[0] = "bad"
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("字段 view.beliefs 元组可修改")
+        # 内部索引不可写
+        try:
+            v._belief_map[("custodian", "tongdeng")] = None
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("字段 view._belief_map 内部索引可修改")
+        # 序列化副本改后不影响原视图
+        d = v.to_dict()
+        d["beliefs"][0]["evidence"][0]["value"] = "hacked"
+        assert v.beliefs[0].evidence[0].value == "licheng" and v.to_json() == eng.view_for("s").to_json(), "字段 to_dict 深拷贝泄漏回视图"
+        # from_dict 输入字典后续被改也不影响视图
+        rebuilt = SubjectView.from_dict(v.to_dict())
+        src = v.to_dict()
+        b2 = SubjectView.from_dict(src)
+        src["observations"][0]["content"] = [["evil", "x"]]
+        assert b2.to_json() == rebuilt.to_json(), "字段 from_dict 未冻结外部输入"
+
+
+def check_c36():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt_a, rt_b = _paired_runtimes(tmp)
+        ea, eb = CognitionEngine(rt_a), CognitionEngine(rt_b)
+        for e in (ea, eb):
+            e.grant_initial("s", [BeliefClaim("known", "a", "b", fact_time=5)], at_time=5)
+        va, vb = ea.view_for("s"), eb.view_for("s")
+        assert va.to_json() == vb.to_json(), "字段 序列化结果携带隐藏状态"
+        from simulation.cognition.view import _FORBIDDEN_JSON_KEYS
+        doc = json.loads(vb.to_json())
+        assert not (set(doc) & _FORBIDDEN_JSON_KEYS), f"字段 序列化含禁止键: {set(doc) & _FORBIDDEN_JSON_KEYS}"
+        assert "hidden-vault" not in vb.to_json()
+        assert SubjectView.from_dict(doc).to_json() == vb.to_json(), "字段 视图序列化往返不一致"
+
+
+def check_c37():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        v0 = eng.view_for("s")
+        assert v0.belief_status("custodian", "tongdeng", "wangwu") is Status.UNKNOWN
+        eng.send_message(message_id="pos1", sender="w", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)],
+                         deliver_at=6, sent_time=5)
+        eng.deliver_due(6)
+        v1 = eng.view_for("s")
+        assert v1.belief_status("custodian", "tongdeng", "wangwu") is Status.TRUE, "字段 正向控制 belief.status 合法观察未生效（疑似空视图）"
+        assert len(v1.observations) == 1, f"字段 正向控制 observations 数量错误: {len(v1.observations)}"
+        assert v1.local_version > v0.local_version and v1.to_json() != v0.to_json(), "字段 正向控制 local_version/to_json 未变化"
+
+
+# ---- E. 运行与恢复 C38–C48 -------------------------------------------------
+
+def check_c38():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        e03 = exec_engine(rt)
+        for i in range(5):
+            v = e03.validate(EventProposal(event_id=f"val-{i}", event_type="custody_transfer",
+                                           actor="licheng", participants=(("receiver", "wangwu"),),
+                                           objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+            assert v.verdict == "valid"
+        n = eng.sync()
+        assert n == 0 and eng.consumed_count == 0, f"字段 单独验证事件后认知同步消费了 {n} 条"
+        assert eng.view_for("wangwu").observations == ()
+
+
+def check_c39():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        e03 = exec_engine(rt)
+        # Rejected：原保管人已不是 licheng 时或接收者相同；先让 licheng 交给 wangwu（在另一个引擎外世界？用不同物品）
+        r_rej = e03.execute(EventProposal(event_id="r1", event_type="custody_transfer",
+                                          actor="wangwu", participants=(("receiver", "wangwu"),),
+                                          objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        # 当前保管人 licheng != wangwu 且交付者与接收者相同 → Rejected
+        r_unres = e03.execute(reloc_prop("r2", mover="licheng", to="no-such-loc", from_="matou", at=5), rt)
+        assert r_rej.status == "Rejected", f"前置 r_rej 状态: {r_rej.status}"
+        assert r_unres.status == "Unresolved", f"前置 r_unres 状态: {r_unres.status}"
+        assert rt.execution_records() == (), f"字段 未提交事件进入正式账本: {len(rt.execution_records())}"
+        assert eng.sync() == 0
+        assert eng.view_for("licheng").observations == () and eng.view_for("wangwu").observations == (), "字段 未提交事件产生了正式观察"
+
+
+def check_c40():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        e03 = exec_engine(rt)
+        prop = EventProposal(event_id="dup-ev", event_type="custody_transfer",
+                             actor="licheng", participants=(("receiver", "wangwu"),),
+                             objects=("tongdeng",), at=5, location="matou", origin="test")
+        assert e03.execute(prop, rt).status == "Committed"
+        assert e03.execute(prop, rt).status == "Duplicate"
+        eng.sync()
+        cnt1 = len(eng.view_for("wangwu").observations)
+        eng.sync()
+        cnt2 = len(eng.view_for("wangwu").observations)
+        assert cnt1 == 1 and cnt2 == 1, f"字段 observations.count 重复执行/重复同步生成了 {cnt1}->{cnt2} 条"
+
+
+def check_c41():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, harbor_files(zhangsan_at="cangku"))
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="x1", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        eng.sync()
+        ledger_b = rt.execution_records()
+        changes_b = rt.changes()
+        sv_b = rt.state_version
+        clk_b = rt.clock().now
+        fp_b = rt.snapshot().content_fingerprint
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        eng.send_message(message_id="m1", sender="w", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)],
+                         deliver_at=7, sent_time=6)
+        eng.deliver_due(7)
+        CognitionSnapshot.capture(eng).restore()
+        assert rt.execution_records() == ledger_b and rt.changes() == changes_b
+        assert rt.state_version == sv_b and rt.clock().now == clk_b, "字段 认知模块改动了客观 state_version 或时钟"
+        assert rt.snapshot().content_fingerprint == fp_b, "字段 客观快照内容指纹被认知改变"
+
+
+def check_c42():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, harbor_files(zhangsan_at="cangku"))
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="h1", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        eng.sync()
+        eng.send_message(message_id="p-conf", sender="x", receiver="zhangsan",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=1)],
+                         deliver_at=4, sent_time=3)
+        eng.send_message(message_id="pend", sender="x", receiver="wangwu",
+                         claims=[BeliefClaim("custodian", "tongdeng", "zhangsan", fact_time=6)],
+                         deliver_at=20, sent_time=6)
+        eng.deliver_due(4)
+        expected = {s: eng.view_for(s).to_json() for s in ("licheng", "wangwu", "zhaoliu", "zhangsan")}
+        snap = CognitionSnapshot.capture(eng)
+        restored = snap.restore(visibility_rules=std_rules())
+        for s, exp in expected.items():
+            got = restored.view_for(s).to_json()
+            assert got == exp, f"字段 C42 恢复后主体 {s} 信念/视图不一致"
+        # 文件往返 + 排他写保护
+        p = Path(tmp) / "cog-snap.json"
+        save_cognition_snapshot(snap, p)
+        loaded = load_cognition_snapshot(p)
+        assert loaded.restore().view_for("wangwu").to_json() == expected["wangwu"]
+        try:
+            save_cognition_snapshot(snap, p)
+        except SnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 快照写盘 覆盖了已有文件")
+
+
+def check_c43():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="m-a", sender="s", receiver="r1",
+                         claims=[BeliefClaim("v", "k1", "a")], deliver_at=10, sent_time=5)
+        eng.deliver_due(10)
+        eng.send_message(message_id="m-b", sender="s", receiver="r1",
+                         claims=[BeliefClaim("v", "k2", "b")], deliver_at=15, sent_time=11)
+        eng.send_message(message_id="m-c", sender="s", receiver="r1",
+                         claims=[BeliefClaim("v", "k3", "c")], deliver_at=25, sent_time=12)
+        rt.advance_clock(12)
+        snap = CognitionSnapshot.capture(eng)
+        restored = snap.restore()
+        assert len(restored.view_for("r1").messages) == 1, "字段 C43 恢复时自动投递了待送达消息"
+        assert restored.pending_delivery_count() == 2
+        assert restored.deliver_due(15) == 1
+        assert restored.deliver_due(15) == 0
+        assert restored.deliver_delivery("m-b::r1", 20) is False
+        n_after_b = len(restored.view_for("r1").observations)
+        assert n_after_b == 2, f"字段 C43 m-b 投递次数不等于一次: obs={n_after_b}"
+        assert restored.deliver_due(25) == 1 and len(restored.view_for("r1").observations) == 3
+
+
+def check_c44():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, harbor_files(zhangsan_at="cangku"))
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="h1", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        e03.execute(reloc_prop("mv1", mover="wangwu", to="cangku", from_="matou", at=5), rt)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        eng.sync()
+        n_before = len(eng.view_for("wangwu").observations)
+        snap = CognitionSnapshot.capture(eng)
+        restored = snap.restore(visibility_rules=std_rules())
+        assert restored.consumed_count == eng.consumed_count
+        assert restored.sync() == 0, "字段 C44 恢复后立即 sync 又重复消费了正式事件"
+        assert len(restored.view_for("wangwu").observations) == n_before, "字段 C44 恢复后观察数量重复增加"
+        # 在恢复出的客观运行实例上继续执行新事件，只消费新事件
+        e03_new = exec_engine(restored.runtime)
+        restored.runtime.advance_clock(6)
+        r_new = e03_new.execute(reloc_prop("after-restore", mover="wangwu", to="matou", from_="cangku", at=6), restored.runtime)
+        assert r_new.status == "Committed", r_new.reasons
+        assert restored.sync() == 1, "字段 C44 恢复后消费新事件数不为 1"
+
+
+def check_c45():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        snap = CognitionSnapshot.capture(eng)
+        r1, r2 = snap.restore(), snap.restore()
+        r1.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)], at_time=5)
+        r1.send_message(message_id="only-r1", sender="a", receiver="s",
+                        claims=[BeliefClaim("exists", "r1-only", "true")], deliver_at=6, sent_time=6)
+        r1.deliver_due(6)
+        assert r1.view_for("s").to_json() != r2.view_for("s").to_json(), "字段 C45 两恢复实例互相污染"
+        assert r2.view_for("s").to_json() == eng.view_for("s").to_json(), "字段 C45 原实例被恢复实例污染"
+
+
+def _tamper_reseal(doc: dict, mutate) -> dict:
+    import copy
+    d = copy.deepcopy(doc)
+    mutate(d)
+    body = {k: v for k, v in d.items() if k != "integrity"}
+    from simulation.runtime.identity import content_fingerprint
+    from simulation.runtime.serde import canonical_json
+    d["integrity"] = content_fingerprint(canonical_json(body))
+    return d
+
+
+def check_c46():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        e03 = exec_engine(rt)
+        prop = EventProposal(event_id="ev-orig", event_type="custody_transfer",
+                             actor="licheng", participants=(("receiver", "wangwu"),),
+                             objects=("tongdeng",), at=5, location="matou", origin="test")
+        assert e03.execute(prop, rt).status == "Committed"
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        eng.sync()
+        eng.send_message(message_id="mp", sender="a", receiver="licheng",
+                         claims=[BeliefClaim("x", "y", "z")], deliver_at=50, sent_time=6)
+        snap = CognitionSnapshot.capture(eng)
+        doc = snap.to_document()
+
+        # 构造内嵌 PR03 自身完全合法（真跑另一接收者），但与本快照观察记录绑定的内容不同的执行快照
+        rt_alt, _ = make_rt(Path(tmp) / "alt")
+        e03_alt = exec_engine(rt_alt)
+        prop_alt = EventProposal(event_id="ev-orig", event_type="custody_transfer",
+                                 actor="licheng", participants=(("receiver", "zhangsan"),),
+                                 objects=("tongdeng",), at=5, location="matou", origin="test")
+        assert e03_alt.execute(prop_alt, rt_alt).status == "Committed"
+        alt_pr03_doc = ExecutionSnapshot.capture(rt_alt, rt_alt.execution_records()).to_document()
+
+        pr02_bare_doc = rt.snapshot().document()
+
+        leaks = []
+
+        def must_reject(label, d):
+            from simulation.runtime.serde import canonical_json as cj
+            p = Path(tmp) / f"c46-{label}.json"
+            p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            for how, fn in (("load", lambda: load_cognition_snapshot(p)),
+                            ("restore", lambda: CognitionSnapshot.from_document(d).restore())):
+                try:
+                    fn()
+                except SnapshotError:
+                    continue
+                except Exception as ex:
+                    leaks.append(f"{label}/{how}: 抛了非 SnapshotError: {type(ex).__name__}: {ex}")
+                    continue
+                leaks.append(f"{label}/{how}: 坏快照竟被接受")
+
+        # 1. 外层哈希不改 → 完整性拒绝
+        d1 = json.loads(json.dumps(doc))
+        d1["cognition"]["consumed_count"] = 0
+        must_reject("外层哈希未重封", d1)
+
+        # 2. PR02 裸快照冒充 → 拒绝
+        must_reject("PR02裸快照冒充", pr02_bare_doc)
+
+        # 3. 游标事件 ID 与客观前缀不符（重封）
+        d3 = _tamper_reseal(doc, lambda d: d["cognition"].update(consumed_event_ids=["wrong-id"]))
+        must_reject("游标ID不符", d3)
+
+        # 4. 客观历史换成同事件 ID 不同内容（内嵌 PR03 完全自洽，consumed_ids 也对齐）→ 只有观察摘要绑定能抓
+        def swap_alt_same_id(d):
+            d["pr03_document"] = alt_pr03_doc
+            d["cognition"]["consumed_event_ids"] = ["ev-orig"]
+        must_reject("客观历史与观察摘要不符", _tamper_reseal(doc, swap_alt_same_id))
+
+        # 5. 未来事件观察：账本有 2 条事件但游标只消费到第 1 条，却保留第 2 条的观察（重封全部）
+
+        rt3, _ = make_rt(Path(tmp) / "three")
+        e3 = exec_engine(rt3)
+        e3.execute(prop, rt3)
+        e3.execute(EventProposal(event_id="ev-next", event_type="custody_transfer",
+                                 actor="wangwu", participants=(("receiver", "zhangsan"),),
+                                 objects=("tongdeng",), at=5, location="matou", origin="test"), rt3)
+        eng3 = CognitionEngine(rt3, visibility_rules=std_rules())
+        eng3.sync()
+        doc3 = CognitionSnapshot.capture(eng3).to_document()
+
+        def future_obs2(d):
+            d["cognition"]["consumed_count"] = 1
+            d["cognition"]["consumed_event_ids"] = ["ev-orig"]
+        must_reject("未消费未来事件的观察", _tamper_reseal(doc3, future_obs2))
+
+        # 6. 未送达消息偷塞观察
+        def fake_pending_obs(d):
+            for m in d["cognition"]["minds"]:
+                if m["subject_id"] == "licheng":
+                    fake = dict(m["observations"][0])
+                    fake["seq"] = len(m["observations"]) + 1
+                    fake["source_kind"] = "message"
+                    fake["propagation_ref"] = "mp::licheng"
+                    fake["source_event_id"] = None
+                    fake["source_event_digest"] = None
+                    m["observations"].append(fake)
+        # mp 接收者是 licheng —— 给 licheng 塞入指向 pending 投递的观察（上面 fake 引用的 obs[0] 属于 licheng 自己）
+        must_reject("未送达消息偷挂观察", _tamper_reseal(doc, fake_pending_obs))
+
+        assert not leaks, f"字段 错误认知快照被拒 漏检: {leaks}"
+
+
+def check_c47():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        eng.send_message(message_id="keep", sender="a", receiver="s",
+                         claims=[BeliefClaim("x", "a", "b")], deliver_at=50, sent_time=5)
+        before = (eng.view_for("s").to_json(), eng.pending_delivery_count(),
+                  eng.created_subjects(), rt.execution_records(), rt.state_version,
+                  rt.snapshot().content_fingerprint)
+        doc = CognitionSnapshot.capture(eng).to_document()
+
+        def corrupt(d):
+            # 让修正记录引用不存在的证据序号（通过 from_document 哈希但 restore 语义拒绝）
+            d["cognition"]["minds"][0]["evidence"][0]["source_obs_seq"] = 999
+        bad_doc = _tamper_reseal(doc, corrupt)
+        bad_path = Path(tmp) / "bad-cog.json"
+        bad_path.write_text(json.dumps(bad_doc, ensure_ascii=False), encoding="utf-8")
+        for fn in (lambda: CognitionSnapshot.from_document(bad_doc).restore(),
+                   lambda: load_cognition_snapshot(bad_path)):
+            try:
+                fn()
+            except CognitionSnapshotError:
+                pass
+            else:
+                raise AssertionError("字段 C47 坏认知快照未被拒绝")
+        after = (eng.view_for("s").to_json(), eng.pending_delivery_count(),
+                 eng.created_subjects(), rt.execution_records(), rt.state_version,
+                 rt.snapshot().content_fingerprint)
+        assert before == after, "字段 C47 恢复失败污染了已有实例或客观运行状态"
+
+
+def check_c48():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)  # zhaoliu 初始在 matou
+        e03 = exec_engine(rt)
+        # E1 t=5：lamp 交给 wangwu（当时 zhaoliu 在 matou 目击）
+        assert e03.execute(EventProposal(event_id="past-e1", event_type="custody_transfer",
+                                         actor="licheng", participants=(("receiver", "wangwu"),),
+                                         objects=("tongdeng",), at=5, location="matou", origin="test"), rt).status == "Committed"
+        # 后续事件把 zhaoliu 移到 cangku（t=8），且 lamp 又交给 zhangsan（t=8，zhaoliu 已不在场）
+        rt.advance_clock(8.0)
+        assert e03.execute(reloc_prop("later-mv", mover="zhaoliu", to="cangku", from_="matou", at=8), rt).status == "Committed"
+        assert e03.execute(EventProposal(event_id="later-e2", event_type="custody_transfer",
+                                         actor="wangwu", participants=(("receiver", "zhangsan"),),
+                                         objects=("tongdeng",), at=8, location="matou", origin="test"), rt).status == "Committed"
+        # 事后才创建认知引擎并追平历史：判断 E1 时只能用 E1 当时的现场，不能用 t=8 之后的实时状态
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        eng.sync()
+        v = eng.view_for("zhaoliu")
+        assert len(v.observations) == 1, f"字段 observations 目击历史现场被未来状态覆盖（用了后来位置导致漏看 E1）: {len(v.observations)}"
+        obs0 = v.observations[0]
+        content = dict(obs0.content)
+        assert obs0.learned_time == 5, f"字段 observation.learned_time 不是事件当时时间: {obs0.learned_time}"
+        assert content.get("custodian") == (("tongdeng", "wangwu"),), f"字段 observations.content.custodian 被后来状态倒灌: {content}"
+
+
+# ---- F. 综合实验 C49–C52 与成对隐藏世界重点实验 -----------------------------
+
+def check_c49():
+    """世界 A：铜灯交接。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, harbor_files(zhangsan_at="cangku"))
+        e03 = exec_engine(rt)
+        eng = CognitionEngine(rt, visibility_rules=std_rules())
+        # 背景初始认知：起初都以为灯由李成保管（fact_time=1）
+        for who in ("licheng", "wangwu", "zhangsan", "zhaoliu"):
+            eng.grant_initial(who, [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+
+        # T1 = 5：李成交付铜灯给王五
+        assert e03.execute(EventProposal(event_id="ev-handoff", event_type="custody_transfer",
+                                         actor="licheng", participants=(("receiver", "wangwu"),),
+                                         objects=("tongdeng",), at=5, location="matou",
+                                         origin="test"), rt).status == "Committed"
+        eng.sync()
+        v_lc, v_ww = eng.view_for("licheng"), eng.view_for("wangwu")
+        assert v_lc.belief_status("custodian", "tongdeng", "wangwu") is Status.TRUE, "字段 世界A 李成交付后信念"
+        assert v_ww.belief_status("custodian", "tongdeng", "wangwu") is Status.TRUE, "字段 世界A 王五接收后信念"
+        assert eng.view_for("zhangsan").belief_status("custodian", "tongdeng", "licheng") is Status.TRUE, "字段 世界A 张三未目击仍信李成"
+
+        # 赵六目击后原本也知道王五保管；随后收到错误消息（明确修正规则）误信张三保管
+        assert eng.view_for("zhaoliu").belief_status("custodian", "tongdeng", "wangwu") is Status.TRUE
+        eng.send_message(message_id="wrong-zl", sender="someone", receiver="zhaoliu",
+                         claims=[BeliefClaim("custodian", "tongdeng", "zhangsan", fact_time=5)],
+                         deliver_at=6, sent_time=6, update_mode="correct", actual_origin="rumor")
+        eng.deliver_due(6)
+        assert eng.view_for("zhaoliu").current_value("custodian", "tongdeng") == "zhangsan", "字段 世界A 赵六误信张三未形成"
+
+        # 王五向张三发延迟消息：发送 T2=6 → 途中 T3=7 → 收到 T4=9
+        eng.send_message(message_id="ww-to-zs", sender="wangwu", receiver="zhangsan",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)],
+                         deliver_at=9, sent_time=6, claimed_sender="wangwu", visible_origin="王五来信")
+        for label, t in (("发送后", 6), ("消息在途中", 7)):
+            eng.deliver_due(t)
+            st = eng.view_for("zhangsan").current_value("custodian", "tongdeng")
+            assert st == "licheng", f"字段 世界A {label} 张三认知提前改变: {st}"
+        eng.deliver_due(9)
+        assert eng.view_for("zhangsan").current_value("custodian", "tongdeng") == "wangwu", "字段 世界A T4 收到消息后张三未修正"
+
+        # 五方同时对照（3.2 表扩展：客观 / 张三修正后 / 赵六误信）
+        aud = CognitionAuditor(eng)
+        assert aud.compare("zhaoliu", "custodian", "tongdeng", "zhangsan").objective_status is Status.FALSE
+        assert eng.view_for("zhaoliu").belief_status("custodian", "tongdeng", "zhangsan") is Status.TRUE
+        assert aud.compare("licheng", "custodian", "tongdeng", "wangwu").objective_status is Status.TRUE
+        assert eng.view_for("zhaoliu").observations != ()  # 历史目击与错误消息都在观察史里
+
+
+def check_c50():
+    """世界 B：两村粮食调拨。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        extra = {
+            "lv-short": card("lv-short", "location"), "lv-ok": card("lv-ok", "location"),
+            "qh-stock": card("qh-stock", "item"), "bs-stock": card("bs-stock", "item"),
+            "mv-qh": ev_card("mv-qh", "move", obj=("qh-stock",), to=("lv-ok",)),
+            "mv-bs": ev_card("mv-bs", "move", obj=("bs-stock",), to=("lv-short",)),
+            "v-qh": card("v-qh", "location"), "v-bs": card("v-bs", "location"),
+            "chief-qh": card("chief-qh"), "chief-bs": card("chief-bs"),
+            "officer": card("officer"), "inspector": card("inspector"),
+        }
+        rt, _ = make_rt(tmp, harbor_files(extra=extra))
+        eng = CognitionEngine(rt)
+
+        def decide(view):
+            # 决策器只拿 SubjectView 做判断（纯函数）
+            return tuple(v for v in ("v-qh", "v-bs")
+                         if view.belief_status("grain_shortage", v, "true") is Status.TRUE)
+
+        # 两村负责人都报告本村缺粮（青河报告与事实相反）
+        for mid, sender, village in (("rep-qh", "chief-qh", "v-qh"), ("rep-bs", "chief-bs", "v-bs")):
+            eng.send_message(message_id=mid, sender=sender, receiver="officer",
+                             claims=[BeliefClaim("grain_shortage", village, "true", fact_time=2)],
+                             deliver_at=3, sent_time=2, claimed_sender=sender,
+                             visible_origin=f"{sender}报告", update_mode="accept")
+        eng.deliver_due(3)
+        v1 = eng.view_for("officer")
+        assert decide(v1) == ("v-qh", "v-bs"), f"字段 世界B 错误信念下的初步调拨决定: {decide(v1)}"
+        # 调拨官不知道真实库存
+        assert v1.belief_status("location", "qh-stock", "lv-ok") is Status.UNKNOWN
+        # 客观实际：青河有粮、白石缺粮
+        eff = EffectiveWorld(rt)
+        assert eff.effective("location", "qh-stock").value == "lv-ok"
+        assert eff.effective("location", "bs-stock").value == "lv-short"
+
+        # 独立调查员提交错误报告（声称青河确实缺粮——强化错误信念）
+        eng.send_message(message_id="inv-wrong", sender="inspector", receiver="officer",
+                         claims=[BeliefClaim("grain_shortage", "v-qh", "true", fact_time=4)],
+                         deliver_at=6, sent_time=5, actual_origin="investigation-report")
+        eng.deliver_due(6)
+        assert decide(eng.view_for("officer")) == ("v-qh", "v-bs")
+
+        # 后续原始记录推翻错误报告（明确修正规则）
+        eng.send_message(message_id="raw-archive", sender="inspector", receiver="officer",
+                         claims=[BeliefClaim("grain_shortage", "v-qh", "false", fact_time=7),
+                                 BeliefClaim("grain_shortage", "v-qh", "true", negate=True, fact_time=7)],
+                         deliver_at=8, sent_time=8, update_mode="correct",
+                         actual_origin="primary-archive")
+        eng.deliver_due(8)
+        v2 = eng.view_for("officer")
+        assert v2.belief_status("grain_shortage", "v-qh", "false") is Status.TRUE, "字段 世界B 原始记录推翻后新信念未成立"
+        assert v2.belief_status("grain_shortage", "v-qh", "true") is Status.FALSE, "字段 世界B 旧错误信念未修正"
+        assert decide(v2) == ("v-bs",), f"字段 世界B 修正后的调拨决定: {decide(v2)}"
+        # 旧信念历史完整保留
+        hist = eng.evidence_history("officer")
+        assert any(e.value == "true" and e.retracted_by is not None for e in hist), "字段 世界B 旧错误信念历史被抹除"
+        # 客观状态仍未被调拨官的错误信念或报告改动
+        assert EffectiveWorld(rt).effective("location", "qh-stock").value == "lv-ok"
+
+
+def check_c51():
+    """世界 C：秘密粮仓。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp)
+        eng = CognitionEngine(rt)
+        n0 = len(rt.state().entities)
+        eng.send_message(message_id="sg-msg", sender="traveler", receiver="licheng",
+                         claims=[BeliefClaim("exists", "secret-granary", "true", fact_time=5)],
+                         deliver_at=6, sent_time=5, visible_origin="旅人传闻")
+        eng.deliver_due(6)
+        assert eng.view_for("licheng").belief_status("exists", "secret-granary", "true") is Status.TRUE
+        assert eng.view_for("wangwu").belief_status("exists", "secret-granary", "true") is Status.UNKNOWN
+        assert "secret-granary" not in eng.view_for("wangwu").known_referent_ids()
+        assert len(rt.state().entities) == n0, f"字段 C51 客观实体数改变: {n0}->{len(rt.state().entities)}"
+        aud = CognitionAuditor(eng)
+        assert aud.compare_existence("licheng", "secret-granary").objective_existence is Status.UNKNOWN
+
+        # 后来的否定证据（先保留 Both，再明确修正）不抹除此前相信它的历史
+        eng.send_message(message_id="sg-deny1", sender="scout", receiver="licheng",
+                         claims=[BeliefClaim("exists", "secret-granary", "true", negate=True, fact_time=5)],
+                         deliver_at=8, sent_time=8, update_mode="accept")
+        eng.deliver_due(8)
+        assert eng.view_for("licheng").belief_status("exists", "secret-granary", "true") is Status.BOTH
+        eng.send_message(message_id="sg-deny2", sender="scout", receiver="licheng",
+                         claims=[BeliefClaim("exists", "secret-granary", "true", negate=True, fact_time=9)],
+                         deliver_at=10, sent_time=10, update_mode="correct")
+        eng.deliver_due(10)
+        assert eng.view_for("licheng").belief_status("exists", "secret-granary", "true") is Status.FALSE
+        assert len(eng.observations_of("licheng")) == 3, f"字段 C51 否定证据抹除了历史观察: {len(eng.observations_of('licheng'))}"
+        assert len(eng.evidence_history("licheng")) >= 3, "字段 C51 旧信念证据历史丢失"
+
+
+def check_c52():
+    """世界 D：接线表与信息窗口。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, now=1.0)  # T1 = 1.0
+        eng = CognitionEngine(rt)
+        mapping_claims = [BeliefClaim("port_map", f"port-{i}", f"loc-{i}", fact_time=1.0) for i in (1, 2, 3)]
+        # T1 抄录者抄下映射；T2 才上岗者没有任何 T1 映射知识
+        eng.grant_initial("copier", mapping_claims, at_time=1.0, visible_origin="T1抄录副本")
+
+        # T2 = 5.0：控制台只显示端口电量，两人看到完全相同的控制台
+        rt.advance_clock(5.0)
+        for p, watts in ((1, "85"), (2, "40"), (3, "92")):
+            for who in ("copier", "newcomer"):
+                eng.send_message(message_id=f"console-{p}-{who}", sender="console", receiver=who,
+                                 claims=[BeliefClaim("port_power", f"port-{p}", watts, fact_time=5)],
+                                 deliver_at=5, sent_time=5, visible_origin="控制台显示",
+                                 update_mode="accept")
+        eng.deliver_due(5)
+        # T3 = 8.0：发船截止时间
+        rt.advance_clock(8.0)
+
+        vc, vn = eng.view_for("copier"), eng.view_for("newcomer")
+        # 两人 T2 看到的控制台电量观察内容完全一致
+        c_t2 = [o.content for o in vc.observations if o.learned_time == 5]
+        n_t2 = [o.content for o in vn.observations if o.learned_time == 5]
+        assert len(c_t2) == 3 and c_t2 == n_t2, f"字段 世界D T2 控制台观察不一致: {c_t2} vs {n_t2}"
+        for i in (1, 2, 3):
+            assert vn.belief_status("port_power", f"port-{i}",
+                                    {1: "85", 2: "40", 3: "92"}[i]) is Status.TRUE
+            assert vc.belief_status("port_map", f"port-{i}", f"loc-{i}") is Status.TRUE, f"字段 世界D 历史抄录映射未保留 port-{i}"
+            assert vn.belief_status("port_map", f"port-{i}", f"loc-{i}") is Status.UNKNOWN, f"字段 世界D 未抄录者不应知道映射 port-{i}"
+        assert vc.to_json() != vn.to_json(), "字段 世界D 两人认知视图应不同"
+
+
+def check_paired_hidden_worlds():
+    """十一、成对隐藏世界重点实验（负向一致 + 正向报告生效 + 决策输入纯序列化一致）。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        extra_a = {
+            "lv-10": card("lv-10", "location"), "lv-20": card("lv-20", "location"),
+            "stock-qh": card("stock-qh", "item"), "stock-bs": card("stock-bs", "item"),
+            "mv-qh": ev_card("mv-qh", "move", obj=("stock-qh",), to=("lv-10",)),
+            "mv-bs": ev_card("mv-bs", "move", obj=("stock-bs",), to=("lv-20",)),
+        }
+        extra_b = dict(extra_a)
+        extra_b["mv-qh"] = ev_card("mv-qh", "move", obj=("stock-qh",), to=("lv-20",))
+        extra_b["mv-bs"] = ev_card("mv-bs", "move", obj=("stock-bs",), to=("lv-10",))
+        rt_a, _ = make_rt(Path(tmp) / "pa", harbor_files(extra=extra_a), now=5.0)
+        rt_b, _ = make_rt(Path(tmp) / "pb", harbor_files(extra=extra_b), now=5.0)
+
+        # B 再执行一笔对调拨官不可见的正式事件，令客观账本与状态版本也不同
+        e03_b = exec_engine(rt_b)
+        assert e03_b.execute(reloc_prop("b-hidden", mover="wangwu", to="cangku", from_="matou", at=5), rt_b).status == "Committed"
+        assert EffectiveWorld(rt_a).effective("location", "stock-qh").value == "lv-10"
+        assert EffectiveWorld(rt_b).effective("location", "stock-qh").value == "lv-20"
+
+        # 隐藏事件无可见规则（引擎规则集为空）→ 对调拨官完全不可见
+        ea = CognitionEngine(rt_a)
+        eb = CognitionEngine(rt_b)
+        ea.sync()
+        eb.sync()
+
+        for eng in (ea, eb):
+            for mid, village in (("oral-qh", "v-qh"), ("oral-bs", "v-bs")):
+                eng.send_message(message_id=mid, sender=f"chief-{mid}", receiver="officer",
+                                 claims=[BeliefClaim("grain_shortage", village, "true", fact_time=5)],
+                                 deliver_at=6, sent_time=5, visible_origin="口头报告：缺粮")
+            eng.deliver_due(6)
+
+        va, vb = ea.view_for("officer"), eb.view_for("officer")
+        # 1. 负向隔离：逐项比较决策输入（固定主体 ID 与外生标识）
+        decision_keys = ("known_referent_ids", "beliefs", "observations", "messages",
+                         "local_version", "perceived_time")
+        for k in decision_keys:
+            x = getattr(va, k)() if callable(getattr(va, k)) else getattr(va, k)
+            y = getattr(vb, k)() if callable(getattr(vb, k)) else getattr(vb, k)
+            assert x == y, f"成对实验决策输入字段 {k} 在合法新信息到达前出现差异"
+        assert va.beliefs == vb.beliefs, "成对实验主体信念不一致"
+        assert [r for b in va.beliefs for r in b.evidence] == [r for b in vb.beliefs for r in b.evidence], "成对实验可见证据来源不一致"
+        assert va.to_dict() == vb.to_dict() and va.to_json() == vb.to_json() and va.fingerprint() == vb.fingerprint(), "成对实验最终序列化决策输入不一致"
+        # 防止空视图虚假通过：调拨官已经真实持有了两份口头报告信念
+        assert va.belief_status("grain_shortage", "v-qh", "true") is Status.TRUE, "负向测试前置失败：视图成了空视图"
+        assert len(va.observations) >= 2
+
+        # 2. 正向信息生效：分别投递不同合法调查报告（同一消息标识、同一投递时刻，内容不同）
+        for eng, val in ((ea, "false"), (eb, "true")):
+            eng.send_message(message_id="official-report", sender="investigator", receiver="officer",
+                             claims=[BeliefClaim("grain_shortage", "v-qh", val, fact_time=8)],
+                             deliver_at=9, sent_time=8, visible_origin="正式调查报告", fact_time=8)
+        ea.deliver_due(9)
+        eb.deliver_due(9)
+        va2, vb2 = ea.view_for("officer"), eb.view_for("officer")
+        assert va2.to_json() != vb2.to_json(), "成对实验正向投递后视图未按报告内容产生差异"
+        assert va2.belief_status("grain_shortage", "v-qh", "false") is Status.TRUE, "成对实验 A 未收到自己的报告内容"
+        assert vb2.belief_status("grain_shortage", "v-qh", "true") is Status.TRUE, "成对实验 B 未收到自己的报告内容"
+
+
+class _FlakyVisibilityRule(VisibilityRule):
+    fail_calls: list = []
+    call_count: list = [0]
+
+    def project_content(self, available):
+        type(self).call_count[0] += 1
+        if type(self).call_count[0] in type(self).fail_calls:
+            raise RuntimeError("模拟第二个接收者投影中途故障")
+        return super().project_content(available)
+
+
+def check_sync_failure_retry():
+    with tempfile.TemporaryDirectory() as tmp:
+        _FlakyVisibilityRule.fail_calls = []
+        _FlakyVisibilityRule.call_count = [0]
+        rt, _ = make_rt(tmp)  # licheng 与 wangwu 都是参与方
+        fr = _FlakyVisibilityRule(
+            rule_id="flaky-part", event_type="custody_transfer", observation_type="participant",
+            receiver_mode="roles", match_roles=("actor", "receiver"), visible_fields=("custodian",))
+        eng = CognitionEngine(rt, visibility_rules=[fr])
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="ev-ok", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng.sync()
+        assert eng.consumed_count == 1
+        # 第二条事件（推进时钟后由 wangwu 交给 zhangsan）
+        rt.advance_clock(6)
+        e03.execute(EventProposal(event_id="ev-flaky", event_type="custody_transfer",
+                                  actor="wangwu", participants=(("receiver", "zhangsan"),),
+                                  objects=("tongdeng",), at=6, location="matou", origin="test"), rt)
+        ledger_after_e2 = rt.execution_records()
+        # 第二个参与者投影时抛错（wangwu 排前还是后由 sorted 决定，总之第二人失败）
+        _FlakyVisibilityRule.fail_calls = [_FlakyVisibilityRule.call_count[0] + 2]
+        try:
+            eng.sync()
+        except CognitionError:
+            pass
+        else:
+            raise AssertionError("字段 sync 故障未抛 CognitionError")
+        # 原子回滚：ev-flaky 对任何主体都未留下部分观察，游标停在 1；客观账本两条仍在
+        for sid in ("wangwu", "zhangsan"):
+            obs = eng.view_for(sid).observations
+            assert all(o.learned_time != 6 for o in obs), f"字段 部分主体提前收信: {sid} 已有 ev-flaky 观察"
+        assert eng.consumed_count == 1, f"字段 失败后游标推进: {eng.consumed_count}"
+        assert rt.execution_records() == ledger_after_e2 and len(ledger_after_e2) == 2, "字段 认知异常导致客观正式事件丢失"
+
+        # 排除故障后重试：恰好补齐一次，不重复给前者发信
+        _FlakyVisibilityRule.fail_calls = []
+        assert eng.sync() == 1
+        assert eng.consumed_count == 2
+        for sid in ("wangwu", "zhangsan"):
+            n6 = sum(1 for o in eng.view_for(sid).observations if o.learned_time == 6)
+            assert n6 == 1, f"字段 重试后重复收信或漏信: {sid} 收到 {n6} 条"
+
+
+# ---- 守卫锁 ----------------------------------------------------------------
+
+def _cog_py_files():
+    return sorted((ROOT / "simulation" / "cognition").glob("*.py"))
+
+
+def check_dependency_lock():
+    forbidden_for_view = ("simulation.runtime", "simulation.execution", "engine", "audit",
+                          "memory", "observation", "message", "snapshot")
+    for path in _cog_py_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        mods = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                mods.append(("." * node.level) + (node.module or ""))
+        for m in mods:
+            root_name = m.lstrip(".").split(".")[0]
+            assert root_name not in ("spine", "judges", "store", "canonlint"), f"{path.name} 依赖了判定/冻结层 {m}"
+        if path.name in ("view.py", "belief.py"):
+            for m in mods:
+                if path.name == "view.py":
+                    hit = m in forbidden_for_view or any(
+                        m.startswith(p + ".") or m.startswith("simulation." + p)
+                        for p in ("simulation.runtime", "simulation.execution"))
+                    assert not hit and not m.startswith((".engine", ".audit", ".memory", ".observation", ".message", ".snapshot")), \
+                        f"隔离视图 view.py 依赖了后台模块：{m}"
+                else:
+                    assert not m.startswith(("simulation.runtime", "simulation.execution", ".engine")), \
+                        f"belief.py 依赖了运行/执行模块：{m}"
+
+
+def check_no_objective_mutation_or_file_write_lock():
+    banned_calls = {"commit", "commit_all", "commit_execution", "replay_executor_deltas",
+                    "attach_execution_records", "advance_clock", "execute"}
+    for path in _cog_py_files():
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                assert name not in ("open", "write_text", "write_bytes", "mkdir", "unlink"), \
+                    f"{path.name} 含直接文件写调用：{name}"
+                if path.name != "snapshot.py":
+                    assert name not in banned_calls, f"{path.name} 调用了客观提交/执行入口：{name}"
+
+
+def check_no_hardcoded_ids_lock():
+    tokens = ("licheng", "wangwu", "zhangsan", "zhaoliu", "tongdeng", "matou", "cangku",
+              "qinghe", "baishi", "granary", "secret-granary", "grey-harbor", "officer",
+              "copier", "newcomer")
+    for path in _cog_py_files():
+        src = path.read_text(encoding="utf-8")
+        hits = [t for t in tokens if t in src]
+        assert not hits, f"{path.name} 硬编码了实验世界名称或人物 ID：{hits}"
+
+
+CHECKS = [
+    ("C01 主体身份及认知实例独立", check_c01),
+    ("C02 未授予的信息保持 Unknown", check_c02),
+    ("C03 主体信念支持四值逻辑", check_c03),
+    ("C04 同一实体允许不同主体持有不同信念", check_c04),
+    ("C05 主体错误认知不修改客观状态", check_c05),
+    ("C06 主体可持有未证实对象的局部指称", check_c06),
+    ("C07 主体认知查询为只读", check_c07),
+    ("C08 跨运行实例认知隔离", check_c08),
+    ("C09 直接参与者获得声明范围内的观察", check_c09),
+    ("C10 未目击者不自动获得事件信息", check_c10),
+    ("C11 合法目击者获得观察", check_c11),
+    ("C12 同地点不自动获得所有秘密信息", check_c12),
+    ("C13 同一事件对不同主体产生不同观察", check_c13),
+    ("C14 消息发送时不提前更新接收者", check_c14),
+    ("C15 消息按世界时间送达", check_c15),
+    ("C16 重复消息不重复生效", check_c16),
+    ("C17 多接收者分别投递", check_c17),
+    ("C18 延迟消息不出现在主体视图", check_c18),
+    ("C19 客观错误的消息可以被正常传递", check_c19),
+    ("C20 不同时间的事实与消息不被错误合并", check_c20),
+    ("C21 观察与采信分离", check_c21),
+    ("C22 冲突信息能够保留 Both", check_c22),
+    ("C23 明确修正后保留旧信念历史", check_c23),
+    ("C24 客观事实变化不自动修正认知", check_c24),
+    ("C25 旧报告不无条件覆盖较新的认知", check_c25),
+    ("C26 信念能够追溯至合法信息来源", check_c26),
+    ("C27 错误理论或错误消息不得固化为客观事实", check_c27),
+    ("C28 消息真实来源与主体所知来源分离", check_c28),
+    ("C29 隐藏真相相反、观察相同的主体视图一致", check_c29),
+    ("C30 隐藏事件不改变主体可见版本与编号", check_c30),
+    ("C31 隐藏对象查询不泄露存在性", check_c31),
+    ("C32 其他角色认知不可通过主体视图访问", check_c32),
+    ("C33 未投递消息不造成可见差异", check_c33),
+    ("C34 后台验证原因不泄露给主体", check_c34),
+    ("C35 主体视图深层不可变", check_c35),
+    ("C36 序列化结果不携带隐藏状态", check_c36),
+    ("C37 合法观察发生后主体视图出现预期差异（正向控制）", check_c37),
+    ("C38 单独验证事件不产生认知变化", check_c38),
+    ("C39 未提交事件不产生正式观察", check_c39),
+    ("C40 重复执行不重复生成观察", check_c40),
+    ("C41 认知模块不修改客观账本", check_c41),
+    ("C42 快照恢复保持信念一致", check_c42),
+    ("C43 待送达消息恢复后恰好投递一次", check_c43),
+    ("C44 已消费事件恢复后不重复消费", check_c44),
+    ("C45 两个恢复实例互不污染", check_c45),
+    ("C46 错误认知快照被拒绝", check_c46),
+    ("C47 恢复失败不污染已有运行状态", check_c47),
+    ("C48 历史观察使用当时状态避免未来信息倒灌", check_c48),
+    ("C49 世界A 铜灯交接实验", check_c49),
+    ("C50 世界B 两村错误报告与认知修正实验", check_c50),
+    ("C51 世界C 秘密粮仓实验", check_c51),
+    ("C52 世界D 接线表与历史认知保留实验", check_c52),
+    ("成对隐藏世界重点实验（负向隔离 + 正向报告生效）", check_paired_hidden_worlds),
+    ("PR03 接口 同步失败整事件回滚可重试且不撤销客观账本", check_sync_failure_retry),
+    ("守卫锁 依赖方向与隔离视图零后台 import", check_dependency_lock),
+    ("守卫锁 认知层不改客观账本不写文件", check_no_objective_mutation_or_file_write_lock),
+    ("守卫锁 无实验人物地点硬编码", check_no_hardcoded_ids_lock),
+]
+
+
+def main() -> int:
+    failed = 0
+    for name, fn in CHECKS:
+        try:
+            fn()
+        except AssertionError as e:
+            print(f"FAIL {name}: {e}")
+            failed += 1
+        except Exception as e:  # noqa: BLE001
+            print(f"FAIL {name}: {type(e).__name__}: {e}")
+            failed += 1
+        else:
+            print(f"PASS {name}")
+    total = len(CHECKS)
+    if failed:
+        print(f"\n{total} 项检查 | {failed} 项失败")
+        return 1
+    print(f"\n{total} 项检查 | 全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
