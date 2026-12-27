@@ -13,11 +13,11 @@ from simulation.runtime.identity import content_fingerprint
 from simulation.runtime.runtime import Runtime
 from simulation.runtime.serde import canonical_json
 
-from .belief import (BeliefClaim, BeliefPolicy, EvidenceItem, check_time)
+from .belief import (BeliefClaim, BeliefPolicy, EvidenceItem, UPDATE_MODES, check_time)
 from .errors import CognitionBindingError, CognitionError
 from .identity import new_session_id
 from .memory import Mind, ReceiptRecord, RevisionRecord
-from .message import Delivery, Message, PendingQueue
+from .message import Delivery, Message, PendingQueue, make_delivery_id
 from .observation import ObservationRecord
 from .view import (BeliefGroup, EvidenceView, MessageView, ObservationView,
                    ReferentView, RevisionView, SubjectView)
@@ -51,6 +51,50 @@ def _claims_content(claims: tuple[BeliefClaim, ...], text=None) -> tuple[tuple[s
     return tuple(items)
 
 
+def correction_scope_for(policy: BeliefPolicy, obs: ObservationRecord, axis: str) -> str:
+    """正向修正的撤旧范围：显式 `correction_scope` 优先；默认非排他轴只撤同值、排他轴整键替换。"""
+    scope = obs.correction_scope or ("axis_subject" if policy.is_exclusive(axis) else "value")
+    if scope not in ("value", "axis_subject"):
+        raise CognitionError(f"非法 correction_scope：{scope!r}")
+    if scope == "axis_subject" and not policy.is_exclusive(axis):
+        raise CognitionError(f"非排他属性 `{axis}` 不得整属性撤旧（会误删其他取值）；"
+                             "请声明排他性或改用 correction_scope='value'")
+    return scope
+
+
+def expected_evidence_signatures(obs: ObservationRecord) -> list[tuple]:
+    """由观察主张推出的期望证据内容签名（不含本地证据序号，供生成与快照校验共用）。"""
+    return [
+        (c.axis, c.subject, c.value, not c.negate,
+         c.fact_time if c.fact_time is not None else obs.fact_time,
+         obs.learned_time, obs.visible_origin, obs.update_mode, obs.rule_id, obs.rule_version)
+        for c in obs.claims
+    ] if obs.update_mode != "record_only" else []
+
+
+def is_valid_retraction_target(policy: BeliefPolicy, obs: ObservationRecord, old_ev: EvidenceItem) -> bool:
+    """核对被撤旧旧证据是否属于本次修正声明的目标范围（且符合事实时间防倒退）。"""
+    if not old_ev.support:
+        return False
+    for c in obs.claims:
+        ft_new = c.fact_time if c.fact_time is not None else obs.fact_time
+        if c.negate:
+            if old_ev.axis == c.axis and old_ev.subject == c.subject and old_ev.value == c.value:
+                if policy.retract_not_newer_fact_time and ft_new is not None \
+                        and old_ev.fact_time is not None and old_ev.fact_time > ft_new:
+                    continue
+                return True
+        else:
+            if old_ev.axis == c.axis and old_ev.subject == c.subject:
+                if correction_scope_for(policy, obs, c.axis) == "value" and old_ev.value != c.value:
+                    continue
+                if policy.retract_not_newer_fact_time and ft_new is not None \
+                        and old_ev.fact_time is not None and old_ev.fact_time > ft_new:
+                    continue
+                return True
+    return False
+
+
 def _plan_evidence(ev_seq: int, rev_seq: int, mind: Mind, staged_retracted: set[int],
                    obs: ObservationRecord, update_mode: str, policy: BeliefPolicy,
                    reason: str):
@@ -61,43 +105,24 @@ def _plan_evidence(ev_seq: int, rev_seq: int, mind: Mind, staged_retracted: set[
         raise CognitionError("correct 模式必须带有非空信念主张")
 
     new_ev: list[EvidenceItem] = []
-    for claim in obs.claims:
-        ft = claim.fact_time if claim.fact_time is not None else obs.fact_time
+    for sig in expected_evidence_signatures(obs):
+        axis, subject, value, support, ft = sig[:5]
         new_ev.append(EvidenceItem(
-            seq=ev_seq, axis=claim.axis, subject=claim.subject, value=claim.value,
-            support=not claim.negate, fact_time=ft, learned_time=obs.learned_time,
-            source_obs_seq=obs.seq, visible_origin=obs.visible_origin,
-            update_mode=update_mode, rule_id=obs.rule_id, rule_version=obs.rule_version))
+            seq=ev_seq, axis=axis, subject=subject, value=value, support=support,
+            fact_time=ft, learned_time=obs.learned_time, source_obs_seq=obs.seq,
+            visible_origin=obs.visible_origin, update_mode=obs.update_mode,
+            rule_id=obs.rule_id, rule_version=obs.rule_version))
         ev_seq += 1
 
     if update_mode in ("accept", "keep_conflict"):
         return tuple(new_ev), {}, (), ev_seq, rev_seq
 
-    # update_mode == "correct"：只撤旧不删历史，带事实时间防倒退保护
-    target_keys = {(c.axis, c.subject) for c in obs.claims if not c.negate}
-    neg_keys = {(c.axis, c.subject, c.value) for c in obs.claims if c.negate}
+    # update_mode == "correct"：按排他性/显式范围撤旧，只打 retracted_by 标记
     retracted: set[int] = set()
-    for key in sorted(target_keys):
-        for old in mind.evidence_for(*key):
-            if not old.support or old.retracted_by is not None or old.seq in staged_retracted:
-                continue
-            new_ft = max((c.fact_time if c.fact_time is not None else obs.fact_time)
-                         for c in obs.claims if (c.axis, c.subject) == key)
-            if policy.retract_not_newer_fact_time and new_ft is not None \
-                    and old.fact_time is not None and old.fact_time > new_ft:
-                continue
-            retracted.add(old.seq)
-    for axis, subject, value in sorted(neg_keys):
-        for old in mind.evidence_for(axis, subject):
-            if old.value != value or not old.support:
-                continue
-            if old.retracted_by is not None or old.seq in staged_retracted:
-                continue
-            if policy.retract_not_newer_fact_time and old.fact_time is not None:
-                new_fts = [c.fact_time if c.fact_time is not None else obs.fact_time
-                           for c in obs.claims if (c.axis, c.subject, c.value) == (axis, subject, value)]
-                if new_fts and max(new_fts) is not None and old.fact_time > max(new_fts):
-                    continue
+    for old in mind.evidence.values():
+        if old.retracted_by is not None or old.seq in staged_retracted or not old.support:
+            continue
+        if is_valid_retraction_target(policy, obs, old):
             retracted.add(old.seq)
 
     retracted_tuple = tuple(sorted(retracted))
@@ -154,7 +179,7 @@ class _BatchBuilder:
                          rule_id: str, rule_version: int, update_mode: str,
                          source_event_id=None, source_event_digest=None,
                          propagation_ref=None, receipt: tuple | None = None,
-                         reason: str = "") -> ObservationRecord:
+                         reason: str = "", correction_scope=None) -> ObservationRecord:
         _check_id(subject_id, "主体 ID")
         box = self._ensure(subject_id)
         obs_seq = self._obs_seq[subject_id]
@@ -167,7 +192,7 @@ class _BatchBuilder:
             source_kind=source_kind, visible_origin=visible_origin, actual_origin=actual_origin,
             rule_id=rule_id, rule_version=rule_version, update_mode=update_mode,
             source_event_id=source_event_id, source_event_digest=source_event_digest,
-            propagation_ref=propagation_ref)
+            propagation_ref=propagation_ref, correction_scope=correction_scope)
         mind_plan = box["mind_for_plan"]
         new_ev, retractions, revisions, self._ev_seq[subject_id], self._rev_seq[subject_id] = \
             _plan_evidence(self._ev_seq[subject_id], self._rev_seq[subject_id], box["mind_for_plan"],
@@ -235,7 +260,8 @@ class _BatchBuilder:
 class CognitionEngine:
     """绑定一个运行历史实例的主体认知引擎。客观世界的修改仍只能由 PR03 执行器完成。"""
 
-    def __init__(self, runtime: Runtime, *, visibility_rules=(), policy: BeliefPolicy | None = None):
+    def __init__(self, runtime: Runtime, *, visibility_rules=(), policy: BeliefPolicy | None = None,
+                 feedback_rules=()):
         if not isinstance(runtime, Runtime):
             raise CognitionBindingError(f"认知引擎必须绑定 Runtime，得到 {type(runtime).__name__}")
         self._runtime = runtime
@@ -257,10 +283,19 @@ class CognitionEngine:
             rules.sort(key=lambda r: (-r.priority, r.rule_id))
 
         self._feedback_rules: dict[str, FeedbackRule] = {}
+        for fb in feedback_rules:
+            if not isinstance(fb, FeedbackRule) or fb.rule_id in self._feedback_rules:
+                raise CognitionError(f"反馈规则重复或类型错误：{fb!r}")
+            self._feedback_rules[fb.rule_id] = fb
+        self._delivery_errors: list[tuple[str, str]] = []
+        self._rule_changes: list[tuple[str, int, int]] = []
+        self._restoration_info: dict = {"mode": "live", "projection_reverified": 0,
+                                        "unverified_projection_count": 0}
         self._minds: dict[str, Mind] = {}
         self._view_cache: dict[str, tuple[int, SubjectView]] = {}
         self._consumed_count = 0
         self._consumed_event_ids: list[str] = []
+        self._consumed_event_set: set[str] = set()
         self._hist_state = self._base_hist_state()
 
         self._messages: dict[str, Message] = {}
@@ -330,6 +365,20 @@ class CognitionEngine:
     def messages(self) -> tuple[Message, ...]:
         return tuple(self._messages[k] for k in sorted(self._messages))
 
+    @property
+    def rule_changes(self) -> tuple[tuple[str, int, int], ...]:
+        """快照恢复时经显式许可改用的规则版本变更记录 `(rule_id, 原版本, 新版本)`。"""
+        return tuple(self._rule_changes)
+
+    @property
+    def restoration_info(self) -> dict:
+        """恢复时的投影验证程度说明（未提供原规则时不宣称已完整重验证）。"""
+        return dict(self._restoration_info)
+
+    def delivery_errors(self) -> tuple[tuple[str, str], ...]:
+        """批量投递中引擎/规则内部异常的后台审计记录（对应投递仍保留 pending 可重试）。"""
+        return tuple(self._delivery_errors)
+
     def deliveries(self, status: str | None = None) -> tuple[Delivery, ...]:
         items = [self._deliveries[k] for k in sorted(self._deliveries)]
         if status is not None:
@@ -355,9 +404,12 @@ class CognitionEngine:
         claims = tuple(claims)
         if not claims:
             raise CognitionError("初始认知必须提供非空主张")
-        learned = at_time if at_time is not None else self._runtime.clock().now
-        if learned is not None:
-            check_time(learned, "at_time")
+        now_clock = self._runtime.clock().now
+        learned = at_time  # 显式 None 表示「模拟开始前已掌握的背景知识」，不伪造时间
+        check_time(learned, "at_time")
+        if learned is not None and (now_clock is None or learned > now_clock):
+            raise CognitionError(f"初始认知获知时间 {learned} 晚于当前世界时间 {now_clock} "
+                                 "或世界时钟未锚定，拒绝提前授予")
         fts = {c.fact_time for c in claims if c.fact_time is not None}
         ftime = next(iter(fts)) if len(fts) == 1 else learned
         builder = _BatchBuilder(self)
@@ -384,7 +436,7 @@ class CognitionEngine:
             idx = self._consumed_count
             rec = ledger[idx]
             event_id = rec.event_id.value
-            if event_id in self._consumed_event_ids:
+            if event_id in self._consumed_event_set:
                 self._consumed_count = idx + 1
                 continue
 
@@ -427,6 +479,7 @@ class CognitionEngine:
             self._fold_hist_state(rec)
             self._consumed_count = idx + 1
             self._consumed_event_ids.append(event_id)
+            self._consumed_event_set.add(event_id)
             consumed_now += 1
         return consumed_now
 
@@ -437,7 +490,7 @@ class CognitionEngine:
                      visible_origin=None, actual_origin=None, text=None,
                      update_mode=None, observation_type: str = "directed_message",
                      rule_id: str = "directed-message", rule_version: int = 1,
-                     fact_time=None) -> str:
+                     fact_time=None, correction_scope: str | None = None) -> str:
         """发送消息（创建信封与待投递记录），**绝不**立即更新接收者认知。"""
         _check_id(message_id, "message_id")
         _check_id(sender, "sender")
@@ -450,13 +503,25 @@ class CognitionEngine:
         for r in receivers:
             _check_id(r, "接收者 ID")
 
-        st = self._runtime.clock().now if sent_time is None else sent_time
+        now_clock = self._runtime.clock().now
+        st = now_clock if sent_time is None else sent_time
         check_time(st, "sent_time")
-        if st is None:
-            raise CognitionError("消息 sent_time 未指定且世界时钟未锚定")
+        if st is None or now_clock is None:
+            raise CognitionError("世界时钟未锚定，不能发送消息")
+        if st > now_clock:
+            raise CognitionError(f"消息发送时间 {st} 晚于当前世界时间 {now_clock}")
         claims_t = tuple(claims)
         if text is not None and not isinstance(text, str):
             raise CognitionError("消息 text 必须是字符串或 None")
+        eff_mode = update_mode if update_mode is not None else self._policy.default_message_mode
+        if eff_mode not in UPDATE_MODES:
+            raise CognitionError(f"消息 update_mode 非法：{eff_mode!r}")
+        if eff_mode == "correct" and not claims_t:
+            raise CognitionError("入队前语义检查：correct 模式消息必须携带非空主张")
+        if eff_mode == "correct" and correction_scope == "axis_subject":
+            for c in claims_t:
+                if not c.negate and not self._policy.is_exclusive(c.axis):
+                    raise CognitionError(f"非排他属性 `{c.axis}` 不允许 axis_subject 范围撤旧")
 
         msg = Message(
             message_id=message_id, sender=sender, claimed_sender=claimed_sender,
@@ -464,7 +529,8 @@ class CognitionEngine:
             actual_origin=actual_origin or f"sender:{sender}", sent_time=st,
             fact_time=fact_time,
             claims=claims_t, text=text, observation_type=observation_type,
-            rule_id=rule_id, rule_version=rule_version, update_mode=update_mode)
+            rule_id=rule_id, rule_version=rule_version, update_mode=update_mode,
+            correction_scope=correction_scope)
 
         expected_dids: list[str] = []
         resolved_times: dict[str, float] = {}
@@ -475,20 +541,22 @@ class CognitionEngine:
             check_time(d_at, "deliver_at")
             if d_at < st:
                 raise CognitionError(f"消息送达时间 {d_at} 早于发送时间 {st}")
-            did = f"{message_id}::{r}"
+            did = make_delivery_id(message_id, r)
             expected_dids.append(did)
             resolved_times[did] = d_at
 
         if message_id in self._messages:
             if self._messages[message_id] != msg:
                 raise CognitionError(f"message_id `{message_id}` 已用于不同内容的消息")
-            existing_for_msg = {d.message_id for d in self._deliveries.values()}
-            if message_id in existing_for_msg:
-                missing = [did for did in expected_dids if did not in self._deliveries]
-                if missing or set(expected_dids) != {
-                        d.delivery_id for d in self._deliveries.values() if d.message_id == message_id}:
-                    raise CognitionError(f"message_id `{message_id}` 重复发送时的接收者集合不一致")
-                return message_id
+            existing_dids = {d.delivery_id for d in self._deliveries.values() if d.message_id == message_id}
+            if not existing_dids or set(expected_dids) != existing_dids:
+                raise CognitionError(f"message_id `{message_id}` 重复发送时的接收者集合不一致")
+            for did in expected_dids:
+                if self._deliveries[did].deliver_at != resolved_times[did]:
+                    raise CognitionError(
+                        f"相同 message_id `{message_id}` 重复发送但预计送达时间 deliver_at 不同"
+                        "（不允许静默改期；如需改期请调用 reschedule_delivery）")
+            return message_id
 
         self._messages[message_id] = msg
         for did, r in zip(expected_dids, receivers):
@@ -524,31 +592,74 @@ class CognitionEngine:
         builder.apply()
         self._deliveries[delivery_id] = replace(d, status="delivered", delivered_at=now,
                                                obs_seq=obs.seq)
-        self._pending_queue.discard(delivery_id)
+        self._pending_queue.ack(delivery_id)
         return True
 
-    def deliver_due(self, to_time=None) -> int:
-        """把当前时间 `to_time`（默认运行时世界时钟）之前到期的消息投递出去，返回本次投递条数。"""
-        now = to_time if to_time is not None else self._runtime.clock().now
-        check_time(now, "to_time")
-        if now is None:
-            raise CognitionError("当前时间未锚定，无法投递消息")
-        due_ids = self._pending_queue.pop_due(now)
-        delivered = 0
-        for did in due_ids:
-            if self._deliver_one(did, now):
-                delivered += 1
-        return delivered
-
-    def deliver_delivery(self, delivery_id: str, to_time=None) -> bool:
-        """按投递 ID 显式触发一次投递（未到时间或已投递返回 False，不重复生效）。"""
+    def reschedule_delivery(self, delivery_id: str, new_deliver_at) -> None:
+        """显式改期（只对仍为 `pending` 的投递开放；要求 `new_deliver_at >= sent_time`）。"""
         d = self._deliveries.get(delivery_id)
         if d is None:
             raise CognitionError(f"投递记录不存在：{delivery_id}")
-        now = to_time if to_time is not None else self._runtime.clock().now
-        check_time(now, "to_time")
+        if d.status != "pending":
+            raise CognitionError("只能对仍为 pending 状态的投递显式改期")
+        check_time(new_deliver_at, "new_deliver_at")
+        if new_deliver_at is None or new_deliver_at < self._messages[d.message_id].sent_time:
+            raise CognitionError("新预计送达时间不能早于消息发送时间")
+        self._pending_queue.reschedule(delivery_id, new_deliver_at)
+        self._deliveries[delivery_id] = replace(d, deliver_at=new_deliver_at)
+
+    def deliver_due(self, to_time=None) -> int:
+        """按当前世界时钟投递已到期消息。
+
+        时间链铁律：`sent_time <= deliver_at <= learned_time(=实际获知时间) <= 世界当前时钟`。
+        世界时钟未锚定时拒绝投递；`to_time` 若给只能指定不大于当前时钟的截止点（处理更早到期的历史
+        消息），绝不越过当前世界时钟；实际获知时间恒等于当前世界时钟 `clock.now`。
+        单项投递内部异常记入 `delivery_errors` 并保留该消息 `pending` 可重试，不中断后续消息投递。
+        """
+        now = self._runtime.clock().now
         if now is None:
-            raise CognitionError("当前时间未锚定，无法投递消息")
+            raise CognitionError("世界时钟未锚定，禁止投递消息（不能靠参数建立时间事实）")
+        cutoff = now if to_time is None else to_time
+        check_time(cutoff, "to_time")
+        if cutoff is None or cutoff > now:
+            raise CognitionError(f"投递截止时间 {cutoff} 越过当前世界时钟 {now}，拒绝提前获知未来消息")
+
+        delivered = 0
+        failed_this_round: set[str] = set()
+        while True:
+            did = self._pending_queue.peek_due(cutoff, skip=failed_this_round)
+            if did is None:
+                break
+            d = self._deliveries.get(did)
+            if d is None or d.status != "pending":
+                self._pending_queue.discard(did)
+                continue
+            try:
+                if self._deliver_one(did, now):
+                    delivered += 1
+                else:
+                    self._pending_queue.discard(did)
+            except Exception as e:
+                # 内部异常：不撤销已成功投递项、不置 failed，保留 pending 与队列资格供重试
+                failed_this_round.add(did)
+                self._delivery_errors.append((did, f"{type(e).__name__}: {e}"))
+        return delivered
+
+    def deliver_delivery(self, delivery_id: str, to_time=None) -> bool:
+        """单条投递：同样不得越过当前世界时钟（未到期或已投递返回 False）。"""
+        d = self._deliveries.get(delivery_id)
+        if d is None:
+            raise CognitionError(f"投递记录不存在：{delivery_id}")
+        now = self._runtime.clock().now
+        if now is None:
+            raise CognitionError("世界时钟未锚定，禁止投递消息")
+        cutoff = now if to_time is None else to_time
+        check_time(cutoff, "to_time")
+        if cutoff is None or cutoff > now:
+            raise CognitionError(f"投递时间参数 {cutoff} 越过当前世界时钟 {now}")
+        if d.status != "pending":
+            self._pending_queue.discard(delivery_id)
+            return False
         return self._deliver_one(delivery_id, now)
 
     def fail_delivery(self, delivery_id: str) -> None:
@@ -571,6 +682,8 @@ class CognitionEngine:
         _check_id(subject_id, "主体 ID")
         _check_id(visible_feedback, "visible_feedback")
         now = self._runtime.clock().now
+        if now is None:
+            raise CognitionError("世界时钟未锚定，不能登记行动反馈的获知时间")
         builder = _BatchBuilder(self)
         builder.plan_observation(
             subject_id=subject_id, learned_time=now, fact_time=None,
@@ -608,7 +721,7 @@ class CognitionEngine:
         if mind is None:
             return SubjectView(
                 subject_id=subject_id, local_version=0, perceived_time=None,
-                non_exclusive_axes=self._policy.non_exclusive_axes,
+                exclusive_axes=self._policy.exclusive_axes,
                 known_referents=(), beliefs=(), observations=(), messages=(), revisions=())
 
         ver = mind.local_version
@@ -624,7 +737,7 @@ class CognitionEngine:
                             o.fact_time, o.visible_origin, o.content)
             for o in mind.observations)
         msg_views = tuple(
-            MessageView(f"msg-{r.seq}", r.message_id, r.claimed_sender, r.sent_time,
+            MessageView(f"msg-{r.seq}", r.claimed_sender, r.sent_time,
                         r.received_time, r.visible_origin,
                         _claims_content(r.claims, r.text))
             for r in mind.receipts)
@@ -635,7 +748,7 @@ class CognitionEngine:
             for r in mind.revisions)
         view = SubjectView(
             subject_id=subject_id, local_version=ver, perceived_time=mind.perceived_time,
-            non_exclusive_axes=self._policy.non_exclusive_axes,
+            exclusive_axes=self._policy.exclusive_axes,
             known_referents=refs, beliefs=tuple(groups), observations=obs_views,
             messages=msg_views, revisions=rev_views)
         self._view_cache[subject_id] = (ver, view)
@@ -662,6 +775,7 @@ class CognitionEngine:
         for rec in ledger:
             eng._fold_hist_state(rec)
             eng._consumed_event_ids.append(rec.event_id.value)
+            eng._consumed_event_set.add(rec.event_id.value)
         eng._consumed_count = len(ledger)
         return eng
 

@@ -47,8 +47,10 @@ eng.sync()  # 把已提交正式事件按可见性规则投影为各主体的观
 eng.send_message(message_id="m1", sender="wangwu", receiver="zhangsan",
                  claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)],
                  deliver_at=10, sent_time=6, claimed_sender="wangwu", visible_origin="王五来信")
-eng.deliver_due(9)    # -> 0，仍在途中，张三视图不变
-eng.deliver_due(10)   # -> 1，投递成功
+runtime.advance_clock(9)
+eng.deliver_due()     # -> 0，世界时钟 T9 未到期，张三视图不变
+runtime.advance_clock(10)
+eng.deliver_due()     # -> 1，世界时钟到达 T10，投递成功
 
 view = eng.view_for("zhangsan")   # 唯一面向主体的只读对象
 st = view.belief_status("custodian", "tongdeng", "wangwu")  # Status.TRUE
@@ -108,12 +110,26 @@ simulation/cognition/
 - `Message`（消息信封）保存真实 `sender`、接收者可见的 `claimed_sender` / `visible_origin`、
   后台 `actual_origin`（如 `forged-document`、`rumor`）、发送时间、主张 `claims` 与可选文本
   `text`。消息内容由调用方显式指定，可以是错的、谣言或谎言，也可以是偶然猜中真相的猜测。
-- `Delivery`（投递记录）按接收者一人一条（`delivery_id = message_id::receiver`），各自独立
-  `pending` / `delivered` / `failed` 状态。同一 `message_id` 可向多个接收者用不同 `deliver_at` 投递（C17）。
-- 发送消息只把投递放入最小堆 `PendingQueue`，**绝不立即更新接收者**（C14）；`deliver_due(to_time)`
-  只弹出 `deliver_at <= to_time` 的到期项，投递成功的观察 `learned_time` 为本次投递时间。
-- 幂等与去重：`deliver_due` 重复调用、`deliver_delivery` 对已投递项再次调用、相同内容与相同接收者
-  集合的 `send_message` 重复调用都不会重复生成观察（C16）；同 `message_id` 不同内容抛 `CognitionError`。
+- **时间铁律（审计裁决）**：`T发送 <= T预计送达 <= T实际获知 <= T世界当前时钟`，且认知模块**绝不**
+  自动推进客观世界时钟。`deliver_due()` 与 `deliver_delivery(did)` 的实际获知时间一律取当前世界时钟
+  `clock.now`；世界时钟未锚定时拒绝投递；可选参数 `to_time` 只是「本次处理到哪个历史时间点为止已到期
+  的部分」，必须 `to_time <= clock.now`，传更大的未来时间会抛 `CognitionError`（C53、C54）。
+  发消息同样要求时钟已锚定且 `sent_time <= clock.now`。`grant_initial(..., at_time=t)` 显式给时间时
+  也必须 `t <= clock.now`（未锚定时不能靠参数建立时间事实，C55）；`at_time` 默认 `None` 表示「模拟开始前
+  已掌握的背景知识」（`learned_time=None`，P6/C68 允许在时钟后来锚定后正常快照恢复）。
+- `Delivery`（投递记录）按接收者一人一条，身份用 `make_delivery_id(message_id, receiver)`（规范 JSON
+  二元组编码，无分隔符碰撞，C66），各自独立 `pending` / `delivered` / `failed` 状态。同一 `message_id`
+  可向多个接收者用不同 `deliver_at` 投递（C17）；重复发送若改了 `deliver_at` 会抛 `CognitionError`
+  （C67），显式改期请调用 `reschedule_delivery(delivery_id, new_deliver_at)`（只针对仍为 `pending` 的项）。
+- **待投递队列可重试**：最小堆 `PendingQueue` 按 `(deliver_at, 入队序号)` 排序（同刻顺序**不受后台消息 ID
+  或投递 ID 影响**），采用 peek 窥视 + 成功后 `ack` 才移出 `_pending_ids` 的机制。批量 `deliver_due` 遇到
+  某条投递发生引擎/规则内部异常时：已成功投递的照常保留且不重复；异常项**保持 `pending` 与投递资格**、
+  错误详情记入后台 `engine.delivery_errors()`；本批后续到期消息照常处理（C57）。之后反复重试只补投
+  失败项一次（C58），异常现场快照恢复后与连续运行最终状态一致（C59）。`fail_delivery` 才表示明确失败
+  并置为 `failed`（不再投递）。消息入队前做语义检查（如 `correct` 模式空主张在 `send_message` 直接拒绝）。
+- 幂等与去重：`deliver_due` 重复调用、`deliver_delivery` 对已投递项再次调用、相同内容、相同接收者集合
+  与相同 `deliver_at` 的 `send_message` 重复调用都不会重复生成观察（C16）；同 `message_id` 不同内容抛
+  `CognitionError`。
 - **未送达或失败消息对主体完全不可见**：`SubjectView` 里既没有它的内容，也没有队列长度、
   `message_id` 或预计送达时间（C18、C33、C36）。
 - 视图只显示 `visible_origin`（如「王五名义来信」）与 `claimed_sender`，看不到 `actual_origin`
@@ -130,15 +146,21 @@ simulation/cognition/
 | 无 | 无 | `Unknown` | 没有任何相关证据（绝不把不知道自动判成 False） |
 | 有 | 有 | `Both` | 同值既有支持又有明确否定，或排他轴在同一事实时间窗口支持了两个不同值 |
 
-- **事实时间窗口（`fact_time`）**：显式传 `fact_time` 时只算该精确时间的证据；默认只看该
-  `(axis, subject)` 活跃证据中最大 `fact_time` 所在的一组。因此 T1 归李成、T2 归王五不会被误判为
-  同刻冲突（C20）；T4 收到描述 T1 状态的旧报告也不会把 T2 已确认的值顶回去（C25）。
+- **排他性必须显式声明（裁决）**：`BeliefPolicy(exclusive_axes=("custodian", "holder", "location"), ...)`
+  只把显式列出的轴当排他轴（默认只有这三个单值轴）；未声明的轴（职业、技能、身份、标签等天然多值轴）
+  一律非排他，多个值可同时为 `True`，不会互判 `Both`（C69）。
+- **事实时间窗口（`fact_time`）**：显式传 `fact_time` 时只算该精确时间的证据；不传时**排他轴**取活跃证据
+  中最大 `fact_time` 窗口（T1 归李成、T2 归王五不混判 Both，C20；旧报告不顶掉新认知，C25），
+  **非排他轴**保留全部活跃证据（较早学会的技能不会被较晚新消息挤出窗口，C69）。
 - **四种更新模式**（`update_mode`，在规则、消息或 `grant_initial` 上显式指定）：
   - `record_only`（仅记录）：观察与回执进入视图，信念证据不变（C21）。
   - `accept`（接受）：追加证据，不删除旧证据（C19、C22）。
   - `keep_conflict`（保留冲突）：同样不撤旧，并在证据上标记冲突保留策略。
-  - `correct`（明确修正）：按声明撤掉目标属性的旧正向支持并加入新证据。默认开启
-    `retract_not_newer_fact_time` 防倒退保护，只撤事实时间不晚于新主张的证据。
+  - `correct`（明确修正）：按声明撤旧立新。**排他轴默认撤旧范围为 `axis_subject`（同 `(axis, subject)`
+    旧正向支持）**，**非排他轴默认只撤同 `(axis, subject, value)` 的旧支持**（修正一项技能不会误忘另一项
+    技能，C69）。显式参数 `correction_scope` 可指定 `"value"` 或 `"axis_subject"`；在非排他轴上指定
+    `"axis_subject"` 会抛 `CognitionError`（必须先显式声明排他）。默认开启 `retract_not_newer_fact_time`
+    防倒退保护；负向主张（`negate=True`）只撤对应那个值的正向支持。`correct` 消息入队时必须有非空主张。
 - 撤旧**从不物理删除**旧证据或旧观察：旧 `EvidenceItem` 只被标上 `retracted_by`（指向修正记录序号），
   同时新增一条 `RevisionRecord`（时间、原因、撤了哪些、立了哪些），写入 `view.revisions` 摘要，
   完整内容可由 `engine.evidence_history` / `CognitionAuditor.trace_belief` 查询（C23）。
@@ -196,15 +218,27 @@ JSON，`fingerprint()` 为其 sha256；因此两个客观状态不同但主体�
   在返回前会在临时数据上完成：
   1. 外层完整性与内嵌 PR 03 完整性和历史验证；快照 `world_time` 等于内嵌时钟；
   2. 游标 `0 <= consumed_count <= len(ledger)` 且 `consumed_event_ids` 等于账本前缀的事件 ID 序列；
-  3. 观察序号连续、证据与修正记录交叉引用闭合（撤旧标记与修正记录列表完全对称）；
+  3. 观察序号连续、证据与修正记录交叉引用闭合（撤旧标记与修正记录列表完全对称）；**跨记录语义核对**
+     （审计 P4）：`record_only` 观察不得有信念证据（C64）；其余观察产生的证据集合（含命题 value、
+     支持极性、fact_time、learned_time、可见来源、更新模式、规则 ID/版本）必须与由来源观察 `claims`
+     推导出的期望证据签名多重集完全相等（C62）；回执与消息原文的 `claims`/`text`/`claimed_sender`/
+     `visible_origin`/`sent_time` 完全一致（C63），消息观察的 `claims`/`content` 也等于由原文生成的内容；
+     `correct` 修正记录的 `source_obs_seq` 指向 `correct` 观察、新增证据集合恰为该观察新增证据、被撤旧
+     证据属于声明修正范围（C65）；事件观察在提供同版本规则时重跑投影核对字段白名单与 `content`；
   4. 每条事件观察必须落在已消费前缀内、且其 `source_event_digest` 与对应正式记录重算值一致、
      观察时间等于事件时间（拒绝未来事件观察提前登记，M15 变异专门验证这一条）；
   5. 消息观察、投递、回执三方一一闭环；`pending` / `failed` 投递在主体观察和回执里零痕迹；
   6. 时间顺序 `sent_time <= deliver_at <= delivered_at`。
+- 恢复后时间核对：非初始观察 `learned_time` 不得为 `None` 且不得晚于快照 `world_time`（同步塞入未来
+  消息观察与回执也拒绝，C56）；初始观察 `learned_time=None` 无论快照时钟是否已锚定都合法（C68）。
 - **恢复后行为**：pending 消息立即恢复后**仍保持未送达**，调用 `deliver_due` 后恰好投递一次（C43）；
   已消费事件不会被重新消费（C44）。从同一快照恢复的多个实例后续演化互不影响（C45）。
-- **继续消费未来正式事件**：`restore(visibility_rules=...)` 传入要继续生效的可见性规则（认知快照只存
-  规则 ID 与版本号元数据，不序列化 Python 规则代码）；不传则恢复后只处理消息投递和既有认知。
+- **继续消费未来正式事件与规则版本核对（C71）**：`restore(visibility_rules=..., feedback_rules=...)`
+  传入规则时，若某规则 ID 在快照中有记录且版本不同，默认抛 `CognitionSnapshotError`；只有显式传
+  `allow_rule_change=True` 才放行，并在 `restored.rule_changes` 里记录 `(rule_id, 原版本, 新版本)`，
+  旧观察上的规则版本不被改写。快照只存规则 ID/版本元数据，不存规则代码；规则重投影验证程度如实记录在
+  `restored.restoration_info`（含 `projection_reverified`、`unverified_projection_count` 与 `level`：
+  有同版本规则时完整重投影计数，缺同版本规则时只做可见范围/主张核对并如实标为 `partial-projection-not-rerun`）。
 - **仅有 PR 03 快照、没有认知记录时**：`load_cognition_snapshot` 会明确拒绝非认知快照文件。
   显式入口 `CognitionEngine.from_pr03_snapshot(pr03_snap, replay_past=False)` 默认把游标放到已有账本末尾，
   **不向任何主体补投影过去的事件**（绝不推定全员知道历史），只把内部 `_hist_state` 推进到当前状态；
@@ -221,43 +255,50 @@ JSON，`fingerprint()` 为其 sha256；因此两个客观状态不同但主体�
 - 世界历史分支管理、未决过去实例化、增量快照留到 PR 05；当前认知快照是全量 JSON。
 - 完整使用教程与网页入口尚不存在（本 PR 为后台 Python 模块，无前端）。
 
-## 开发中自行作出的语义决定（供架构审计确认）
+## 语义决定状态（含第一轮审计裁决结果）
 
-1. **命题与否定**：命题为 `(axis, subject, value)` 加 `negate` 标志；轴名不限于 PR 03 三轴。四值
-   `False` 的来源是「明确否定证据」或「排他轴同窗口内另一值的正向证据」，而不是把 `Unknown` 翻成
-   `False`。非排他轴通过 `BeliefPolicy(non_exclusive_axes=...)` 声明。
-2. **时间窗口默认取最大 `fact_time`**：让「当前相信什么」自然指向最新事实时间，同时保留对指定
-   历史 `fact_time` 的查询（如 C20 对 T1 状态的查询）。
-3. **可见性候选集来自规则显式声明**：`at_location` 用规则 `watchers`、`audience` 用规则 `audience`，
-   避免每事件扫描全主体；后台规则不根据客观人物表自动把未声明的人列为观察者。`at_location` 规则
-   若要某人物能目击，需先把他写进该规则的 `watchers`（测试/世界配置负责声明候选观察者）。
-4. **同一主体一事件只产生一条观察**：多规则同时命中按优先级与 `rule_id` 定唯一规则，避免重复加证据。
-5. **事件观察的 `visible_origin`**：取规则的 `label`（未设则为 `observation_type`），`actual_origin`
-   在后台记为 `formal-event:<观察类型>`；视图不显示 PR 03 事件 ID（只在本体的后台溯源表里可查）。
-6. **投递时间与观察 `learned_time`**：取 `deliver_due` / `deliver_delivery` 实际执行投递时的传入时间
-   （默认运行时时钟），因此允许世界时钟未推进时显式按指定时间投递（快照时间一致性按投递记录核对）。
-7. **反馈默认 `record_only`**：`FeedbackRule` 默认只把可见反馈写进观察而不生成事实信念证据，可按需配置。
+1. **排他属性的其他已支持值构成否定证据**（裁决有条件批准，已按裁决调整）：排他性必须显式声明在
+   `BeliefPolicy(exclusive_axes=...)`，默认只有 `custodian` / `holder` / `location`；非排他轴不互否也不受
+   最大事实时间窗口收窄。命题 `False` 来自明确否定证据或排他替代值，绝不把 `Unknown` 转成 `False`。
+2. **默认最大事实时间窗口**（批准 V1）：仅限排他轴默认窗口；事实时间与获知时间始终分开存放。
+3. **`watchers` 显式指定潜在目击者**（批准）：`at_location` 只检查规则声明的 `watchers`，不遍历全主体。
+4. **多规则命中取最高优先级一条观察**（暂时批准 V1 互斥规则语义）：按 `priority` 与 `rule_id` 定唯一规则。
+5. **投递时间领先客观世界时钟**（**否决，已移除**）：现在投递的实际获知时间恒等于当前世界时钟，
+   参数不得越过世界时钟，模块不推进时钟。
+6. **主体视图包含观察及修正摘要**（批准）：观察与修正摘要均不含后台消息 ID、事件 ID 或真实来源性质。
+7. **仅有 PR03 快照时默认不补历史认知**（批准）：`from_pr03_snapshot` 默认游标在账本末尾，只推进历史状态。
+8. **快照恢复后由调用方重新提供规则**（有条件批准，已落实版本核对）：同 `rule_id` 版本不符默认拒绝，
+   显式 `allow_rule_change=True` 才放行并标记变更；未重投影程度在 `restoration_info` 如实声明。
+9. **视图本地编号与后台消息编号**：`MessageView` 只有本地 `msg_id`，彻底去掉 `message_id` 字段；若公文
+   确有可见文书编号由发送方放进 `text` 内容。投递同刻顺序按入队序号而非后台 ID（C60–C61、C72）。
 
 ## 测试、实验与性能证据
 
-- 套件：`simulation/tests/run_cognition_tests.py` 共 **57 项检查**全绿：C01–C52、成对隐藏世界重点实验、
-  PR 03 接口同步失败原子回滚与重试测试、3 道守卫锁（依赖方向、不改客观账本/不写文件、无硬编码）。
-  已在 Python 3.12 与 3.14 上运行通过。
-- 四组实验世界均在测试内用公开 PR 01–PR 03 API 构建：世界 A `C49`、世界 B `C50`、世界 C `C51`、
-  世界 D `C52`；成对隐藏世界实验为独立检查项，同时做负向序列化一致断言与正向报告差异断言（防永远空视图）。
-- **16 处定向变异自证**（M01–M16）全部命中任务书指定的目标测试与字段断言（逐条报告见 PR 描述）；
-  还原全部用反向精确写回，未用 `git checkout`。
+- 套件：`simulation/tests/run_cognition_tests.py` 共 **77 项检查**全绿：C01–C72、成对隐藏世界重点实验、
+  PR 03 接口同步失败原子回滚与重试测试、3 道守卫锁。已在 Python 3.12 与 3.14 上运行通过。
+  C15、C17、C43、C49、C50 及成对隐藏世界实验均已改为**先合法推进客观世界时钟**再投递，不放宽断言。
+- 四组实验世界：世界 A `C49`、世界 B `C50`、世界 C `C51`、世界 D `C52`；成对隐藏世界实验与 C60、C72
+  验证只改后台消息编号/隐藏通信数量时视图、JSON、指纹一致。
+- **变异自证**：原 16 处（M01–M16）适配后全部仍命中目标测试与字段断言，另增针对本轮 P1–P6 修复的
+  定向变异（详见 PR 审计修复报告评论）。还原全用反向精确写回，未用 `git checkout`。
 - 性能实测（`simulation/tests/bench_cognition.py`，Python 3.14.10，Linux x86_64，12 逻辑核，重复 3 次
   取中位数；只报告实测点，不据此宣称严格复杂度保证）：
 
-| 实验 | 实测结果摘要 |
+| 实验 | 实测结果摘要（修复后） |
 |---|---|
-| 背景主体 100 / 1000 / 10000（按需 vs 全量预建） | 按需（只实例化 2 人）：0.09–0.15 ms、只建 2 个实例、峰值内存增量近 0 MB；全量预建各 1 条背景知识：0.020s / 0.199s / 2.257s，峰值内存增量 0.19 / 1.99 / 22.82 MB，建 100 / 1000 / 10000 个实例 |
-| 单主体观察 100 / 1000 / 10000 | 投递耗时 0.006s / 0.053s / 0.577s，峰值内存增量 0.11 / 1.18 / 14.52 MB；缓存视图后信念查询 0.011–0.014 ms/次 |
-| 消息队列 100 / 1000 / 10000（50% 到期） | 投递 50 / 500 / 5000 条耗时 0.010s / 0.094s / 1.137s；投递次数与到期数精确相等（不多投也不少投） |
-| 单事件接收者 1 / 10 / 100 | `sync` 0.508 / 2.760 / 25.075 ms，新建认知实例与访问主体恰为 1 / 10 / 100（10000 未出场主体未被触碰） |
-| 共享 1000 条基础知识（1000 主体） | 共享不可变元组 0.0001s / 0.01 MB；逐人浅拷贝 list 0.0047s / 8.06 MB；逐人 deepcopy 26.36s / 185.20 MB |
-| 认知快照（1000 观察 + 500 pending） | 创建 0.064s，文件加载含完整校验 0.677s，再次恢复 0.065s，体积 2.073 MB，恢复不新投递消息 |
+| 背景主体 100 / 1000 / 10000（按需 vs 全量预建） | 按需（只实例化 2 人）：0.11–0.19 ms、只建 2 个实例、峰值内存增量近 0 MB；全量预建各 1 条背景知识：0.016s / 0.141s / 1.619s，峰值内存增量 0.19 / 2.00 / 22.90 MB |
+| 单主体观察 100 / 1000 / 10000 | 投递耗时 0.006s / 0.051s / 0.562s，峰值内存增量 0.11 / 1.16 / 14.13 MB；缓存视图后信念查询约 0.0065 ms/次 |
+| 消息队列 100 / 1000 / 10000（50% 到期） | 投递 50 / 500 / 5000 条耗时 0.0097s / 0.090s / 0.952s；剩余待投递恰为 50 / 500 / 5000 |
+| 单事件接收者 1 / 10 / 100 | `sync` 0.384 / 1.992 / 19.161 ms，新建认知实例与访问主体恰为 1 / 10 / 100 |
+| 共享 1000 条基础知识（1000 主体） | 共享不可变元组 0.0001s / 0.01 MB；逐人浅拷贝 list 0.0041s / 8.06 MB；逐人 deepcopy 20.34s / 185.20 MB |
+| 认知快照（1000 观察 + 500 pending） | 创建 0.078s，文件加载含完整校验 0.897s，再次恢复 0.078s，体积 2.133 MB |
+| 大量消息恢复（5000 条已投递消息） | 投递 0.262s，快照创建 0.428s，恢复 **0.462s**（预建 `propagation_ref`/回执索引替代逐投递扫描） |
+| 大量信念修正恢复（排他轴连续 2000 次 `correct`） | 快照创建 0.210s，恢复 **0.302s**，当前信念正确收敛为最后值（`populate_verified` 撤旧索引替代嵌套扫描） |
+
+- 性能局部优化与剩余小成本：正式事件 `sync()` 的已消费事件 ID 查重已从列表 `in` 改为 `_consumed_event_set`
+  O(1) 查重（有序列表仍保留供快照前缀核对）；每次 `sync()` 调用开头仍取一次 `execution_records()` 元组快照，
+  批量消费时只取一次，逐条高频单次调用时存在线性复制小成本（如实登记为后续可选优化点）。快照恢复、
+  投递与回执关联、修正撤旧对称检查均已改为一次建索引的线性遍历。
 
 ## 维护地图与文档入口
 

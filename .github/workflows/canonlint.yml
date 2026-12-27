@@ -58,7 +58,7 @@ jobs:
         run: python3 simulation/tests/run_runtime_tests.py
       - name: 受控事件执行（E01–E59 + 四值与原子提交守卫）
         run: python3 simulation/tests/run_execution_tests.py
-      - name: 主体观察与认知隔离（C01–C52 + 成对隐藏世界 + 隔离守卫）
+      - name: 主体观察与认知隔离（C01–C72 + 成对隐藏世界 + 隔离守卫）
         run: python3 simulation/tests/run_cognition_tests.py
       - name: 事件脊柱骨架（2.0 分支：契约自检 + 依赖方向锁 + 迁移对账）
         run: python3 spine/tests/run_tests.py

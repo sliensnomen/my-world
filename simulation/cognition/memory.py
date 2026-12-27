@@ -265,16 +265,16 @@ class Mind:
                     raise ValueError("修正记录引用了不存在的证据")
             if len(set(r.retracted_ev_seqs)) != len(r.retracted_ev_seqs):
                 raise ValueError("修正记录的撤旧证据列表含重复序号")
+        claimed_retract: dict[int, int] = {}
+        for r in rev_list:
+            for es in r.retracted_ev_seqs:
+                if es in claimed_retract:
+                    raise ValueError("同一证据被多条修正记录声明撤旧")
+                claimed_retract[es] = r.seq
         for e in ev_list:
-            if e.retracted_by is not None:
-                if e.retracted_by not in rev_map:
-                    raise ValueError("证据 retracted_by 指向不存在的修正记录")
-                if e.seq not in rev_map[e.retracted_by].retracted_ev_seqs:
-                    raise ValueError("证据撤旧标记与修正记录列表不一致")
-            else:
-                for r in rev_list:
-                    if e.seq in r.retracted_ev_seqs:
-                        raise ValueError("修正记录声明撤旧了某证据但证据未被标记")
+            claimed = claimed_retract.get(e.seq)
+            if e.retracted_by != claimed:
+                raise ValueError("证据 retracted_by 与修正记录撤旧列表不对称或不一致")
 
         rcpt_list = list(receipts)
         if [r.seq for r in rcpt_list] != list(range(1, len(rcpt_list) + 1)):

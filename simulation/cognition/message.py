@@ -2,11 +2,19 @@
 from __future__ import annotations
 
 import heapq
+import json
 from dataclasses import dataclass
 
 from .belief import BeliefClaim, UPDATE_MODES, check_time
 
 DELIVERY_STATUSES = ("pending", "delivered", "failed")
+
+
+def make_delivery_id(message_id: str, receiver: str) -> str:
+    """无歧义的结构化投递身份编码（规范 JSON 二元组，杜绝 `::` 分隔符碰撞）。"""
+    if not isinstance(message_id, str) or not message_id or not isinstance(receiver, str) or not receiver:
+        raise ValueError("message_id 与 receiver 必须是非空字符串")
+    return json.dumps([message_id, receiver], ensure_ascii=False, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -31,6 +39,7 @@ class Message:
     rule_id: str = "directed-message"
     rule_version: int = 1
     update_mode: str | None = None
+    correction_scope: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("message_id", "sender", "visible_origin", "actual_origin",
@@ -49,6 +58,8 @@ class Message:
         check_time(self.fact_time, "Message.fact_time")
         if self.update_mode is not None and self.update_mode not in UPDATE_MODES:
             raise ValueError(f"Message.update_mode 非法：{self.update_mode!r}")
+        if self.correction_scope is not None and self.correction_scope not in ("value", "axis_subject"):
+            raise ValueError(f"Message.correction_scope 非法：{self.correction_scope!r}")
         if isinstance(self.rule_version, bool) or not isinstance(self.rule_version, int) \
                 or self.rule_version < 1:
             raise ValueError("Message.rule_version 必须是正整数")
@@ -65,7 +76,7 @@ class Message:
             "fact_time": self.fact_time, "claims": [c.to_dict() for c in self.claims],
             "text": self.text, "observation_type": self.observation_type,
             "rule_id": self.rule_id, "rule_version": self.rule_version,
-            "update_mode": self.update_mode,
+            "update_mode": self.update_mode, "correction_scope": self.correction_scope,
         }
 
     @classmethod
@@ -86,7 +97,7 @@ class Message:
             claims=tuple(BeliefClaim.from_dict(c) for c in data["claims"]),
             text=data["text"], observation_type=data["observation_type"],
             rule_id=data["rule_id"], rule_version=data["rule_version"],
-            update_mode=data["update_mode"],
+            update_mode=data["update_mode"], correction_scope=data.get("correction_scope"),
         )
 
 
@@ -110,6 +121,8 @@ class Delivery:
         check_time(self.deliver_at, "Delivery.deliver_at")
         if self.deliver_at is None:
             raise ValueError("Delivery.deliver_at 不能为 None")
+        if self.delivery_id != make_delivery_id(self.message_id, self.receiver):
+            raise ValueError("delivery_id 与 (message_id, receiver) 的结构化编码不一致")
         if self.status not in DELIVERY_STATUSES:
             raise ValueError(f"未知投递状态：{self.status!r}")
         check_time(self.delivered_at, "Delivery.delivered_at")
@@ -141,27 +154,57 @@ class Delivery:
 
 
 class PendingQueue:
-    """待投递最小堆：只按到期时间弹出，不遍历全部消息或全部主体。"""
+    """待投递最小堆：按 `(deliver_at, 入队序号)` 排序（同刻顺序不受后台消息/投递 ID 影响）。
+
+    peek 只窥视不移除；只有投递成功（ack）或明确失败/撤销（discard）才移出 `_pending_ids`，
+    堆内陈旧项在后续 peek 时惰性清理。引擎内部异常不会导致消息失去投递资格。
+    """
 
     def __init__(self):
         self._heap: list[tuple] = []
         self._pending_ids: set[str] = set()
+        self._enqueue_counter = 0
 
     def push(self, delivery: Delivery) -> None:
         if delivery.status != "pending":
             raise ValueError("只能把 pending 投递放入待投递队列")
-        if delivery.delivery_id not in self._pending_ids:
-            self._pending_ids.add(delivery.delivery_id)
-            heapq.heappush(self._heap, (delivery.deliver_at, delivery.delivery_id))
+        if delivery.delivery_id in self._pending_ids:
+            return
+        self._pending_ids.add(delivery.delivery_id)
+        self._enqueue_counter += 1
+        heapq.heappush(self._heap, (delivery.deliver_at, self._enqueue_counter, delivery.delivery_id))
 
-    def pop_due(self, now) -> list[str]:
-        out: list[str] = []
-        while self._heap and self._heap[0][0] <= now:
-            _, did = heapq.heappop(self._heap)
-            if did in self._pending_ids:
-                self._pending_ids.discard(did)
-                out.append(did)
-        return out
+    def peek_due(self, now, skip=frozenset()):
+        stashed = []
+        found = None
+        try:
+            while self._heap:
+                at, _seq, did = self._heap[0]
+                if did not in self._pending_ids:
+                    heapq.heappop(self._heap)
+                    continue
+                if at > now:
+                    break
+                if did in skip:
+                    stashed.append(heapq.heappop(self._heap))
+                    continue
+                found = did
+                break
+        finally:
+            for item in stashed:
+                heapq.heappush(self._heap, item)
+        return found
+
+    def reschedule(self, delivery_id: str, new_deliver_at) -> None:
+        if delivery_id not in self._pending_ids:
+            raise ValueError("只能重排仍在待投递集合中的投递")
+        updated = [(new_deliver_at if did == delivery_id else at, seq, did)
+                   for at, seq, did in self._heap if did in self._pending_ids]
+        self._heap = updated
+        heapq.heapify(self._heap)
+
+    def ack(self, delivery_id: str) -> None:
+        self._pending_ids.discard(delivery_id)
 
     def discard(self, delivery_id: str) -> None:
         self._pending_ids.discard(delivery_id)
@@ -173,4 +216,4 @@ class PendingQueue:
         return len(self._pending_ids)
 
 
-__all__ = ["Message", "Delivery", "PendingQueue", "DELIVERY_STATUSES"]
+__all__ = ["Message", "Delivery", "PendingQueue", "DELIVERY_STATUSES", "make_delivery_id"]

@@ -38,6 +38,7 @@ class ObservationRecord:
     source_event_id: str | None = None
     source_event_digest: str | None = None
     propagation_ref: str | None = None
+    correction_scope: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.seq, bool) or not isinstance(self.seq, int) or self.seq < 1:
@@ -51,6 +52,8 @@ class ObservationRecord:
             raise ValueError(f"未知观察类型：{self.observation_type!r}")
         if self.update_mode not in UPDATE_MODES:
             raise ValueError(f"未知观察更新模式：{self.update_mode!r}")
+        if self.correction_scope is not None and self.correction_scope not in ("value", "axis_subject"):
+            raise ValueError(f"ObservationRecord.correction_scope 非法：{self.correction_scope!r}")
         check_time(self.learned_time, "ObservationRecord.learned_time")
         check_time(self.fact_time, "ObservationRecord.fact_time")
         if isinstance(self.rule_version, bool) or not isinstance(self.rule_version, int) \
@@ -89,6 +92,7 @@ class ObservationRecord:
             "source_event_id": self.source_event_id,
             "source_event_digest": self.source_event_digest,
             "propagation_ref": self.propagation_ref,
+            "correction_scope": self.correction_scope,
         }
 
     @classmethod
@@ -115,6 +119,7 @@ class ObservationRecord:
             source_event_id=data["source_event_id"],
             source_event_digest=data["source_event_digest"],
             propagation_ref=data["propagation_ref"],
+            correction_scope=data.get("correction_scope"),
         )
 
 

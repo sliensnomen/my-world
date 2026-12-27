@@ -151,19 +151,24 @@ class EvidenceItem:
 
 @dataclass(frozen=True)
 class BeliefPolicy:
-    """显式信念更新策略（可配置、带版本，不内置“最新/权威永远对”）。"""
+    """显式信念更新策略（可配置、带版本）。
 
-    non_exclusive_axes: tuple[str, ...] = ()
+    排他性必须**显式声明**在 `exclusive_axes` 中：默认只包含 PR 01 的单值轴
+    `custodian` / `holder` / `location`，未声明的轴（职业、技能、身份、标签等天然多值轴）
+    一律按非排他处理，避免把多值属性误当排他。
+    """
+
+    exclusive_axes: tuple[str, ...] = ("custodian", "holder", "location")
     default_event_mode: str = "accept"
     default_message_mode: str = "accept"
     retract_not_newer_fact_time: bool = True
     version: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "non_exclusive_axes", tuple(self.non_exclusive_axes))
-        for axis in self.non_exclusive_axes:
+        object.__setattr__(self, "exclusive_axes", tuple(dict.fromkeys(self.exclusive_axes)))
+        for axis in self.exclusive_axes:
             if not isinstance(axis, str) or not axis:
-                raise ValueError("non_exclusive_axes 必须是非空字符串元组")
+                raise ValueError("exclusive_axes 必须是非空字符串元组")
         if self.default_event_mode not in UPDATE_MODES \
                 or self.default_message_mode not in UPDATE_MODES:
             raise ValueError("默认更新模式非法")
@@ -173,10 +178,10 @@ class BeliefPolicy:
             raise ValueError("BeliefPolicy.version 必须是正整数")
 
     def is_exclusive(self, axis: str) -> bool:
-        return axis not in self.non_exclusive_axes
+        return axis in self.exclusive_axes
 
     def to_dict(self) -> dict:
-        return {"non_exclusive_axes": list(self.non_exclusive_axes),
+        return {"exclusive_axes": list(self.exclusive_axes),
                 "default_event_mode": self.default_event_mode,
                 "default_message_mode": self.default_message_mode,
                 "retract_not_newer_fact_time": self.retract_not_newer_fact_time,
@@ -186,18 +191,20 @@ class BeliefPolicy:
     def from_dict(cls, data) -> "BeliefPolicy":
         if not isinstance(data, dict):
             raise ValueError("BeliefPolicy 必须是对象")
-        return cls(tuple(data["non_exclusive_axes"]), data["default_event_mode"],
+        return cls(tuple(data["exclusive_axes"]), data["default_event_mode"],
                    data["default_message_mode"], data["retract_not_newer_fact_time"],
                    data["version"])
 
 
-def window_items(items, fact_time=None) -> tuple:
-    """按事实时间窗口过滤证据（`fact_time=None` 取当前最大事实时间窗口）。"""
+def window_items(items, fact_time=None, *, exclusive: bool = True) -> tuple:
+    """按事实时间窗口过滤证据：排他轴默认取最大事实时间窗口；非排他轴保留全部活跃证据。"""
     if not items:
         return ()
     if fact_time is not None:
         check_time(fact_time, "fact_time")
         return tuple(it for it in items if it.fact_time == fact_time)
+    if not exclusive:
+        return tuple(items)
     max_key = max(ft_sort_key(it.fact_time) for it in items)
     return tuple(it for it in items if ft_sort_key(it.fact_time) == max_key)
 
@@ -205,7 +212,8 @@ def window_items(items, fact_time=None) -> tuple:
 def evaluate_proposition(items, value: str, policy: BeliefPolicy, *, fact_time=None,
                          exclusive_override=None):
     """返回 `(Status, sup_items, neg_items, candidates)`。items 为某 `(axis, subject)` 的全部证据。"""
-    win = window_items(items, fact_time)
+    is_excl = policy.is_exclusive(items[0].axis) if items else True
+    win = window_items(items, fact_time, exclusive=is_excl)
     sup = tuple(it for it in win if it.support and it.value == value)
     neg = tuple(it for it in win if not it.support and it.value == value)
     is_excl = (policy.is_exclusive(items[0].axis) if items else True) \

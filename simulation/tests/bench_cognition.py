@@ -161,7 +161,7 @@ def bench_single_subject_obs():
             t_enqueue = time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            eng.deliver_due(5)
+            eng.deliver_due()
             t_deliver = time.perf_counter() - t0
             # 另起一个干净引擎开 tracemalloc 专测投递阶段内存峰值
             rt_m = make_runtime(10)
@@ -172,7 +172,7 @@ def bench_single_subject_obs():
                                    deliver_at=5, sent_time=5)
             tracemalloc.start()
             m_start = tracemalloc.get_traced_memory()[0]
-            eng_m.deliver_due(5)
+            eng_m.deliver_due()
             cur, peak_raw = tracemalloc.get_traced_memory()
             tracemalloc.stop()
             peak = peak_raw - m_start
@@ -209,7 +209,7 @@ def bench_message_queue():
             t_send = time.perf_counter() - t0
             tracemalloc.start()
             t0 = time.perf_counter()
-            n_del = eng.deliver_due(5)  # 只到期 50%
+            n_del = eng.deliver_due()  # 只到期 50%
             t_due = time.perf_counter() - t0
             cur, peak = tracemalloc.get_traced_memory()
             tracemalloc.stop()
@@ -217,7 +217,7 @@ def bench_message_queue():
         print(f"  队列 {n_q:>5}：入队 {median3([r[0] for r in rows]):.4f}s，"
               f"deliver_due(半量到期) {median3([r[1] for r in rows]):.4f}s，"
               f"投递阶段峰值内存增量 {median3([r[2] for r in rows]) / 1e6:.2f} MB，"
-              f"本次投递 {rows[0][3]} 条（预期 {n_q // 2}），剩余待投递 {rows[0][3] and n_q - rows[0][3]}，"
+              f"本次投递 {rows[0][3]} 条（预期 {n_q // 2}），剩余待投递 {n_q - rows[0][3]}，"
               f"访问接收者主体 ≤ 200")
 
 

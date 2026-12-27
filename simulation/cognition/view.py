@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -21,19 +22,27 @@ _FORBIDDEN_JSON_KEYS = frozenset({
 
 
 class _FrozenMap(Mapping):
-    """内部只读索引（拷贝构造，拒绝一切写操作）。"""
+    """内部只读索引：底层只保存不可变元组（无 dict/list/set 可变容器），属性不可重赋值。"""
 
     def __init__(self, data):
-        object.__setattr__(self, "_data", dict(data))
+        items = sorted(dict(data).items(), key=lambda kv: kv[0])
+        object.__setattr__(self, "_pairs", tuple((k, v) for k, v in items))
+        object.__setattr__(self, "_keys", tuple(k for k, _ in self._pairs))
+
+    def __setattr__(self, name, value):
+        raise AttributeError("只读视图索引属性不可修改")
 
     def __getitem__(self, key):
-        return self._data[key]
+        i = bisect_left(self._keys, key)
+        if i < len(self._keys) and self._keys[i] == key:
+            return self._pairs[i][1]
+        raise KeyError(key)
 
     def __iter__(self):
-        return iter(self._data)
+        return iter(self._keys)
 
     def __len__(self):
-        return len(self._data)
+        return len(self._keys)
 
     def __setitem__(self, key, value):
         raise TypeError("只读视图索引不可修改")
@@ -66,11 +75,13 @@ def _ft_key(ft):
     return (ft is not None, ft if ft is not None else 0)
 
 
-def _window(items, fact_time):
+def _window(items, fact_time, exclusive=True):
     if not items:
         return ()
     if fact_time is not None:
         return tuple(e for e in items if e.fact_time == fact_time)
+    if not exclusive:
+        return tuple(items)
     k = max(_ft_key(e.fact_time) for e in items)
     return tuple(e for e in items if _ft_key(e.fact_time) == k)
 
@@ -171,10 +182,12 @@ class ObservationView:
 
 @dataclass(frozen=True)
 class MessageView:
-    """主体已收到的消息回执视图（绝不包含待送达或失败消息）。"""
+    """主体已收到的消息回执视图（只含本地 msg_id，不含后台原始 message_id，不含待送达消息）。
+
+    若某公文确有接收者可见的文书编号，应由消息发送方放进 `text` 等可见内容中。
+    """
 
     msg_id: str
-    message_id: str
     claimed_sender: str | None
     sent_time: float | int
     received_time: float | int
@@ -187,15 +200,15 @@ class MessageView:
 
     def to_dict(self) -> dict:
         return {
-            "msg_id": self.msg_id, "message_id": self.message_id,
-            "claimed_sender": self.claimed_sender, "sent_time": self.sent_time,
-            "received_time": self.received_time, "origin_label": self.origin_label,
+            "msg_id": self.msg_id, "claimed_sender": self.claimed_sender,
+            "sent_time": self.sent_time, "received_time": self.received_time,
+            "origin_label": self.origin_label,
             "content": [[k, _jsonable(v)] for k, v in self.content],
         }
 
     @classmethod
     def from_dict(cls, d) -> "MessageView":
-        return cls(d["msg_id"], d["message_id"], d["claimed_sender"], d["sent_time"],
+        return cls(d["msg_id"], d["claimed_sender"], d["sent_time"],
                    d["received_time"], d["origin_label"],
                    tuple((k, v) for k, v in d["content"]))
 
@@ -253,7 +266,7 @@ class SubjectView:
     subject_id: str
     local_version: int
     perceived_time: float | int | None
-    non_exclusive_axes: tuple[str, ...]
+    exclusive_axes: tuple[str, ...]
     known_referents: tuple[ReferentView, ...]
     beliefs: tuple[BeliefGroup, ...]
     observations: tuple[ObservationView, ...]
@@ -263,7 +276,7 @@ class SubjectView:
     _ref_map: _FrozenMap = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "non_exclusive_axes", tuple(sorted(self.non_exclusive_axes)))
+        object.__setattr__(self, "exclusive_axes", tuple(sorted(set(self.exclusive_axes))))
         object.__setattr__(self, "known_referents",
                          tuple(sorted(self.known_referents, key=lambda r: r.ref_id)))
         object.__setattr__(self, "beliefs",
@@ -274,10 +287,10 @@ class SubjectView:
                          _FrozenMap({r.ref_id: r for r in self.known_referents}))
 
     def _is_exclusive(self, axis: str) -> bool:
-        return axis not in self.non_exclusive_axes
+        return axis in self.exclusive_axes
 
     def _eval(self, group_items, axis: str, value: str, fact_time=None):
-        win = _window(group_items, fact_time)
+        win = _window(group_items, fact_time, exclusive=self._is_exclusive(axis))
         sup = tuple(e for e in win if e.support and e.value == value)
         neg = tuple(e for e in win if not e.support and e.value == value)
         if self._is_exclusive(axis):
@@ -306,7 +319,7 @@ class SubjectView:
         group = self._belief_map.get((axis, subject))
         if group is None:
             return None
-        win = _window(group.evidence, None)
+        win = _window(group.evidence, None, exclusive=self._is_exclusive(axis))
         true_vals = tuple(
             v for v in sorted({e.value for e in win if e.support})
             if self._eval(win, axis, v, None)[0] is Status.TRUE
@@ -338,7 +351,7 @@ class SubjectView:
             "subject_id": self.subject_id,
             "local_version": self.local_version,
             "perceived_time": self.perceived_time,
-            "non_exclusive_axes": list(self.non_exclusive_axes),
+            "exclusive_axes": list(self.exclusive_axes),
             "known_referents": [r.to_dict() for r in self.known_referents],
             "beliefs": [b.to_dict() for b in self.beliefs],
             "observations": [o.to_dict() for o in self.observations],
@@ -353,7 +366,7 @@ class SubjectView:
         return cls(
             subject_id=data["subject_id"], local_version=data["local_version"],
             perceived_time=data["perceived_time"],
-            non_exclusive_axes=tuple(data["non_exclusive_axes"]),
+            exclusive_axes=tuple(data["exclusive_axes"]),
             known_referents=tuple(ReferentView.from_dict(r) for r in data["known_referents"]),
             beliefs=tuple(BeliefGroup.from_dict(b) for b in data["beliefs"]),
             observations=tuple(ObservationView.from_dict(o) for o in data["observations"]),
