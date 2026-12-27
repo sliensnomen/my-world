@@ -11,3 +11,7 @@ class ProposalError(ExecutionError):
 
 class RuleError(ExecutionError):
     """事件规则未注册、重复注册或声明不合法。"""
+
+
+class RuleExecutionFault(ExecutionError):
+    """规则实现内部抛出的异常（属模拟器/规则侧错误，不写入世界历史）。"""

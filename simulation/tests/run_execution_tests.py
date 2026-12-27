@@ -21,6 +21,8 @@ from simulation.runtime import (ClockError, DeltaError, IdentityError,  # noqa: 
                                 RuntimeId, SnapshotError, SnapshotId, StateDelta,
                                 create_runtime, create_runtime_from_snapshot)
 from simulation.runtime.testsupport import test_delta  # noqa: E402
+from simulation.runtime.deltas import EXECUTOR_WRITE_TOKEN  # noqa: E402
+from simulation.execution import EffectiveWorld, EventId  # noqa: E402
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -196,7 +198,8 @@ def check_four_value_verdict_mapping():
 
 
 def check_effective_world_queries():
-    from simulation.execution.effective import EffectiveWorld
+    from simulation.execution import EffectiveWorld, EventProposal, ExecutionEngine
+    from simulation.execution.custody import CustodyTransferRule
 
     with tempfile.TemporaryDirectory() as tmp:
         root = make_world(Path(tmp), {
@@ -212,6 +215,8 @@ def check_effective_world_queries():
                                 to=("other",), object=("lamp2",)),
             "ev-c3": event_card("ev-c3", "custody", when_sort=2.0, by=("other",),
                                 to=("keeper",), object=("lamp2",)),
+            "ev-mk": event_card("ev-mk", "move", when_sort=1.0, object=("keeper",), to=("harbor",)),
+            "ev-mo": event_card("ev-mo", "move", when_sort=1.0, object=("other",), to=("harbor",)),
             "ev-move": event_card("ev-move", "move", when_sort=1.0,
                                   object=("lamp",), to=("harbor",)),
             "ev-destroy": event_card("ev-destroy", "destroy", when_sort=1.0, object=("dead",)),
@@ -219,15 +224,20 @@ def check_effective_world_queries():
                                    object=("ghost",)),
         })
         runtime = create_runtime(load_world_state(root))
+        runtime.advance_clock(5.0)
         world = EffectiveWorld(runtime)
         eff = world.effective("custodian", "lamp")
         assert eff.value == "keeper" and eff.source == "base"
         assert eff.value is not None and not eff.base_undecided
         assert world.effective("location", "lamp").value == "harbor"
 
-        # 运行期事件覆盖优先于基础值
-        runtime.commit_all((
-            StateDelta("lamp", "custodian", "other", "executor", "事件", None, "ev-run"),))
+        # 运行期事件覆盖优先于基础值（通过执行器受控产生）
+        engine = ExecutionEngine(runtime, rules=[CustodyTransferRule()])
+        prop = EventProposal(event_id="ev-run", event_type="custody_transfer", actor="keeper",
+                             participants=(("receiver", "other"),), objects=("lamp",),
+                             at=5.0, location="harbor", origin="test")
+        res = engine.execute(prop, runtime)
+        assert res.status == "Committed", res.reasons
         eff2 = EffectiveWorld(runtime).effective("custodian", "lamp")
         assert eff2.value == "other" and eff2.source == "event" and eff2.event_id == "ev-run"
 
@@ -237,17 +247,15 @@ def check_effective_world_queries():
         assert loc_eff.value == "harbor" and loc_eff.source == "base"
 
         # 基础冲突不被掩盖
-        conflict_world = EffectiveWorld(runtime)
-        c = conflict_world.effective("custodian", "lamp2")
+        c = EffectiveWorld(runtime).effective("custodian", "lamp2")
         assert c.value is None and c.base_undecided and c.base_status is Status.BOTH
 
         # 存在性映射
         assert world.existence_of("lamp")[0] is Status.TRUE
         assert world.existence_of("dead")[0] is Status.FALSE
         assert world.existence_of("ghost")[0] is Status.UNKNOWN
-        assert world.existence_of("lamp2")[0] is Status.TRUE  # 有实体卡，未终结
+        assert world.existence_of("lamp2")[0] is Status.TRUE
 
-# ---- 2. 规则声明与内置规则 -----------------------------------------------
 
 def harbor_world_files():
     return {
@@ -382,11 +390,11 @@ def check_relocation_rule_preconditions():
     assert non_strict.write_axes == ("location",)
 
 
-def _engine():
+def _engine(rt):
     from simulation.execution.custody import CustodyTransferRule
     from simulation.execution.executor import ExecutionEngine
     from simulation.execution.relocation import RelocationRule
-    return ExecutionEngine(rules=[
+    return ExecutionEngine(rt, rules=[
         CustodyTransferRule(),
         RelocationRule(edges=(("matou", "cangku"),)),
     ])
@@ -397,7 +405,7 @@ def check_executor_flow_and_read_only_validate():
 
     with tempfile.TemporaryDirectory() as tmp:
         runtime = make_harbor(Path(tmp))
-        engine = _engine()
+        engine = _engine(runtime)
         prop = custody_proposal()
 
         v1 = engine.validate(prop, runtime)
@@ -425,7 +433,7 @@ def check_executor_stale_duplicates_and_bounds():
 
     with tempfile.TemporaryDirectory() as tmp:
         runtime = make_harbor(Path(tmp))
-        engine = _engine()
+        engine = _engine(runtime)
         stale = engine.validate(custody_proposal(event_id="ev-a", receiver="wangwu"), runtime)
         assert stale.verdict == "valid"
         # 先交给张三，再提交旧的「交给王五」验证结果 → 不得按旧验证提交
@@ -469,7 +477,7 @@ def check_executor_stale_duplicates_and_bounds():
 
     with tempfile.TemporaryDirectory() as tmp:
         runtime = make_harbor(Path(tmp))
-        engine = ExecutionEngine(rules=[GreedyRule()])
+        engine = ExecutionEngine(runtime, rules=[GreedyRule()])
         result = engine.execute(custody_proposal(), runtime)
         assert result.status == "Rejected", result.status
         eff = EffectiveWorld(runtime)
@@ -487,7 +495,7 @@ def check_execution_snapshot_save_restore_and_replay():
 
     with tempfile.TemporaryDirectory() as tmp:
         runtime = make_harbor(Path(tmp))
-        engine = _engine()
+        engine = _engine(runtime)
         a = engine.execute(custody_proposal(event_id="ev-a", receiver="wangwu"), runtime)
         b = engine.execute(custody_proposal(event_id="ev-b", actor="wangwu", receiver="zhangsan"), runtime)
         assert a.status == "Committed" and b.status == "Committed"
@@ -495,9 +503,9 @@ def check_execution_snapshot_save_restore_and_replay():
         snap = ExecutionSnapshot.capture(runtime, engine.ledger, created_at="2026-01-01T00:00:00Z")
         path = Path(tmp) / "store" / "exec.json"
         save_execution_snapshot(snap, path)
-        restored_engine = _engine()
-        loaded = load_execution_snapshot(path, engine=restored_engine)
+        loaded = load_execution_snapshot(path)
         restored = loaded.restore()
+        restored_engine = _engine(restored)
         eff = EffectiveWorld(restored)
         assert eff.effective("custodian", "tongdeng").value == "zhangsan"
         assert restored.clock().now == runtime.clock().now == 5.0
@@ -516,9 +524,9 @@ def check_execution_snapshot_save_restore_and_replay():
         assert EffectiveWorld(replayed).effective("holder", "tongdeng").value == "licheng"
 
         # E30 预备：从同一快照恢复两个实例 → 原快照不变、两个未来彼此独立
-        e1, e2 = _engine(), _engine()
-        r1 = loaded.restore(engine=e1)
-        r2 = loaded.restore(engine=e2)
+        r1 = loaded.restore()
+        r2 = loaded.restore()
+        e1, e2 = _engine(r1), _engine(r2)
         e1.execute(custody_proposal(event_id="ev-c", actor="zhangsan", receiver="wangwu"), r1)
         assert EffectiveWorld(r1).effective("custodian", "tongdeng").value == "wangwu"
         assert EffectiveWorld(r2).effective("custodian", "tongdeng").value == "zhangsan"
@@ -532,7 +540,7 @@ def check_execution_snapshot_rejects_v1_and_bad_history():
 
     with tempfile.TemporaryDirectory() as tmp:
         runtime = make_harbor(Path(tmp))
-        engine = _engine()
+        engine = _engine(runtime)
         engine.execute(custody_proposal(), runtime)
         snap = ExecutionSnapshot.capture(runtime, engine.ledger, created_at="2026-01-01T00:00:00Z")
         path = Path(tmp) / "good.json"
@@ -588,7 +596,7 @@ def _reloc_prop(eid, mover="licheng", to="cangku", from_="matou", at=5.0):
 def check_e01():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        res = _engine().execute(custody_proposal(), rt)
+        res = _engine(rt).execute(custody_proposal(), rt)
         assert res.status == "Committed"
         from simulation.execution import EffectiveWorld
         assert EffectiveWorld(rt).effective("custodian", "tongdeng").value == "wangwu"
@@ -597,7 +605,7 @@ def check_e01():
 def check_e02():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        res = _engine().execute(custody_proposal(actor="wangwu", receiver="zhangsan"), rt)
+        res = _engine(rt).execute(custody_proposal(actor="wangwu", receiver="zhangsan"), rt)
         assert res.status == "Rejected"
         from simulation.execution import EffectiveWorld
         assert EffectiveWorld(rt).effective("custodian", "tongdeng").value == "licheng"
@@ -608,7 +616,7 @@ def check_e03():
     del files["ev-custody"]  # 没有保管流水：保管关系未知
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), files)
-        res = _engine().execute(custody_proposal(), rt)
+        res = _engine(rt).execute(custody_proposal(), rt)
         assert res.status == "Unresolved", (res.status, res.reasons)
         from simulation.execution import EffectiveWorld
         assert EffectiveWorld(rt).effective("custodian", "tongdeng").value is None
@@ -623,7 +631,7 @@ def check_e04():
                                 by=("licheng",), to=("wangwu",), object=("tongdeng",))
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), files)
-        res = _engine().execute(custody_proposal(), rt)
+        res = _engine(rt).execute(custody_proposal(), rt)
         assert res.status == "Conflict", (res.status, res.reasons)
         by_name = {c.name: c.status for c in res.validation.conditions}
         assert by_name["deliverer_is_custodian"] is Status.BOTH
@@ -634,7 +642,7 @@ def check_e05():
     files["ev-destroy"] = event_card("ev-destroy", "destroy", when_sort=2.0, object=("tongdeng",))
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), files)
-        res = _engine().execute(custody_proposal(), rt)
+        res = _engine(rt).execute(custody_proposal(), rt)
         assert res.status == "Rejected", (res.status, res.reasons)
         by_name = {c.name: c.status for c in res.validation.conditions}
         assert by_name["item_exists"] is Status.FALSE
@@ -647,7 +655,7 @@ def check_e06():
                                    by=("ghost",), object=("tongdeng",))
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), files)
-        res = _engine().execute(custody_proposal(receiver="ghost"), rt)
+        res = _engine(rt).execute(custody_proposal(receiver="ghost"), rt)
         assert res.status == "Unresolved", (res.status, res.reasons)
         by_name = {c.name: c.status for c in res.validation.conditions}
         assert by_name["receiver_exists"] is Status.UNKNOWN
@@ -656,7 +664,7 @@ def check_e06():
 def check_e07():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        res = _engine().execute(_reloc_prop("ev-r1"), rt)
+        res = _engine(rt).execute(_reloc_prop("ev-r1"), rt)
         assert res.status == "Committed", res.reasons
         from simulation.execution import EffectiveWorld
         assert EffectiveWorld(rt).effective("location", "licheng").value == "cangku"
@@ -675,12 +683,12 @@ def check_e08():
 
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), files)
-        loose = ExecutionEngine(rules=[RelocationRule(edges=(("matou", "cangku"),))])
+        loose = ExecutionEngine(rt, rules=[RelocationRule(edges=(("matou", "cangku"),))])
         r1 = loose.execute(prop_to_far("ev-f1"), rt)
         assert r1.status == "Unresolved", (r1.status, r1.reasons)
 
-        strict = ExecutionEngine(rules=[RelocationRule(edges=(("matou", "cangku"),),
-                                                      strict_edges=True)])
+        strict = ExecutionEngine(rt, rules=[RelocationRule(edges=(("matou", "cangku"),),
+                                                          strict_edges=True)])
         r2 = strict.execute(prop_to_far("ev-f2"), rt)
         assert r2.status == "Rejected", (r2.status, r2.reasons)
         assert EffectiveWorld(rt).effective("location", "licheng").value == "matou"
@@ -693,7 +701,7 @@ def check_e09():
         before = rt.overrides()
         prop = EventProposal(event_id="ev-x9", event_type="fly_to_moon", actor="licheng",
                              at=5.0, origin="test")
-        res = _engine().execute(prop, rt)
+        res = _engine(rt).execute(prop, rt)
         assert res.status == "Rejected"
         assert rt.overrides() == before
 
@@ -712,7 +720,7 @@ def check_e10():
 
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        res = ExecutionEngine(rules=[Overwrite()]).execute(custody_proposal(), rt)
+        res = ExecutionEngine(rt, rules=[Overwrite()]).execute(custody_proposal(), rt)
         assert res.status == "Rejected"
         eff = EffectiveWorld(rt)
         assert eff.effective("custodian", "tongdeng").value == "licheng"
@@ -722,7 +730,7 @@ def check_e10():
 def check_e11():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         a = engine.execute(custody_proposal(event_id="e1", receiver="wangwu"), rt)
         b = engine.execute(custody_proposal(event_id="e2", actor="wangwu", receiver="zhangsan"), rt)
         assert a.status == b.status == "Committed"
@@ -733,7 +741,7 @@ def check_e11():
 def check_e12():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         assert engine.execute(custody_proposal(event_id="e1", receiver="wangwu"), rt).status == "Committed"
         again = engine.execute(custody_proposal(event_id="e2", actor="licheng", receiver="zhangsan"), rt)
         assert again.status == "Rejected"
@@ -744,7 +752,7 @@ def check_e12():
 def check_e13():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         snap_before = rt.snapshot(snapshot_id="s0", created_at="2026-01-01T00:00:00Z").content_fingerprint
         for _ in range(3):
             v = engine.validate(custody_proposal(), rt)
@@ -758,7 +766,7 @@ def check_e13():
 def check_e14():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         stale = engine.validate(custody_proposal(event_id="e-old", receiver="wangwu"), rt)
         engine.execute(custody_proposal(event_id="e-new", receiver="zhangsan"), rt)
         res = engine.execute(custody_proposal(event_id="e-old", receiver="wangwu"), rt, expected=stale)
@@ -786,7 +794,7 @@ def check_e15():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
         before_holder = EffectiveWorld(rt).effective("holder", "tongdeng").value
-        res = ExecutionEngine(rules=[MultiFail()]).execute(custody_proposal(), rt)
+        res = ExecutionEngine(rt, rules=[MultiFail()]).execute(custody_proposal(), rt)
         assert res.status in ("Rejected", "Error"), res.status
         eff = EffectiveWorld(rt)
         assert eff.effective("custodian", "tongdeng").value == "licheng"
@@ -798,7 +806,7 @@ def check_e15():
 def check_e16():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         prop = custody_proposal()
         assert engine.execute(prop, rt).status == "Committed"
         before_ver = rt.state_version
@@ -810,7 +818,7 @@ def check_e16():
 def check_e17():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         engine.execute(custody_proposal(event_id="same", receiver="wangwu"), rt)
         res = engine.execute(custody_proposal(event_id="same", receiver="zhangsan"), rt)
         assert res.status == "Rejected"
@@ -829,7 +837,7 @@ def check_e18():
         a, b = create_runtime(base), create_runtime(base)
         a.advance_clock(5.0)
         b.advance_clock(5.0)
-        ea, eb = _engine(), _engine()
+        ea, eb = _engine(a), _engine(b)
         assert ea.execute(custody_proposal(event_id="a", receiver="wangwu"), a).status == "Committed"
         assert eb.execute(_reloc_prop("b"), b).status == "Committed"
         assert EffectiveWorld(a).effective("location", "licheng").value == "matou"
@@ -842,7 +850,7 @@ def check_e19():
         before_files = {p.relative_to(world).as_posix(): p.read_bytes()
                         for p in sorted(world.rglob("*.md"))}
         before_state = load_world_state(world).to_dict()
-        assert _engine().execute(custody_proposal(), rt).status == "Committed"
+        assert _engine(rt).execute(custody_proposal(), rt).status == "Committed"
         after_files = {p.relative_to(world).as_posix(): p.read_bytes()
                        for p in sorted(world.rglob("*.md"))}
         assert before_files == after_files
@@ -857,7 +865,7 @@ def check_e20():
         holder_before = before.effective("holder", "tongdeng").value
         loc_before = before.effective("location", "tongdeng").value
         assert holder_before == "licheng" and loc_before == "matou"
-        _engine().execute(custody_proposal(), rt)
+        _engine(rt).execute(custody_proposal(), rt)
         after = EffectiveWorld(rt)
         assert after.effective("holder", "tongdeng").value == holder_before
         assert after.effective("location", "tongdeng").value == loc_before
@@ -867,7 +875,7 @@ def check_e20():
 def check_e21():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files(), now=10.0)
-        res = _engine().execute(custody_proposal(at=4.0), rt)
+        res = _engine(rt).execute(custody_proposal(at=4.0), rt)
         assert res.status == "Rejected"
         assert rt.clock().now == 10.0 and rt.overrides() == ()
 
@@ -875,7 +883,7 @@ def check_e21():
 def check_e22():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files(), now=5.0)
-        res = _engine().execute(custody_proposal(at=9.0), rt)
+        res = _engine(rt).execute(custody_proposal(at=9.0), rt)
         assert res.status == "Rejected" and rt.overrides() == () and rt.clock().now == 5.0
 
 
@@ -887,7 +895,7 @@ def check_e23():
     files["ev-m5"] = event_card("ev-m5", "move", when_sort=1.0, object=("tongdeng2",), to=("matou",))
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), files)
-        engine = _engine()
+        engine = _engine(rt)
         a = engine.execute(custody_proposal(event_id="same-t1", receiver="wangwu", obj="tongdeng"), rt)
         b = engine.execute(custody_proposal(event_id="same-t2", receiver="zhangsan", obj="tongdeng2"), rt)
         assert a.status == b.status == "Committed"
@@ -901,14 +909,14 @@ def check_e24():
     from simulation.execution import EffectiveWorld
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         a = engine.execute(custody_proposal(event_id="race-a", receiver="wangwu"), rt)
         b = engine.execute(custody_proposal(event_id="race-b", receiver="zhangsan"), rt)
         assert a.status == "Committed" and b.status == "Rejected"
         assert EffectiveWorld(rt).effective("custodian", "tongdeng").value == "wangwu"
         # 换个顺序结果不同，但账本会记录执行顺序
         rt2, _ = _runtime(Path(tmp) / "w2", harbor_world_files())
-        engine2 = _engine()
+        engine2 = _engine(rt2)
         engine2.execute(custody_proposal(event_id="race-b", receiver="zhangsan"), rt2)
         r = engine2.execute(custody_proposal(event_id="race-a", receiver="wangwu"), rt2)
         assert r.status == "Rejected"
@@ -921,13 +929,13 @@ def check_e25():
                                                save_execution_snapshot)
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         engine.execute(custody_proposal(event_id="s1", receiver="wangwu"), rt)
         engine.execute(custody_proposal(event_id="s2", actor="wangwu", receiver="zhangsan"), rt)
         path = Path(tmp) / "exec.json"
         save_execution_snapshot(ExecutionSnapshot.capture(rt, engine.ledger), path)
-        e2 = _engine()
-        restored = load_execution_snapshot(path, engine=e2).restore()
+        restored = load_execution_snapshot(path).restore()
+        e2 = _engine(restored)
         assert EffectiveWorld(restored).effective("custodian", "tongdeng").value == "zhangsan"
         assert [r.event_id.value for r in e2.ledger] == ["s1", "s2"]
         assert restored.clock().now == rt.clock().now
@@ -938,12 +946,12 @@ def check_e26():
                                                save_execution_snapshot)
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         engine.execute(custody_proposal(event_id="old1", receiver="wangwu"), rt)
         path = Path(tmp) / "exec.json"
         save_execution_snapshot(ExecutionSnapshot.capture(rt, engine.ledger), path)
-        e2 = _engine()
-        restored = load_execution_snapshot(path, engine=e2).restore()
+        restored = load_execution_snapshot(path).restore()
+        e2 = _engine(restored)
         res = e2.execute(custody_proposal(event_id="old1", receiver="wangwu"), restored)
         assert res.status == "Duplicate" and len(e2.ledger) == 1
 
@@ -953,7 +961,7 @@ def check_e27():
     from simulation.execution.snapshot import ExecutionSnapshot
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         engine.execute(custody_proposal(event_id="r1", receiver="wangwu"), rt)
         engine.execute(_reloc_prop("r2", mover="wangwu"), rt)  # wangwu 位置非必要前提；改自身位置
         snap = ExecutionSnapshot.capture(rt, engine.ledger)
@@ -974,7 +982,7 @@ def check_e28():
 
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         engine.execute(custody_proposal(), rt)
         snap = ExecutionSnapshot.capture(rt, engine.ledger)
         doc = snap.to_document()
@@ -991,13 +999,13 @@ def check_e28():
 
         # 直接篡改运行实例覆盖层 → verify_ledger 拒绝
         from simulation.runtime.deltas import StateDelta
-        rt.commit_all((StateDelta("tongdeng", "custodian", "zhangsan", "executor", "篡改", None, "hack"),))
+        from simulation.runtime import DeltaError
         try:
-            engine.verify_ledger(rt)
-        except SnapshotError:
+            rt.commit_all((StateDelta("tongdeng", "custodian", "zhangsan", "executor", "篡改", None, "hack"),))
+        except DeltaError:
             pass
         else:
-            raise AssertionError("覆盖层与账本不一致却没被发现")
+            raise AssertionError("外部直接声明 executor 来源竟然写入成功")
 
 
 def check_e29():
@@ -1010,7 +1018,7 @@ def check_e29():
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), files)
         before = rt.state().to_dict()
-        res = _engine().execute(custody_proposal(obj="tongdeng"), rt)
+        res = _engine(rt).execute(custody_proposal(obj="tongdeng"), rt)
         assert res.status == "Committed"
         # 无关的未知与冲突原样保留：基础状态一个字没变
         assert rt.state().to_dict() == before
@@ -1025,12 +1033,12 @@ def check_e30():
     from simulation.execution.snapshot import ExecutionSnapshot
     with tempfile.TemporaryDirectory() as tmp:
         rt, _ = _runtime(Path(tmp), harbor_world_files())
-        engine = _engine()
+        engine = _engine(rt)
         engine.execute(custody_proposal(event_id="base1", receiver="wangwu"), rt)
         snap = ExecutionSnapshot.capture(rt, engine.ledger, created_at="2026-01-01T00:00:00Z")
         fp_before = snap.to_document()["integrity"]
-        e1, e2 = _engine(), _engine()
-        r1, r2 = snap.restore(engine=e1), snap.restore(engine=e2)
+        r1, r2 = snap.restore(), snap.restore()
+        e1, e2 = _engine(r1), _engine(r2)
         e1.execute(custody_proposal(event_id="b-a", actor="wangwu", receiver="licheng"), r1)
         e2.execute(_reloc_prop("b-b"), r2)  # 另一个未来：不交接，改位置
         assert EffectiveWorld(r1).effective("custodian", "tongdeng").value == "licheng"
@@ -1083,6 +1091,530 @@ def check_execution_locks():
 
 
 
+# ---- 8. E31–E51 第一轮审计修复验收 -----------------------------------------
+
+def check_e31():
+    from simulation.runtime import DeltaError
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        forged = StateDelta("tongdeng", "custodian", "zhangsan", "executor", "伪造来源", 5.0, "fake")
+        for call in (lambda: rt.commit(forged), lambda: rt.commit_all((forged,))):
+            try:
+                call()
+            except DeltaError:
+                pass
+            else:
+                raise AssertionError("普通调用方声明 executor 来源竟然能写入正式状态")
+        # 伪造 token 也不行
+        from simulation.execution.records import ExecutionRecord
+        try:
+            rt.commit_execution((forged,), object(), token=object())
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("伪造写入凭据竟然被接受")
+        from simulation.execution import EffectiveWorld
+        assert EffectiveWorld(rt).effective("custodian", "tongdeng").value == "licheng"
+
+
+def check_e32():
+    from simulation.runtime import DeltaError
+    from simulation.execution import EffectiveWorld
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        assert _engine(rt).execute(custody_proposal(), rt).status == "Committed"
+        # test-support 覆盖或撤回已生效正式结果 → 拒绝
+        for value in ("zhangsan", None):
+            try:
+                rt.commit(test_delta("tongdeng", "custodian", value, reason="测试隐藏"))
+            except DeltaError:
+                pass
+            else:
+                raise AssertionError("test-support 覆盖竟然能隐藏正式事件结果")
+        eff = EffectiveWorld(rt).effective("custodian", "tongdeng")
+        assert eff.value == "wangwu" and eff.source == "event"
+
+
+def check_e33():
+    from simulation.execution.records import ExecutionRecord
+    import dataclasses as _dc
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        bad_ref = StateDelta("tongdeng", "custodian", "wangwu", "executor", "无事件", 5.0, None)
+        try:
+            bad_ref.validate()
+        except DeltaError:
+            pass
+        else:
+            raise AssertionError("无 ref 的正式差分没被拒绝")
+
+        engine = _engine(rt)
+        base_rec = engine.execute(custody_proposal(event_id="ok-0", receiver="wangwu"), rt).record
+        before_state_ver = rt.state_version
+        before_overrides = rt.overrides()
+        before_changes = rt.changes()
+        before_ledger = rt.execution_records()
+
+        good = StateDelta("tongdeng", "custodian", "licheng", "executor", "1", 5.0, "tx-1")
+        bad = StateDelta("tongdeng", "location", "", "executor", "2", 5.0, "tx-1")
+        rec = _dc.replace(base_rec, sequence=1, event_id=EventId("tx-1"),
+                          proposal=_dc.replace(base_rec.proposal, event_id=EventId("tx-1")),
+                          deltas=(good, bad))
+        try:
+            rt.commit_execution((good, bad), rec, token=EXECUTOR_WRITE_TOKEN)
+        except (DeltaError, ValueError):
+            pass
+        else:
+            raise AssertionError("含坏差分的批次竟然提交成功")
+        assert rt.state_version == before_state_ver
+        assert rt.overrides() == before_overrides
+        assert rt.changes() == before_changes
+        assert rt.execution_records() == before_ledger
+
+        # 错 token 直接拒绝
+        try:
+            rt.commit_execution((good,), rec, token=object())
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("错误 token 竟能调用 commit_execution")
+
+
+def check_e34():
+    from simulation import Status as _S
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        engine = _engine(rt)
+        # 历史甲：李 → 王五，王五 → 张三
+        r1 = engine.execute(custody_proposal(event_id="h1", receiver="wangwu"), rt).record
+        r2 = engine.execute(custody_proposal(event_id="h2", actor="wangwu", receiver="zhangsan"), rt).record
+
+        # 历史乙：T1 改成 李 → 张三，T2 照抄甲的 王五 → 张三（王五根本没拿到灯）
+        import dataclasses as _dc
+        rt_c, _ = _runtime(Path(tmp) / "c", harbor_world_files())
+        rec_t1_c = _engine(rt_c).execute(custody_proposal(event_id="h1", receiver="zhangsan"), rt_c).record
+        # T2 用甲的 h2（声称 before 是 wangwu 保管）：最终都指向 zhangsan 或形成最终覆盖一致的效果
+        # 重放乙：T1 灯到 zhangsan，T2 差分把灯交给 zhangsan → 最终覆盖与甲一致（都是 zhangsan）
+        # 且 T2 的 before 是 wangwu，与 T1 之后的 zhangsan 不符 → 旧实现只看最终覆盖会漏检
+        import copy as _copy
+        rec_t2 = _copy.copy(r2)
+        rec2_fixed = _dc.replace(rec_t2, sequence=1)
+        rec1_b = _dc.replace(rec_t1_c, sequence=0)
+        fake_records = [rec1_b, rec2_fixed]
+        replayed = engine.replay(rt, records=fake_records)
+        # 旧式只看最终覆盖：T1 已交给 zhangsan，T2 差分再写 zhangsan，最终覆盖一致
+        assert {(d.axis, d.subject, d.value) for d in replayed.overrides() if d.origin == "executor"} == \
+               {(d.axis, d.subject, d.value) for d in rt.overrides() if d.origin == "executor"}
+        # 但 before 矛盾：历史一致性验证必须检出
+        try:
+            engine.verify_history(replayed, records=fake_records)
+        except SnapshotError as e:
+            assert "执行前状态" in str(e), str(e)
+        else:
+            raise AssertionError("最终状态相同但中间前置矛盾的历史没被检出")
+
+
+def check_e35():
+    import dataclasses as _dc
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        engine = _engine(rt)
+        engine.execute(custody_proposal(event_id="s1", receiver="wangwu"), rt)
+        engine.execute(custody_proposal(event_id="s2", actor="wangwu", receiver="zhangsan"), rt)
+        records = engine.ledger
+        # 序号不连续
+        bad1 = [_dc.replace(records[0], sequence=1), records[1]]
+        for label, bad in (
+            ("序号不连续", bad1),
+            ("规则版本与提案不符", [_dc.replace(records[0], rule_version=9)]),
+            ("事件 ID 与提案不符", [_dc.replace(records[0], event_id=EventId("other"))]),
+        ):
+            try:
+                engine.verify_history(rt, records=bad)
+            except SnapshotError:
+                pass
+            else:
+                raise AssertionError(f"{label} 没被发现")
+
+
+def check_e36():
+    import dataclasses as _dc
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        engine = _engine(rt)
+        engine.execute(custody_proposal(event_id="s1", receiver="wangwu"), rt)
+        rec = engine.ledger[0]
+        # 差分事件引用指向别的事件
+        bad_d = _dc.replace(rec.deltas[0], ref="other-event")
+        bad1 = [_dc.replace(rec, deltas=(bad_d,))]
+        # 时间不相容：差分时间与事件时间不同
+        bad_d2 = _dc.replace(rec.deltas[0], at=99.0)
+        bad2 = [_dc.replace(rec, deltas=(bad_d2,))]
+        for label, bad in (("引用错误", bad1), ("时间不相容", bad2)):
+            # 在重放后的新实例上核对：变更历史与最终覆盖层都和伪造差分一致，
+            # 只有逐条核对 ref / 时间本身才能发现问题
+            replayed_bad = engine.replay(rt, records=bad)
+            try:
+                engine.verify_history(replayed_bad, records=bad)
+            except SnapshotError:
+                pass
+            else:
+                raise AssertionError(f"{label} 没被发现")
+        # 正式差分与 PR 02 变更历史不对应：额外注入一条无账本的差分
+        rt.replay_executor_deltas(
+            (StateDelta("tongdeng", "custodian", "wangwu", "executor", "额外", 5.0, rec.event_id.value),),
+            token=EXECUTOR_WRITE_TOKEN)
+        try:
+            engine.verify_history(rt, records=[rec])
+        except SnapshotError:
+            pass
+        else:
+            raise AssertionError("与变更历史不对应的差分没被发现")
+
+
+def check_e37():
+    from simulation.execution import EffectiveWorld
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        engine = _engine(rt)
+        engine.execute(custody_proposal(event_id="r1", receiver="wangwu"), rt)
+        engine.execute(custody_proposal(event_id="r2", actor="wangwu", receiver="zhangsan"), rt)
+        rt.advance_clock(8.0)
+        replayed = engine.replay(rt, target_clock=rt.clock().now)
+        assert replayed.clock().now == rt.clock().now == 8.0
+        # 重放实例同样通过完整历史一致性验证
+        engine.verify_history(replayed, records=engine.ledger)
+        assert EffectiveWorld(replayed).effective("custodian", "tongdeng").value == "zhangsan"
+        # 接口区分差分重放与历史一致性验证
+        assert "差分重放" in (engine.replay.__doc__ or "")
+        assert "历史一致性验证" in (engine.verify_history.__doc__ or "")
+
+
+def check_e38():
+    from simulation.execution import ExecutionError, ExecutionEngine
+    from simulation.execution import EffectiveWorld
+    with tempfile.TemporaryDirectory() as tmp:
+        rt_a, _ = _runtime(Path(tmp) / "a", harbor_world_files())
+        rt_b, _ = _runtime(Path(tmp) / "b", harbor_world_files())
+        ea = _engine(rt_a)
+        try:
+            ea.execute(custody_proposal(), rt_b)
+        except ExecutionError as e:
+            assert "拒绝" in str(e)
+        else:
+            raise AssertionError("执行器跨实例执行没有被拒绝")
+        assert rt_b.overrides() == () and ea.ledger == ()
+
+
+def check_e39():
+    from simulation.execution import ExecutionEngine
+    from simulation.execution.snapshot import ExecutionSnapshot
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        e1 = _engine(rt)
+        prop = custody_proposal(event_id="keep1", receiver="wangwu")
+        assert e1.execute(prop, rt).status == "Committed"
+        # 同一实例换一个空白新引擎 → 不能遗忘已提交事件
+        e2 = _engine(rt)
+        assert len(e2.ledger) == 1
+        assert e2.execute(prop, rt).status == "Duplicate"
+        # 不同历史可以分别执行同一个事件 ID
+        snap = ExecutionSnapshot.capture(rt, e1.ledger)
+        b1, b2 = snap.restore(), snap.restore()
+        from simulation.execution import EffectiveWorld
+        assert _engine(b1).execute(custody_proposal(event_id="branch", actor="wangwu", receiver="licheng"), b1).status == "Committed"
+        assert EffectiveWorld(b2).effective("custodian", "tongdeng").value == "wangwu"
+
+
+def check_e40():
+    from simulation.runtime.identity import content_fingerprint
+    from simulation.runtime.serde import canonical_json
+    from simulation.execution.snapshot import (ExecutionSnapshot, load_execution_snapshot)
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        e1 = _engine(rt)
+        e1.execute(custody_proposal(event_id="old-e", receiver="wangwu"), rt)
+        snap = ExecutionSnapshot.capture(rt, e1.ledger)
+        ledger_before = e1.ledger
+        ver_before = rt.state_version
+
+        # 坏快照恢复失败 → 原执行器与原实例账本完全不受影响
+        doc = snap.to_document()
+        doc["ledger"][0]["deltas"][0]["value"] = "zhangsan"
+        body = {k: v for k, v in doc.items() if k != "integrity"}
+        doc["integrity"] = content_fingerprint(canonical_json(body))
+        bad_path = Path(tmp) / "bad.json"
+        bad_path.write_text(json.dumps(doc), encoding="utf-8")
+        try:
+            load_execution_snapshot(bad_path)
+        except SnapshotError:
+            pass
+        else:
+            raise AssertionError("坏快照竟然加载成功")
+        assert e1.ledger == ledger_before and rt.state_version == ver_before
+
+        # 祖先事件保留原运行来源；新事件记新实例身份
+        restored = snap.restore()
+        new_res = _engine(restored).execute(
+            custody_proposal(event_id="new-e", actor="wangwu", receiver="zhangsan"), restored)
+        assert new_res.status == "Committed", new_res.reasons
+        old_rec = restored.execution_lookup("old-e")
+        assert old_rec.runtime_id == str(rt.runtime_id)
+        assert restored.execution_lookup("new-e").runtime_id == str(restored.runtime_id)
+        assert old_rec.runtime_id != str(restored.runtime_id)
+
+
+def check_e41():
+    files = harbor_world_files()
+    # 王五在仓库 cangku，不在交接地点码头
+    files["ev-m-wang"] = event_card("ev-m-wang", "move", when_sort=2.0, object=("wangwu",), to=("cangku",))
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), files)
+        res = _engine(rt).execute(custody_proposal(location="matou"), rt)
+        assert res.status == "Rejected", (res.status, res.reasons)
+        by_name = {c.name: c.status for c in res.validation.conditions}
+        assert by_name["receiver_at_location"] is Status.FALSE
+
+
+def check_e42():
+    # 接收者位置未知
+    files = harbor_world_files()
+    del files["ev-m2"]
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), files)
+        res = _engine(rt).execute(custody_proposal(), rt)
+        assert res.status == "Unresolved", (res.status, res.reasons)
+        by_name = {c.name: c.status for c in res.validation.conditions}
+        assert by_name["receiver_at_location"] is Status.UNKNOWN
+
+    # 接收者位置冲突
+    files2 = harbor_world_files()
+    files2["ev-m2b"] = event_card("ev-m2b", "move", when_sort=1.0, object=("wangwu",), to=("cangku",))
+    with tempfile.TemporaryDirectory() as tmp:
+        rt2, _ = _runtime(Path(tmp), files2)
+        res2 = _engine(rt2).execute(custody_proposal(), rt2)
+        assert res2.status == "Conflict", (res2.status, res2.reasons)
+        by_name2 = {c.name: c.status for c in res2.validation.conditions}
+        assert by_name2["receiver_at_location"] is Status.BOTH
+
+
+def check_e43():
+    # 交接地点完全无记录：location_exists / location_is_place 未确认（Unknown），整体不得提交
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        res = _engine(rt).execute(custody_proposal(location="no-such-place"), rt)
+        assert res.status != "Committed", (res.status, res.reasons)
+        by_name = {c.name: c.status for c in res.validation.conditions}
+        assert by_name["location_exists"] is Status.UNKNOWN
+        assert by_name["location_is_place"] is Status.UNKNOWN
+    # 交接地点是物品不是 location → 拒绝
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        res = _engine(rt).execute(custody_proposal(location="tongdeng"), rt)
+        assert res.status == "Rejected", (res.status, res.reasons)
+        by_name = {c.name: c.status for c in res.validation.conditions}
+        assert by_name["location_is_place"] is Status.FALSE
+
+
+def check_e44():
+    from simulation.execution import EventProposal
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        p1 = EventProposal(event_id="m1", event_type="custody_transfer", actor=None,
+                           participants=(("receiver", "wangwu"),), objects=("tongdeng",),
+                           at=5.0, location="matou", origin="test")
+        assert _engine(rt).execute(p1, rt).status == "Rejected"
+        p2 = EventProposal(event_id="m2", event_type="custody_transfer", actor="licheng",
+                           participants=(("receiver", "wangwu"),), objects=(),
+                           at=5.0, location="matou", origin="test")
+        assert _engine(rt).execute(p2, rt).status == "Rejected"
+        assert len(_engine(rt).ledger) == 0
+
+
+def check_e45():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        # 完全不存在于实体索引中的合法 ID
+        res = _engine(rt).execute(custody_proposal(obj="never-existed-item"), rt)
+        assert res.status == "Unresolved", (res.status, res.reasons)
+        by_name = {c.name: c.status for c in res.validation.conditions}
+        assert by_name["item_exists"] is Status.UNKNOWN
+
+
+def check_e46():
+    from simulation.execution import EventProposal, ExecutionEngine, EventRule, RuleError
+    from simulation.execution.rules import EffectSpec
+    from simulation.execution.conditions import ConditionResult
+    from simulation import Status as _S
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        p = EventProposal(event_id="rm1", event_type="relocation", actor="absent-mover",
+                          objects=("absent-mover",), at=5.0,
+                          params={"to": "cangku", "from": "matou"}, origin="test")
+        res = _engine(rt).execute(p, rt)
+        assert res.status == "Unresolved", (res.status, res.reasons)
+
+    # 规则实现自身抛异常 → Error，世界不变，进程不崩
+    class BuggyRule(EventRule):
+        rule_id = "buggy"
+        version = 1
+        event_type = "buggy_action"
+        read_axes = ("custodian",)
+        write_axes = ("custodian",)
+        input_spec = "测试"
+
+        def check_inputs(self, proposal):
+            raise RuntimeError("模拟规则实现崩溃")
+
+        def preconditions(self, proposal, world):
+            return ()
+
+        def effects(self, proposal, world):
+            return (EffectSpec("custodian", "tongdeng", "wangwu"),)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        prop = EventProposal(event_id="bug1", event_type="buggy_action", actor="licheng",
+                             at=5.0, origin="test")
+        res = ExecutionEngine(rt, rules=[BuggyRule()]).execute(prop, rt)
+        assert res.status == "Error", res.status
+        assert rt.overrides() == ()
+
+
+def check_e47():
+    from simulation.execution import EffectiveWorld
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        engine = _engine(rt)
+        engine.execute(custody_proposal(event_id="ev-hand-1", receiver="wangwu"), rt)
+        v2 = engine.validate(custody_proposal(event_id="ev-hand-2", actor="wangwu", receiver="zhangsan"), rt)
+        cond = {c.name: c for c in v2.conditions}["deliverer_is_custodian"]
+        assert cond.status is Status.TRUE
+        # 直接来源引用确实来自第一次事件
+        assert "event:ev-hand-1" in cond.origin_refs
+        # 不再把最初证明李成的历史证据冒充为支持当前值的直接证据
+        assert all(e.card_id != "ev-custody" for e in cond.support)
+        assert all(isinstance(x, str) for x in cond.origin_refs)
+
+
+def check_e48():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        engine = _engine(rt)
+        engine.execute(custody_proposal(event_id="ev-hand-1", receiver="wangwu",
+                                        parents=("ev-custody",)), rt)
+        vr = engine.validate(custody_proposal(event_id="ev-hand-2", actor="wangwu",
+                                              receiver="zhangsan", parents=("ev-hand-1",)), rt)
+        for c in vr.conditions:
+            for ref in c.origin_refs:
+                assert isinstance(ref, str) and len(ref) > 2 and ":" in ref, c.origin_refs
+            if c.name.startswith(("deliverer", "receiver", "item", "location")) and "exists" in c.name:
+                assert all(ref.startswith("entity:") for ref in c.origin_refs)
+        # 存在条件具体检查 origin_refs 不拆字符
+        exists_refs = {c.name: c.origin_refs for c in vr.conditions if c.name.endswith("_exists")}
+        assert exists_refs["item_exists"] == ("entity:tongdeng",), exists_refs["item_exists"]
+        eff = EffectiveWorld(rt).effective("custodian", "tongdeng")
+        assert eff.direct_refs == ("event:ev-hand-1",)
+        assert any(e.card_id == "ev-custody" for e in eff.base_evidence)
+        assert eff.event_id == "ev-hand-1"
+
+
+def check_e49():
+    from simulation.execution import EventProposal, ExecutionEngine, EventRule
+    from simulation.execution.rules import EffectSpec
+    from simulation.execution.conditions import ConditionResult
+
+    class NoTimeRule(EventRule):
+        rule_id = "no-time"
+        version = 1
+        event_type = "no_time_action"
+        read_axes = ("location",)
+        write_axes = ("location",)
+        input_spec = "测时间兜底"
+
+        def check_inputs(self, proposal):
+            return ()
+
+        def preconditions(self, proposal, world):
+            return (ConditionResult("custom_ok", Status.TRUE, detail="规则自己不看时间"),)
+
+        def effects(self, proposal, world):
+            return (EffectSpec("location", "licheng", "cangku"),)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        # 未来时刻：即使规则自己没查时间，引擎也必须阻止
+        prop = EventProposal(event_id="future1", event_type="no_time_action",
+                             at=99.0, origin="test")
+        res = ExecutionEngine(rt, rules=[NoTimeRule()]).execute(prop, rt)
+        assert res.status == "Rejected", (res.status, res.reasons)
+        by_name = {c.name: c.status for c in res.validation.conditions}
+        assert by_name["time_current"] is Status.FALSE
+        # 过去时刻同样拒绝
+        res_past = ExecutionEngine(rt, rules=[NoTimeRule()]).execute(
+            EventProposal(event_id="past1", event_type="no_time_action", at=1.0, origin="test"), rt)
+        assert res_past.status == "Rejected"
+
+
+def check_e50():
+    from simulation.execution import ExecutionEngine, EventRule
+    from simulation.execution.rules import EffectSpec
+
+    class EmptyRule(EventRule):
+        rule_id = "empty"
+        version = 1
+        event_type = "empty_effect"
+        read_axes = ("custodian",)
+        write_axes = ("custodian",)
+        input_spec = "测空效果"
+
+        def check_inputs(self, proposal):
+            return ()
+
+        def preconditions(self, proposal, world):
+            return ()
+
+        def effects(self, proposal, world):
+            return ()
+
+    class NoDiffRule(EmptyRule):
+        rule_id = "nodiff"
+        event_type = "no_diff_effect"
+
+        def effects(self, proposal, world):
+            return (EffectSpec("custodian", "tongdeng", "licheng"),)  # 与现值相同，无差异
+
+    from simulation.execution import EventProposal
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        eng = ExecutionEngine(rt, rules=[EmptyRule(), NoDiffRule()])
+        p1 = EventProposal(event_id="e1", event_type="empty_effect", at=5.0, origin="test")
+        assert eng.execute(p1, rt).status == "Rejected"
+        p2 = EventProposal(event_id="e2", event_type="no_diff_effect", at=5.0, origin="test")
+        assert eng.execute(p2, rt).status == "Rejected"
+        assert eng.ledger == () and rt.overrides() == ()
+
+
+def check_e51():
+    from simulation.execution import EventProposal, EventId
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = _runtime(Path(tmp), harbor_world_files())
+        engine = _engine(rt)
+        # 自引用父事件
+        p1 = custody_proposal(event_id="self-p", parents=("self-p",))
+        assert engine.execute(p1, rt).status == "Rejected"
+        # 父事件无法解析
+        p2 = custody_proposal(event_id="orphan-p", parents=(EventId("never-existed-ev"),))
+        assert engine.execute(p2, rt).status == "Rejected"
+        # 合法父事件：基础世界的事件卡 ID 与已提交账本事件 ID
+        assert engine.execute(custody_proposal(event_id="valid-p", receiver="wangwu",
+                                               parents=("ev-custody",)), rt).status == "Committed"
+        assert engine.execute(custody_proposal(event_id="valid-p2", actor="wangwu", receiver="zhangsan",
+                                               parents=("valid-p",)), rt).status == "Committed"
+
+
+
 CHECKS = [
     ("事件身份类型与混用拒绝", check_event_identity_types),
     ("提案校验、内容指纹与禁带差分/验证结果", check_proposal_validation_and_digest),
@@ -1126,6 +1658,28 @@ CHECKS = [
     ("E29 原始未知与冲突不被无关事件消除", check_e29),
     ("E30 同一快照两实例分别演化、原快照不变", check_e30),
     ("执行层守卫锁（依赖方向 / 只读 / 无硬编码）", check_execution_locks),
+    ("E31 普通调用方声明 executor 来源不能写正式状态", check_e31),
+    ("E32 测试覆盖不能隐藏或撤回已生效正式结果", check_e32),
+    ("E33 正式差分绑定事件身份且与账本同成败", check_e33),
+    ("E34 最终状态相同但中间前置矛盾的历史能检出", check_e34),
+    ("E35 序号、事件 ID、规则版本一致性校验", check_e35),
+    ("E36 差分引用、时间相容与变更历史对应", check_e36),
+    ("E37 重放时钟与历史连续性验证、区分差分重放", check_e37),
+    ("E38 执行器跨实例执行被拒绝且不串历史", check_e38),
+    ("E39 换执行器不忘事件；不同分支独立同 ID", check_e39),
+    ("E40 恢复失败不污染原账本；祖先来源保留", check_e40),
+    ("E41 接收者异地：现场交接拒绝", check_e41),
+    ("E42 接收者位置未知与位置冲突分别处理", check_e42),
+    ("E43 交接地点不存在与地点类型错误", check_e43),
+    ("E44 缺失必要参数返回拒绝且不抛异常", check_e44),
+    ("E45 完全未知实体与缺失参数分别处理", check_e45),
+    ("E46 未知移动实体与规则内部异常的分类", check_e46),
+    ("E47 连续交接后直接来源指向上一事件", check_e47),
+    ("E48 基础历史证据与当前来源分离且引用不拆字符", check_e48),
+    ("E49 规则不查时间时执行器仍拦截未来与过去事件", check_e49),
+    ("E50 空效果与无状态差异效果不得提交", check_e50),
+    ("E51 自引用与不可解析父事件拒绝、合法父事件通过", check_e51),
+
 
 ]
 

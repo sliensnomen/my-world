@@ -214,8 +214,13 @@ def check_delta_validation_and_round_trip():
     ref_delta = StateDelta("lamp", "holder", "a", "executor", "r", None, "ev-1")
     assert ref_delta.to_dict()["ref"] == "ev-1"
     assert StateDelta.from_dict(ref_delta.to_dict()).ref == "ev-1"
-    assert StateDelta.from_dict({"subject": "lamp", "axis": "holder", "value": "a",
-                                "origin": "executor", "reason": "r"}).ref is None
+    try:
+        StateDelta.from_dict({"subject": "lamp", "axis": "holder", "value": "a",
+                              "origin": "executor", "reason": "r"}).validate()
+    except DeltaError:
+        pass
+    else:
+        raise AssertionError("executor 来源缺事件 ref 却没被拒绝")
     bad_ref = StateDelta("lamp", "holder", "a", "executor", "r", None, "")
     try:
         bad_ref.validate()
@@ -1684,9 +1689,19 @@ def check_atomic_commit_all_and_state_version():
     restored = create_runtime_from_snapshot(runtime.snapshot(snapshot_id="s",
                                                             created_at="2026-01-01T00:00:00Z"))
     assert restored.state_version == 0
+    import types
+    from simulation.runtime.deltas import EXECUTOR_WRITE_TOKEN
     exec_rt = create_runtime(base)
     exec_delta = StateDelta("tide-lamp", "holder", "tide-office", "executor", "事件", None, "ev-x")
-    exec_rt.commit_all((exec_delta,))
+    try:
+        exec_rt.commit_all((exec_delta,))
+    except DeltaError:
+        pass
+    else:
+        raise AssertionError("普通 commit_all 竟能提交 executor 来源差分")
+    assert exec_rt.overrides() == ()
+    fake_rec = types.SimpleNamespace(event_id=types.SimpleNamespace(value="ev-x"))
+    exec_rt.commit_execution((exec_delta,), fake_rec, token=EXECUTOR_WRITE_TOKEN)
     back = create_runtime_from_snapshot(exec_rt.snapshot(snapshot_id="s2",
                                                         created_at="2026-01-01T00:00:00Z"))
     assert back.override("holder", "tide-lamp").ref == "ev-x"

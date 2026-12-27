@@ -10,7 +10,7 @@ from simulation import Status
 
 from .conditions import ConditionResult
 from .rules import (EffectSpec, EventRule, exists_condition, input_condition,
-                    time_condition, value_condition, version_condition)
+                    value_condition, version_condition)
 
 
 class RelocationRule(EventRule):
@@ -90,7 +90,6 @@ class RelocationRule(EventRule):
             reach_status, reach_detail = Status.UNKNOWN, "当前位置未决，无法判断可达性"
 
         return (
-            time_condition(proposal, world),
             exists_condition("mover_exists", world, mover),
             self._destination_condition(proposal, world),
             from_cond,

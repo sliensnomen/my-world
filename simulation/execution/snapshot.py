@@ -106,20 +106,21 @@ class ExecutionSnapshot:
     def pr02_snapshot(self) -> Snapshot:
         return Snapshot.from_document(json.loads(self.pr02_text))
 
-    def restore(self, *, engine=None):
-        """恢复运行实例：有效状态、账本顺序、世界时间、防重复身份一并恢复并核对历史一致性。"""
+    def restore(self) -> Runtime:
+        """恢复运行实例：全部校验通过后才挂上账本；失败不影响任何已有实例或执行器。
+
+        祖先事件的运行来源（`record.runtime_id`）保留原值，不改写成恢复后的实例。
+        """
         from .executor import ExecutionEngine
-        from simulation.runtime.runtime import create_runtime_from_snapshot as _restore_pr02
 
         pr02 = self.pr02_snapshot()
         records = self.records()
-        runtime = _restore_pr02(pr02, state_version=self.state_version)
-        verifier = engine if engine is not None else ExecutionEngine()
-        verifier.verify_ledger(runtime, records=records)
-        if engine is not None:
-            engine.load_records(records)
+        runtime = create_runtime_from_snapshot(pr02, state_version=self.state_version)
         if self.state_version < len(records):
             raise SnapshotError("执行快照的 state_version 小于已提交事件数，历史不一致")
+        engine_tmp = ExecutionEngine(runtime)
+        engine_tmp.verify_history(runtime, records=records)
+        runtime.attach_execution_records(records)
         return runtime
 
 
@@ -129,7 +130,7 @@ def save_execution_snapshot(snap: ExecutionSnapshot, path):
     return save_snapshot(snap, path)
 
 
-def load_execution_snapshot(path, *, engine=None) -> ExecutionSnapshot:
+def load_execution_snapshot(path) -> ExecutionSnapshot:
     """加载执行快照：严格拒绝 PR 02 裸快照、损坏或不一致的历史。"""
     from simulation.runtime.store import SnapshotIOError
     target = Path(path)
@@ -142,5 +143,5 @@ def load_execution_snapshot(path, *, engine=None) -> ExecutionSnapshot:
     except json.JSONDecodeError as e:
         raise SnapshotFormatError(f"执行快照文件不是合法 JSON：{e}") from e
     snap = ExecutionSnapshot.from_document(document)
-    snap.restore(engine=engine)  # 加载即核对历史与覆盖层一致，坏历史在加载时被拒绝
+    snap.restore()  # 在临时实例上做完整校验：坏历史在加载时就被拒绝
     return snap

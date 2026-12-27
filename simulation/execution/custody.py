@@ -1,10 +1,8 @@
-"""保管权交接（CustodyTransfer）。
+"""保管权交接（CustodyTransfer）：已经完成的**现场实物交接**。
 
 保管权、所有权与物理位置分别处理：本规则**只写 `custodian`**，不改 `holder`、不改
-`location`、不动存在窗口。
-
-位置条件的口径（写清不含糊）：交接地点 `location` 必须声明；交付者与物品的当前有效位置
-若为已知则必须与交接地点一致，未知/未决则该必要前提为 Unknown（未决），冲突为 Both。
+`location`、不动存在窗口。远程委托、法定保管权变更、代理交付属于另外的事件规则，不通过
+放宽现场交接的前置条件实现。
 """
 from __future__ import annotations
 
@@ -12,7 +10,7 @@ from simulation import Status
 
 from .conditions import ConditionResult
 from .rules import (EffectSpec, EventRule, exists_condition, input_condition,
-                    time_condition, value_condition, version_condition)
+                    value_condition, version_condition)
 
 
 class CustodyTransferRule(EventRule):
@@ -43,25 +41,38 @@ class CustodyTransferRule(EventRule):
         actor = proposal.actor
         receiver = proposal.participant("receiver")
         item = proposal.objects[0] if proposal.objects else ""
+        loc = proposal.location or ""
+        place_entity = world.state().entities.get(loc) if loc else None
+        if place_entity is None:
+            type_status, type_detail = Status.UNKNOWN, f"交接地点 `{loc}` 无实体卡，地点类型未确认"
+        elif place_entity.type == "location":
+            type_status, type_detail = Status.TRUE, f"交接地点 `{loc}` 是 location"
+        else:
+            type_status, type_detail = Status.FALSE, f"交接地点 `{loc}` 是 {place_entity.type}，不是 location"
+
         conditions = [
-            time_condition(proposal, world),
             exists_condition("deliverer_exists", world, actor or ""),
             exists_condition("receiver_exists", world, receiver or ""),
             exists_condition("item_exists", world, item),
+            exists_condition("location_exists", world, loc),
+            ConditionResult("location_is_place", type_status, detail=type_detail,
+                            origin_refs=(f"entity:{loc}",)),
             value_condition("deliverer_is_custodian", world.effective("custodian", item),
-                            actor, "铜灯/物品的有效保管人" if item else "有效保管人"),
+                            actor, "物品的有效保管人"),
+            value_condition("deliverer_at_location",
+                            world.effective("location", actor or ""),
+                            proposal.location, "交付者位置"),
+            value_condition("receiver_at_location",
+                            world.effective("location", receiver or ""),
+                            proposal.location, "接收者位置"),
+            value_condition("item_at_location",
+                            world.effective("location", item),
+                            proposal.location, "物品位置"),
+            ConditionResult(
+                "distinct_parties",
+                Status.TRUE if (actor and receiver and actor != receiver) else Status.FALSE,
+                detail=f"交付者 {actor!r} 与接收者 {receiver!r} 需不同"),
         ]
-        # 位置条件：交付者与物品（位置未知则未决不执行）
-        conditions.append(value_condition("deliverer_at_location",
-                                          world.effective("location", actor or ""),
-                                          proposal.location, "交付者位置"))
-        conditions.append(value_condition("item_at_location",
-                                          world.effective("location", item),
-                                          proposal.location, "物品位置"))
-        conditions.append(ConditionResult(
-            "distinct_parties",
-            Status.TRUE if (actor and receiver and actor != receiver) else Status.FALSE,
-            detail=f"交付者 {actor!r} 与接收者 {receiver!r} 需不同"))
         return tuple(conditions)
 
     def effects(self, proposal, world):

@@ -56,7 +56,7 @@ def exists_condition(name: str, world: EffectiveWorld, entity_id: str) -> Condit
     neg = evidence if status is Status.FALSE else ()
     sup = evidence if status is not Status.FALSE else ()
     return ConditionResult(name, status, support=sup, negation=neg,
-                           origin_refs=tuple(f"entity:{entity_id}"), detail=detail)
+                           origin_refs=(f"entity:{entity_id}",), detail=detail)
 
 
 def value_condition(name: str, eff: EffectiveValue, expected, label: str) -> ConditionResult:
@@ -70,7 +70,7 @@ def value_condition(name: str, eff: EffectiveValue, expected, label: str) -> Con
         if eff.value == expected:
             origin_note = "作者断言" if eff.source == "base-assertion" else (
                 f"运行期事件 {eff.event_id}" if eff.source == "event" else "基础流水")
-            return ConditionResult(name, Status.TRUE, support=eff.evidence, origin_refs=refs,
+            return ConditionResult(name, Status.TRUE, support=eff.evidence, origin_refs=eff.direct_refs or refs,
                                    detail=f"{label}为 {eff.value}（来源：{origin_note}）")
         return ConditionResult(name, Status.FALSE, negation=eff.evidence, origin_refs=refs,
                                detail=f"{label}为 {eff.value}，不是 {expected}")

@@ -18,6 +18,24 @@ ORIGIN_EXECUTOR = "executor"
 #: 允许提交来源的注册表：测试用来源与正式事件执行来源。其它来源一律拒绝。
 ALLOWED_ORIGINS = frozenset({ORIGIN_TEST_SUPPORT, ORIGIN_EXECUTOR})
 
+# 正式事件写入凭据（软件架构边界，不是安全沙箱）：来源字符串只用于记录来源，
+# 不能单独授予正式写入能力。
+_MINT_KEY = object()
+
+
+class _ExecutorWriteToken:
+    __slots__ = ()
+
+    def __init__(self, key):
+        if key is not _MINT_KEY:
+            raise PermissionError("正式事件写入凭据只能由受控执行入口持有")
+
+    def __repr__(self) -> str:
+        return "<ExecutorWriteToken>"
+
+
+EXECUTOR_WRITE_TOKEN = _ExecutorWriteToken(_MINT_KEY)
+
 
 class DeltaError(ValueError):
     """状态变化被拒绝。"""
@@ -48,6 +66,8 @@ class StateDelta:
             raise DeltaError(f"reason 必须是字符串，得到 {self.reason!r}")
         if self.ref is not None and (not isinstance(self.ref, str) or not self.ref):
             raise DeltaError(f"ref 必须是非空字符串或 None，得到 {self.ref!r}")
+        if self.origin == ORIGIN_EXECUTOR and not self.ref:
+            raise DeltaError("正式事件差分必须绑定非空的事件身份 ref")
         if self.origin not in ALLOWED_ORIGINS:
             # 提交与恢复走同一条校验：未登记的来源在两边都被拒绝
             raise DeltaError(f"未登记的来源 {self.origin!r}："
