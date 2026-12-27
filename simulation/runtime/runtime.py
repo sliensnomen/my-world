@@ -25,19 +25,20 @@ from .snapshot import Snapshot, SnapshotOrigin
 
 @dataclass(frozen=True)
 class InitialState:
-    """初始世界状态：共享引用 + 缓存一次的载荷文本 + 世界来源指纹。
+    """初始世界状态：共享引用 + 缓存一次的载荷文本 + 世界来源指纹 + 已知时间上界。
 
-    载荷文本只序列化一次——同一底稿开多少个实例都不重复序列化基础状态。
+    载荷文本与已知上界都只算一次——同一底稿开多少个实例都不重复扫描或序列化基础状态。
     """
 
     state: WorldState
     base_state_text: str
     source_fingerprint: str
+    known_horizon: float | None = None
 
     @classmethod
     def from_state(cls, state: WorldState) -> "InitialState":
         text = state_to_text(state)
-        return cls(state, text, content_fingerprint(text))
+        return cls(state, text, content_fingerprint(text), _known_horizon(state))
 
 
 @dataclass(frozen=True)
@@ -163,7 +164,8 @@ def create_runtime(source, *, runtime_id: RuntimeId | None = None) -> Runtime:
     初始世界时间不替作者选：时钟初值 `None`（未锚定），`known_horizon` 记世界已知最新时刻。
     """
     base = source if isinstance(source, InitialState) else InitialState.from_state(source)
-    clock = WorldClock(None, _known_horizon(base.state), ANCHOR_UNANCHORED)
+    horizon = base.known_horizon if base.known_horizon is not None else _known_horizon(base.state)
+    clock = WorldClock(None, horizon, ANCHOR_UNANCHORED)
     return Runtime(runtime_id=runtime_id or new_runtime_id(), base=base, clock=clock,
                    overrides={}, changes=(), origin=RuntimeOrigin("initial"))
 
@@ -176,7 +178,7 @@ def create_runtime_from_snapshot(snapshot: Snapshot, *,
     这件事由 `RuntimeOrigin` 记录，所以恢复后再拍快照，逻辑内容与原快照一致。
     """
     base = InitialState(snapshot.state(), snapshot.base_state_text(),
-                        snapshot.source_fingerprint)
+                        snapshot.source_fingerprint, snapshot.clock().known_horizon)
     return Runtime(
         runtime_id=runtime_id or new_runtime_id(),
         base=base,
