@@ -31,7 +31,7 @@ from .horizon import known_horizon as _known_horizon
 from .identity import (RuntimeId, SnapshotId, as_runtime_id, as_snapshot_id,
                        content_fingerprint, new_runtime_id, new_snapshot_id)
 from .serde import state_from_text, state_to_text
-from .snapshot import Snapshot, SnapshotOrigin, check_horizon_binding
+from .snapshot import Snapshot, SnapshotOrigin, validate_snapshot_semantics
 
 
 def _frozen_state(state: WorldState) -> WorldState:
@@ -83,11 +83,12 @@ class InitialState:
 
     @classmethod
     def from_snapshot(cls, snapshot: Snapshot) -> "InitialState":
-        text = snapshot.base_state_text()
-        frozen = _frozen_state(state_from_text(text))
-        # 恢复入口与文件加载遵守同一条约束：声明的上界必须等于基础时间线的实际上界
-        actual = check_horizon_binding(snapshot.clock().known_horizon, frozen)
-        return cls(frozen, text, snapshot.source_fingerprint, actual)
+        # 恢复入口与文件加载共用同一套语义校验：来源绑定、变更来源、覆盖层重放、时间上界
+        # 全部成立才接受——直接构造的 Snapshot 对象也绕不过这一条。
+        state = validate_snapshot_semantics(snapshot, rebuild_state=True)
+        frozen = _frozen_state(state)
+        return cls(frozen, snapshot.base_state_text(), snapshot.source_fingerprint,
+                   _known_horizon(frozen))
 
 
 @dataclass(frozen=True)

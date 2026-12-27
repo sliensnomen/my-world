@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from simulation.evidence import (Anomaly, Attribute, Candidate, Claim, Entity, Evidence,
-                                 EvidenceKind, Existence, Ordering, Unreadable)
+                                 EvidenceKind, Existence, Ordering, Unreadable, _plain)
 from simulation.timeline import TimelineEntry
 from simulation.world import WorldState
 
@@ -73,6 +73,16 @@ def _freeze(value):
     if isinstance(value, dict):
         return _FrozenDict({key: _freeze(item) for key, item in value.items()})
     return value
+
+
+def _kept_value(value):
+    """载荷里**直接保留**的 JSON 值（`when` / `event_kind`）。
+
+    规范化输入的边界：这两个字段在载荷里应当已经是 PR 01 的序列化形态（标量）。若出现
+    列表或字典，载入时按 PR 01 的口径（`_plain`）规范化为文本——异常证据内容照旧保留，
+    但**类型在载入时就定下来**，不会等到首次序列化才变。之后再序列化是稳定的。
+    """
+    return _freeze(_plain(value))
 
 
 def canonical_json(data) -> str:
@@ -158,8 +168,8 @@ def evidence_from_dict(data, where: str = "evidence") -> Evidence:
         card_status=_str(_require(data, "card_status", where), f"{where}.card_status",
                          allow_none=True),
         source_field=_str(_require(data, "source_field", where), f"{where}.source_field"),
-        event_kind=_freeze(_require(data, "event_kind", where)),
-        when=_freeze(_require(data, "when", where)),
+        event_kind=_kept_value(_require(data, "event_kind", where)),
+        when=_kept_value(_require(data, "when", where)),
         when_sort=_number_or_none(_require(data, "when_sort", where), f"{where}.when_sort"),
         ordering=_enum(_require(data, "ordering", where), Ordering, f"{where}.ordering"),
         superseded_by=_str(_require(data, "superseded_by", where), f"{where}.superseded_by",
@@ -270,8 +280,8 @@ def timeline_entry_from_dict(data, where: str = "timeline") -> TimelineEntry:
                          allow_none=True),
         superseded_by=_str(_require(data, "superseded_by", where), f"{where}.superseded_by",
                            allow_none=True),
-        event_kind=_freeze(_require(data, "event_kind", where)),
-        when=_freeze(_require(data, "when", where)),
+        event_kind=_kept_value(_require(data, "event_kind", where)),
+        when=_kept_value(_require(data, "when", where)),
         when_sort=_number_or_none(_require(data, "when_sort", where), f"{where}.when_sort"),
         ordering=_enum(_require(data, "ordering", where), Ordering, f"{where}.ordering"),
         unorderable_reason=_str(_require(data, "unorderable_reason", where),

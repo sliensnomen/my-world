@@ -1401,7 +1401,7 @@ def check_r30_horizon_is_bound_to_base_timeline():
         raise AssertionError("内存快照恢复绕过了上界绑定")
 
 
-def check_r31_nested_values_are_frozen():
+def check_r31_nested_values_are_normalized_at_load():
     state = load_world_state(GREY_HARBOR)
     data = json.loads(state_to_text(state))
     by_id = {item["card_id"]: item for item in data["timeline"]}
@@ -1418,7 +1418,10 @@ def check_r31_nested_values_are_frozen():
     left = create_runtime_from_snapshot(snapshot)
     right = create_runtime_from_snapshot(snapshot)
     entries = {e.card_id: e for e in left.state().timeline}
-    # 嵌套结构被递归冻结：一层层都改不动
+    # 规范化输入的边界：容器在**载入时**就按 PR 01 口径变成文本，状态里不再有可变容器
+    assert isinstance(entries["ev-tide-create"].when, str)
+    assert isinstance(entries["ev-tide-move"].event_kind, str)
+    # 一层层都改不动
     for label, mutate in (("外层列表", lambda: entries["ev-tide-create"].when.append(9)),
                           ("内层列表", lambda: entries["ev-tide-create"].when[1].append(9)),
                           ("外层字典", lambda: entries["ev-tide-move"].event_kind.__setitem__(
@@ -1431,12 +1434,13 @@ def check_r31_nested_values_are_frozen():
             pass
         else:
             raise AssertionError(f"嵌套结构居然可以被修改：{label}")
-    # 异常证据内容保留（不丢弃），且序列化往返稳定
+    # 最初的载荷文本 vs 恢复后重新序列化：类型在载入时已定，此后稳定
     text = state_to_text(left.state())
     payload = json.loads(text)
     by_id = {item["card_id"]: item for item in payload["timeline"]}
     assert by_id["ev-tide-create"]["when"] == str([1, [2, 3]])
     assert by_id["ev-tide-move"]["event_kind"] == str({"a": {"b": 1}})
+    assert text != crafted
     assert state_to_text(state_from_text(text)) == text
     # 其他实例与历史快照不受影响
     assert right.state().to_dict() == left.state().to_dict()
@@ -1447,6 +1451,128 @@ def check_r31_nested_values_are_frozen():
     assert entries["ev-tide-create"].leg("object") == original["ev-tide-create"].leg("object")
     assert entries["ev-tide-move"].ordering is original["ev-tide-move"].ordering
     assert entries["ev-tide-move"].shape_errors == original["ev-tide-move"].shape_errors
+
+
+def check_shared_base_two_instances():
+    base = InitialState.from_state(load_world_state(GREY_HARBOR))
+    left = create_runtime(base)
+    right = create_runtime(base)
+    # 真正共享同一基础状态（同一个对象）
+    assert left.state() is right.state()
+    assert left.base_state_text == right.base_state_text
+    for mutate in (lambda: left.state().entities.clear(),
+                   lambda: left.state().attributes.clear(),
+                   lambda: left.state().existences.clear()):
+        try:
+            mutate()
+        except (TypeError, AttributeError):
+            pass
+        else:
+            raise AssertionError("共享基础状态居然可以被修改")
+    # 一个实例的变化不影响另一个
+    left.commit(test_delta("tide-lamp", "holder", "tide-office"))
+    left.advance_clock(9.0)
+    assert right.override("holder", "tide-lamp") is None
+    assert right.changes() == ()
+    assert right.clock().now is None
+    assert right.state() is left.state()
+    assert right.attribute("holder", "tide-lamp").value == "lin-wan"
+    # 缓存文本与实时查询一致
+    assert state_to_text(right.state()) == right.base_state_text
+
+
+def check_direct_snapshot_object_cannot_bypass():
+    state = load_world_state(GREY_HARBOR)
+    base_text = state_to_text(state)
+    fp = content_fingerprint(base_text)
+    payload_obj = {
+        "base_state": base_text,
+        "changes": [],
+        "clock": {"now": None, "known_horizon": 4.0, "anchor": "unanchored"},
+        "overrides": [],
+        "source_fingerprint": fp,
+    }
+
+    def direct(mutate=None) -> Snapshot:
+        """绕过 Snapshot.build 与 from_document，直接构造对象。"""
+        obj = copy.deepcopy(payload_obj)
+        if mutate:
+            mutate(obj)
+        payload = canonical_json(obj)
+        return Snapshot(
+            snapshot_id=SnapshotId("d"), format_version=SNAPSHOT_FORMAT_VERSION,
+            created_at="2026-01-01T00:00:00Z",
+            origin=SnapshotOrigin("runtime", None, None),
+            source_fingerprint=obj["source_fingerprint"],
+            content_fingerprint=content_fingerprint(payload),
+            integrity="0" * 64, payload=payload)
+
+    # 对照：自洽的直接构造对象可以恢复
+    control = create_runtime_from_snapshot(direct())
+    assert control.attribute("holder", "tide-lamp").value == "lin-wan"
+
+    delta = test_delta("tide-lamp", "holder", "tide-office").to_dict()
+    rogue = dict(delta, origin="executor")
+    cases = {
+        "来源绑定": (direct(lambda o: o.update(source_fingerprint="0" * 64)), "来源"),
+        "覆盖层重放": (direct(lambda o: o.update(overrides=[delta])), "覆盖层"),
+        "变更来源": (direct(lambda o: o.update(overrides=[rogue], changes=[rogue])), "executor"),
+        "时间上界": (direct(lambda o: o["clock"].update(known_horizon=2.0)), "上界"),
+    }
+    for label, (snapshot, needle) in cases.items():
+        try:
+            create_runtime_from_snapshot(snapshot)
+        except SnapshotFormatError as e:
+            assert needle in str(e), (label, str(e))
+        else:
+            raise AssertionError(f"直接构造的快照绕过了{label}")
+
+    good = direct()
+    broken = Snapshot(
+        snapshot_id=good.snapshot_id, format_version=good.format_version,
+        created_at=good.created_at, origin=good.origin,
+        source_fingerprint=good.source_fingerprint,
+        content_fingerprint="0" * 64, integrity=good.integrity, payload=good.payload)
+    try:
+        create_runtime_from_snapshot(broken)
+    except SnapshotFormatError as e:
+        assert "内容指纹" in str(e)
+    else:
+        raise AssertionError("内容指纹不自洽却没被拒绝")
+
+
+def check_overlay_order_is_canonical_and_history_keeps_order():
+    state = load_world_state(GREY_HARBOR)
+    base_text = state_to_text(state)
+    fp = content_fingerprint(base_text)
+    # 提交顺序故意与轴序相反：这样「变更历史被重排」才测得出来
+    first = test_delta("tide-lamp", "location", "grey-harbor", reason="一").to_dict()
+    second = test_delta("tide-lamp", "holder", "tide-office", reason="二").to_dict()
+    changes = [first, second]
+
+    def snapshot_with(overrides) -> Snapshot:
+        obj = {"base_state": base_text, "changes": changes,
+               "clock": {"now": None, "known_horizon": 4.0, "anchor": "unanchored"},
+               "overrides": overrides, "source_fingerprint": fp}
+        payload = canonical_json(obj)
+        return Snapshot(
+            snapshot_id=SnapshotId("o"), format_version=SNAPSHOT_FORMAT_VERSION,
+            created_at="2026-01-01T00:00:00Z",
+            origin=SnapshotOrigin("runtime", None, None),
+            source_fingerprint=fp, content_fingerprint=content_fingerprint(payload),
+            integrity="0" * 64, payload=payload)
+
+    forward = create_runtime_from_snapshot(snapshot_with([first, second]))
+    reversed_ = create_runtime_from_snapshot(snapshot_with([second, first]))
+    # 覆盖层按 (axis, subject) 规范化：两种输入顺序恢复后再拍快照，内容指纹相同
+    left = forward.snapshot(snapshot_id="a", created_at="2026-01-01T00:00:00Z")
+    right = reversed_.snapshot(snapshot_id="b", created_at="2026-01-01T00:00:00Z")
+    assert left.content_fingerprint == right.content_fingerprint
+    assert [(d.axis, d.subject) for d in forward.overrides()] == [
+        ("holder", "tide-lamp"), ("location", "tide-lamp")]
+    # 变更历史严格保留提交顺序
+    assert [d.reason for d in forward.changes()] == ["一", "二"]
+    assert [d.reason for d in reversed_.changes()] == ["一", "二"]
 
 
 def check_in_memory_snapshot_cannot_bypass_semantics():
@@ -1574,7 +1700,10 @@ CHECKS = [
     ("R26 覆盖层与变更历史不一致：拒绝", check_r26_overrides_must_match_history),
     ("R28 并发保存同一路径：只允许一个成功", check_r28_concurrent_save_allows_only_one),
     ("R30 已知上界与基础时间线绑定：过低、过高、错误为 None、伪造", check_r30_horizon_is_bound_to_base_timeline),
-    ("R31 嵌套列表与字典被递归冻结，不污染共享状态", check_r31_nested_values_are_frozen),
+    ("R31 嵌套容器在载入时规范化，首次序列化即稳定", check_r31_nested_values_are_normalized_at_load),
+    ("真正共享同一基础状态的两个实例", check_shared_base_two_instances),
+    ("直接构造的 Snapshot 对象不能绕过恢复入口的语义校验", check_direct_snapshot_object_cannot_bypass),
+    ("覆盖层顺序规范化，变更历史保留提交顺序", check_overlay_order_is_canonical_and_history_keeps_order),
     ("直接构造的内存快照不能绕过来源绑定与覆盖层重放", check_in_memory_snapshot_cannot_bypass_semantics),
     ("身份类型拒绝空值与错误类型", check_identity_rejects_empty_and_wrong_types),
     ("写失败时只清理本次调用创建的文件", check_save_cleanup_only_removes_own_file),

@@ -7,8 +7,9 @@
 运行身份、快照身份与创建时间**不进**内容指纹，所以「相同逻辑状态、不同身份」的指纹相同；
 它们进完整性哈希，所以两份文档的完整性不同。
 
-加载顺序：解析 → 格式版本 → 必填字段与类型 → 完整性 → 内容指纹 → 语义一致性（含基础状态
-能否重建）。任何一步不过都明确拒绝，不静默降级、不重读世界目录。
+**语义校验只有一套**：`validate_snapshot_semantics()` 被文件加载（`from_document`）、创建
+（`build`）与公开的内存恢复入口（`create_runtime_from_snapshot`）共用——直接构造
+`Snapshot` 对象绕不过它。
 """
 from __future__ import annotations
 
@@ -27,6 +28,14 @@ from .serde import SnapshotError, canonical_json, state_from_text
 SNAPSHOT_FORMAT_VERSION = 1
 ORIGIN_KINDS = ("initial", "runtime", "snapshot")
 PAYLOAD_KEYS = ("base_state", "changes", "clock", "overrides", "source_fingerprint")
+
+
+class SnapshotFormatError(SnapshotError):
+    """快照格式不兼容、字段缺失、类型错或语义不自洽。"""
+
+
+class SnapshotIntegrityError(SnapshotError):
+    """快照完整性或内容指纹不符（被改动或已损坏）。"""
 
 
 def _replay(changes) -> dict:
@@ -66,12 +75,62 @@ def check_horizon_binding(declared, state):
     return actual
 
 
-class SnapshotFormatError(SnapshotError):
-    """快照格式不兼容、字段缺失或类型错。"""
+def _clock_of(payload) -> WorldClock:
+    try:
+        return WorldClock.from_dict(payload["clock"])
+    except (ClockError, KeyError, TypeError) as e:
+        raise SnapshotFormatError(f"快照里的世界时钟不合法：{e}") from e
 
 
-class SnapshotIntegrityError(SnapshotError):
-    """快照完整性或内容指纹不符（被改动或已损坏）。"""
+def _deltas_of(payload, key: str) -> tuple[StateDelta, ...]:
+    items = payload[key]
+    if not isinstance(items, list):
+        raise SnapshotFormatError(f"payload.{key} 必须是列表")
+    out = []
+    for i, item in enumerate(items):
+        try:
+            out.append(StateDelta.from_dict(item))
+        except DeltaError as e:
+            raise SnapshotFormatError(f"payload.{key}[{i}] 不合法：{e}") from e
+    return tuple(out)
+
+
+def validate_snapshot_semantics(snapshot: "Snapshot", *, rebuild_state: bool):
+    """跨字段语义校验——文件加载、创建与公开的内存恢复入口共用同一套。
+
+    任何一步不过都明确拒绝。`rebuild_state=False` 时不重建基础状态（创建快照的热路径不做
+    O(n) 解析），上界绑定留给加载与恢复入口；返回重建出的基础状态（未重建则为 `None`）。
+    """
+    try:
+        payload = json.loads(snapshot.payload)
+    except json.JSONDecodeError as e:
+        raise SnapshotFormatError(f"payload 不是合法 JSON：{e}") from e
+    if not isinstance(payload, dict):
+        raise SnapshotFormatError("payload 必须是对象")
+    for key in PAYLOAD_KEYS:
+        if key not in payload:
+            raise SnapshotFormatError(f"payload 缺字段 `{key}`")
+    if not isinstance(payload["base_state"], str):
+        raise SnapshotFormatError("payload.base_state 必须是字符串")
+    if content_fingerprint(snapshot.payload) != snapshot.content_fingerprint:
+        raise SnapshotFormatError("快照的内容指纹与 payload 不符")
+    if payload["source_fingerprint"] != snapshot.source_fingerprint:
+        raise SnapshotFormatError("payload.source_fingerprint 与快照的 source_fingerprint 不一致")
+    if content_fingerprint(payload["base_state"]) != snapshot.source_fingerprint:
+        raise SnapshotFormatError("来源指纹与基础状态内容不符："
+                                  "source_fingerprint 不是这份基础状态的指纹")
+    clock = _clock_of(payload)
+    overrides = _deltas_of(payload, "overrides")
+    changes = _deltas_of(payload, "changes")
+    _check_overrides_match_history(overrides, changes)
+    if not rebuild_state:
+        return None
+    try:
+        state = state_from_text(payload["base_state"])
+    except SnapshotError as e:
+        raise SnapshotFormatError(f"payload.base_state 不是合法的世界状态：{e}") from e
+    check_horizon_binding(clock.known_horizon, state)
+    return state
 
 
 @dataclass(frozen=True)
@@ -126,17 +185,6 @@ class Snapshot:
         identity = as_snapshot_id(snapshot_id)
         overrides = tuple(overrides)
         changes = tuple(changes)
-        # 直接构造的内存快照不能绕过文件加载时的语义校验
-        for label, items in (("overrides", overrides), ("changes", changes)):
-            for i, delta in enumerate(items):
-                try:
-                    delta.validate()
-                except DeltaError as e:
-                    raise SnapshotFormatError(f"{label}[{i}] 不合法：{e}") from e
-        if content_fingerprint(base_state_text) != source_fingerprint:
-            raise SnapshotFormatError("来源指纹与基础状态内容不符："
-                                      "source_fingerprint 不是这份基础状态的指纹")
-        _check_overrides_match_history(overrides, changes)
         payload_obj = {
             "base_state": base_state_text,
             "changes": [delta.to_dict() for delta in changes],
@@ -154,7 +202,7 @@ class Snapshot:
             "content_fingerprint": content_fingerprint(payload),
             "payload": payload_obj,
         }
-        return cls(
+        snapshot = cls(
             snapshot_id=identity,
             format_version=SNAPSHOT_FORMAT_VERSION,
             created_at=created_at,
@@ -164,6 +212,9 @@ class Snapshot:
             integrity=content_fingerprint(canonical_json(body)),
             payload=payload,
         )
+        # 直接构造的内存快照不能绕过文件加载时的语义校验
+        validate_snapshot_semantics(snapshot, rebuild_state=False)
+        return snapshot
 
     # ---- 物化（每次都是新对象） ------------------------------------------
 
@@ -177,28 +228,13 @@ class Snapshot:
         return state_from_text(self.base_state_text())
 
     def clock(self) -> WorldClock:
-        try:
-            return WorldClock.from_dict(self.payload_dict()["clock"])
-        except (ClockError, KeyError, TypeError) as e:
-            raise SnapshotFormatError(f"快照里的世界时钟不合法：{e}") from e
+        return _clock_of(self.payload_dict())
 
     def overrides(self) -> tuple[StateDelta, ...]:
-        return self._deltas("overrides")
+        return _deltas_of(self.payload_dict(), "overrides")
 
     def changes(self) -> tuple[StateDelta, ...]:
-        return self._deltas("changes")
-
-    def _deltas(self, key: str) -> tuple[StateDelta, ...]:
-        items = self.payload_dict()[key]
-        if not isinstance(items, list):
-            raise SnapshotFormatError(f"payload.{key} 必须是列表")
-        out = []
-        for i, item in enumerate(items):
-            try:
-                out.append(StateDelta.from_dict(item))
-            except DeltaError as e:
-                raise SnapshotFormatError(f"payload.{key}[{i}] 不合法：{e}") from e
-        return tuple(out)
+        return _deltas_of(self.payload_dict(), "changes")
 
     # ---- 文档 ------------------------------------------------------------
 
@@ -235,6 +271,7 @@ class Snapshot:
         payload_obj = document["payload"]
         if not isinstance(payload_obj, dict):
             raise SnapshotFormatError("快照的 payload 必须是对象")
+        # 字段与类型属于格式层：先于完整性检查，坏文档在这里就被点名
         for key in PAYLOAD_KEYS:
             if key not in payload_obj:
                 raise SnapshotFormatError(f"payload 缺字段 `{key}`")
@@ -260,19 +297,5 @@ class Snapshot:
             integrity=document["integrity"],
             payload=payload,
         )
-        # 语义一致性：坏数据在加载时就被拒绝，而不是等到取状态时
-        if payload_obj["source_fingerprint"] != document["source_fingerprint"]:
-            raise SnapshotFormatError("payload.source_fingerprint 与文档的 source_fingerprint 不一致")
-        if content_fingerprint(payload_obj["base_state"]) != document["source_fingerprint"]:
-            raise SnapshotFormatError("来源指纹与基础状态内容不符："
-                                      "source_fingerprint 不是这份基础状态的指纹")
-        snapshot.clock()
-        overrides = snapshot.overrides()
-        changes = snapshot.changes()
-        _check_overrides_match_history(overrides, changes)
-        try:
-            state = state_from_text(payload_obj["base_state"])
-        except SnapshotError as e:
-            raise SnapshotFormatError(f"payload.base_state 不是合法的世界状态：{e}") from e
-        check_horizon_binding(snapshot.clock().known_horizon, state)
+        validate_snapshot_semantics(snapshot, rebuild_state=True)
         return snapshot
