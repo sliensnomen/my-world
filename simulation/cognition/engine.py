@@ -133,17 +133,13 @@ class _BatchBuilder:
         if sid not in self._staged:
             mind = self.engine._minds.get(sid)
             if mind is not None:
-                self._obs_seq[sid] = len(mind.observations) + 1
-                self._ev_seq[sid] = max(mind.evidence.keys(), default=0) + 1
-                self._rev_seq[sid] = len(mind.revisions) + 1
-                self._rcpt_seq[sid] = len(mind.receipts) + 1
                 mind_for_plan = mind
             else:
-                self._obs_seq[sid] = 1
-                self._ev_seq[sid] = 1
-                self._rev_seq[sid] = 1
-                self._rcpt_seq[sid] = 1
                 mind_for_plan = Mind(sid, self.engine._history_ref)
+            self._obs_seq[sid] = len(mind_for_plan.observations) + 1
+            self._ev_seq[sid] = max(mind_for_plan.evidence.keys(), default=0) + 1
+            self._rev_seq[sid] = len(mind_for_plan.revisions) + 1
+            self._rcpt_seq[sid] = len(mind_for_plan.receipts) + 1
             self._staged[sid] = {
                 "mind_for_plan": mind_for_plan,
                 "observations": [], "new_evidence": [], "retractions": {},

@@ -1061,8 +1061,8 @@ def check_c44():
         n_before = len(eng.view_for("wangwu").observations)
         snap = CognitionSnapshot.capture(eng)
         restored = snap.restore(visibility_rules=std_rules())
-        assert restored.consumed_count == eng.consumed_count
-        assert restored.sync() == 0, "字段 C44 恢复后立即 sync 又重复消费了正式事件"
+        assert restored.consumed_count == eng.consumed_count, f"字段 consumed_count 恢复后游标改变: {restored.consumed_count} != {eng.consumed_count}"
+        assert restored.sync() == 0, "字段 consumed_count / sync 恢复后立即 sync 又重复消费了正式事件"
         assert len(restored.view_for("wangwu").observations) == n_before, "字段 C44 恢复后观察数量重复增加"
         # 在恢复出的客观运行实例上继续执行新事件，只消费新事件
         e03_new = exec_engine(restored.runtime)
