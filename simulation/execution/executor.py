@@ -37,6 +37,19 @@ class ExecutionEngine:
     def ledger(self) -> tuple[ExecutionRecord, ...]:
         return tuple(self._ledger)
 
+    def load_records(self, records) -> None:
+        """把恢复出来的已提交记录装入账本：序列号必须连续、事件 ID 不得重复。"""
+        items = list(records)
+        for i, record in enumerate(items):
+            if not isinstance(record, ExecutionRecord):
+                raise SnapshotError("账本项必须是 ExecutionRecord")
+            if record.sequence != i:
+                raise SnapshotError(f"账本序号不连续：期望 {i}，得到 {record.sequence}")
+        ids = [r.event_id.value for r in items]
+        if len(set(ids)) != len(ids):
+            raise SnapshotError("账本里出现重复的事件 ID")
+        self._ledger = items
+
     @property
     def attempts(self) -> tuple[ExecutionResult, ...]:
         """非 Committed 的处理结果（仅进程内参考，**不写入快照正式历史**）。"""

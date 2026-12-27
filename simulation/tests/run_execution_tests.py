@@ -478,6 +478,94 @@ def check_executor_stale_duplicates_and_bounds():
         assert engine.ledger == ()
 
 
+def check_execution_snapshot_save_restore_and_replay():
+    from simulation.execution import EffectiveWorld
+    from simulation.execution.executor import ExecutionEngine
+    from simulation.execution.snapshot import (ExecutionSnapshot, load_execution_snapshot,
+                                               save_execution_snapshot)
+    from simulation.runtime import save_snapshot
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = make_harbor(Path(tmp))
+        engine = _engine()
+        a = engine.execute(custody_proposal(event_id="ev-a", receiver="wangwu"), runtime)
+        b = engine.execute(custody_proposal(event_id="ev-b", actor="wangwu", receiver="zhangsan"), runtime)
+        assert a.status == "Committed" and b.status == "Committed"
+
+        snap = ExecutionSnapshot.capture(runtime, engine.ledger, created_at="2026-01-01T00:00:00Z")
+        path = Path(tmp) / "store" / "exec.json"
+        save_execution_snapshot(snap, path)
+        restored_engine = _engine()
+        loaded = load_execution_snapshot(path, engine=restored_engine)
+        restored = loaded.restore()
+        eff = EffectiveWorld(restored)
+        assert eff.effective("custodian", "tongdeng").value == "zhangsan"
+        assert restored.clock().now == runtime.clock().now == 5.0
+        assert restored.state_version == runtime.state_version
+        assert len(restored_engine.ledger) == 2
+        assert [r.event_id.value for r in restored_engine.ledger] == ["ev-a", "ev-b"]
+
+        # E26：恢复后重复执行旧事件 → 不重复生效
+        ledger_before = len(restored_engine.ledger)
+        dup = restored_engine.execute(custody_proposal(event_id="ev-a", receiver="wangwu"), restored)
+        assert dup.status == "Duplicate" and len(restored_engine.ledger) == ledger_before
+
+        # E27：重放与实际执行结果一致
+        replayed = restored_engine.replay(loaded.pr02_snapshot(), loaded.records())
+        assert EffectiveWorld(replayed).effective("custodian", "tongdeng").value == "zhangsan"
+        assert EffectiveWorld(replayed).effective("holder", "tongdeng").value == "licheng"
+
+        # E30 预备：从同一快照恢复两个实例 → 原快照不变、两个未来彼此独立
+        e1, e2 = _engine(), _engine()
+        r1 = loaded.restore(engine=e1)
+        r2 = loaded.restore(engine=e2)
+        e1.execute(custody_proposal(event_id="ev-c", actor="zhangsan", receiver="wangwu"), r1)
+        assert EffectiveWorld(r1).effective("custodian", "tongdeng").value == "wangwu"
+        assert EffectiveWorld(r2).effective("custodian", "tongdeng").value == "zhangsan"
+        assert len(loaded.records()) == 2
+
+
+def check_execution_snapshot_rejects_v1_and_bad_history():
+    from simulation.execution.snapshot import (ExecutionSnapshot, load_execution_snapshot,
+                                               save_execution_snapshot)
+    from simulation.runtime import save_snapshot
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = make_harbor(Path(tmp))
+        engine = _engine()
+        engine.execute(custody_proposal(), runtime)
+        snap = ExecutionSnapshot.capture(runtime, engine.ledger, created_at="2026-01-01T00:00:00Z")
+        path = Path(tmp) / "good.json"
+        save_execution_snapshot(snap, path)
+
+        # PR 02 的 v1 裸快照直接交给执行快照加载器 → 拒绝
+        bare = runtime.snapshot(snapshot_id="bare", created_at="2026-01-01T00:00:00Z")
+        bare_path = Path(tmp) / "bare.json"
+        save_snapshot(bare, bare_path)
+        try:
+            load_execution_snapshot(bare_path)
+        except SnapshotError:
+            pass
+        else:
+            raise AssertionError("PR 02 v1 裸快照没被拒绝")
+
+        # E28：记录与状态差分不一致（篡改账本差分但重算外层完整性）→ 拒绝恢复/加载
+        doc = snap.to_document()
+        doc["ledger"][0]["deltas"][0]["value"] = "zhangsan"
+        from simulation.runtime.identity import content_fingerprint
+        from simulation.runtime.serde import canonical_json
+        body = {k: v for k, v in doc.items() if k != "integrity"}
+        doc["integrity"] = content_fingerprint(canonical_json(body))
+        bad_path = Path(tmp) / "bad.json"
+        bad_path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        try:
+            load_execution_snapshot(bad_path)
+        except SnapshotError as e:
+            assert str(e)
+        else:
+            raise AssertionError("账本与差分不一致的快照没被拒绝")
+
+
 CHECKS = [
     ("事件身份类型与混用拒绝", check_event_identity_types),
     ("提案校验、内容指纹与禁带差分/验证结果", check_proposal_validation_and_digest),
@@ -488,6 +576,8 @@ CHECKS = [
     ("位置变化规则的前置条件与显式通行关系", check_relocation_rule_preconditions),
     ("执行流程与只读验证", check_executor_flow_and_read_only_validate),
     ("过期验证、防重复、越界写入拒绝", check_executor_stale_duplicates_and_bounds),
+    ("执行快照保存恢复、重放与隔离", check_execution_snapshot_save_restore_and_replay),
+    ("执行快照拒绝 PR 02 v1 与坏历史", check_execution_snapshot_rejects_v1_and_bad_history),
 ]
 
 

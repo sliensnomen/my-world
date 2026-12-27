@@ -236,7 +236,8 @@ def create_runtime(source, *, runtime_id=None) -> Runtime:
         origin=RuntimeOrigin("initial"))
 
 
-def create_runtime_from_snapshot(snapshot: Snapshot, *, runtime_id=None) -> Runtime:
+def create_runtime_from_snapshot(snapshot: Snapshot, *, runtime_id=None,
+                                state_version: int = 0) -> Runtime:
     """从快照创建运行实例：不读世界目录，来源关系记在 `RuntimeOrigin` 里。
 
     时钟的 `anchor` 保持快照里的原值（它记录「这个时间值当初是怎么锚定的」）；「从快照恢复」
@@ -250,4 +251,5 @@ def create_runtime_from_snapshot(snapshot: Snapshot, *, runtime_id=None) -> Runt
         overrides={(delta.axis, delta.subject): delta for delta in snapshot.overrides()},
         changes=snapshot.changes(),
         origin=RuntimeOrigin("snapshot", snapshot.snapshot_id),
+        state_version=state_version,
     )
