@@ -12,9 +12,17 @@ from .clock import ClockError, WorldClock, finite_number
 from .deltas import ALLOWED_ORIGINS, AXES, DeltaError, StateDelta
 from .identity import (RuntimeId, SnapshotId, content_fingerprint, new_runtime_id,
                        new_snapshot_id)
+from .runtime import (InitialState, Runtime, RuntimeOrigin, create_runtime,
+                      create_runtime_from_snapshot)
+from .serde import SnapshotError, canonical_json, state_from_text, state_to_text
+from .snapshot import (SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotFormatError,
+                       SnapshotIntegrityError, SnapshotOrigin)
 
 __all__ = [
-    "ALLOWED_ORIGINS", "AXES", "ClockError", "DeltaError", "RuntimeId", "SnapshotId",
-    "StateDelta", "WorldClock", "content_fingerprint", "finite_number",
-    "new_runtime_id", "new_snapshot_id",
+    "ALLOWED_ORIGINS", "AXES", "ClockError", "DeltaError", "InitialState", "Runtime",
+    "RuntimeId", "RuntimeOrigin", "SNAPSHOT_FORMAT_VERSION", "Snapshot", "SnapshotError",
+    "SnapshotFormatError", "SnapshotId", "SnapshotIntegrityError", "SnapshotOrigin",
+    "StateDelta", "WorldClock", "canonical_json", "content_fingerprint",
+    "create_runtime", "create_runtime_from_snapshot", "finite_number",
+    "new_runtime_id", "new_snapshot_id", "state_from_text", "state_to_text",
 ]

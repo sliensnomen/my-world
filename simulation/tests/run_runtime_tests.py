@@ -33,6 +33,8 @@ from simulation import load_world_state  # noqa: E402
 from simulation.runtime.snapshot import (SNAPSHOT_FORMAT_VERSION, Snapshot,  # noqa: E402
                                          SnapshotFormatError, SnapshotIntegrityError,
                                          SnapshotOrigin)
+from simulation.runtime.runtime import (InitialState, create_runtime,  # noqa: E402
+                                        create_runtime_from_snapshot)
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -475,6 +477,216 @@ def check_snapshot_state_is_a_fresh_object():
     assert snapshot.state().holder("tide-lamp").candidates[0].support[0].card_id != "篡改"
 
 
+# ---- 4. 运行实例（R01–R03、R05–R07、R09、R15、R16） ------------------------
+
+def _two_runtimes():
+    base = InitialState.from_state(load_world_state(GREY_HARBOR))
+    return create_runtime(base), create_runtime(base)
+
+
+def check_r01_runtime_inherits_world():
+    state = load_world_state(GREY_HARBOR)
+    runtime = create_runtime(state)
+    assert isinstance(runtime.runtime_id, RuntimeId)
+    assert runtime.origin.kind == "initial"
+    assert runtime.source_fingerprint == content_fingerprint(state_to_text(state))
+    assert runtime.state().to_dict() == state.to_dict()
+    holder = runtime.attribute("holder", "tide-lamp")
+    assert holder.value == "lin-wan"
+    assert [e.card_id for e in holder.candidates[0].support] == ["ev-tide-transfer"]
+    assert runtime.clock().now is None
+    assert runtime.clock().known_horizon == 4.0
+    assert runtime.overrides() == () and runtime.changes() == ()
+    try:
+        runtime.attribute("holder", "no-such-id")
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("未知 id 却没抛 KeyError")
+
+
+def check_r02_two_runtimes_share_initial_content():
+    a, b = _two_runtimes()
+    assert a.runtime_id != b.runtime_id
+    assert a.state().to_dict() == b.state().to_dict()
+    assert a.source_fingerprint == b.source_fingerprint
+    assert a.snapshot(snapshot_id="a", created_at="2026-01-01T00:00:00Z").content_fingerprint == \
+        b.snapshot(snapshot_id="b", created_at="2026-01-02T00:00:00Z").content_fingerprint
+
+
+def check_r03_change_in_a_does_not_touch_b():
+    a, b = _two_runtimes()
+    before = b.snapshot(snapshot_id="b0", created_at="2026-01-01T00:00:00Z").content_fingerprint
+    a.commit(test_delta("tide-lamp", "holder", "tide-office", reason="A 改"))
+    a.advance_clock(6.0)
+    after = b.snapshot(snapshot_id="b1", created_at="2026-01-01T00:00:00Z").content_fingerprint
+    assert after == before
+    assert b.override("holder", "tide-lamp") is None
+    assert b.changes() == ()
+    assert b.clock().now is None
+    assert a.override("holder", "tide-lamp").value == "tide-office"
+    assert a.clock().now == 6.0
+    # 基础状态没被写：属性层仍是 PR 01 语义
+    assert a.attribute("holder", "tide-lamp").value == "lin-wan"
+
+
+def check_r05_old_snapshot_survives_later_changes():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    old = runtime.snapshot(snapshot_id="s-old", created_at="2026-01-01T00:00:00Z")
+    fingerprint = old.content_fingerprint
+    state_before = old.state().to_dict()
+    runtime.commit(test_delta("tide-lamp", "holder", "tide-office"))
+    runtime.advance_clock(9.0)
+    assert old.content_fingerprint == fingerprint
+    assert old.state().to_dict() == state_before
+    assert old.overrides() == () and old.clock().now is None
+    new = runtime.snapshot(snapshot_id="s-new", created_at="2026-01-02T00:00:00Z")
+    assert new.content_fingerprint != fingerprint
+    assert new.overrides()[0].value == "tide-office"
+
+
+def check_r06_restore_from_snapshot_is_identical():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    runtime.commit(test_delta("tide-lamp", "holder", "tide-office", reason="r"))
+    runtime.advance_clock(7.0)
+    snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    restored = create_runtime_from_snapshot(snapshot)
+    assert restored.runtime_id != runtime.runtime_id
+    assert restored.origin.kind == "snapshot"
+    assert restored.origin.parent_snapshot_id == "s"
+    assert restored.state().to_dict() == runtime.state().to_dict()
+    assert restored.clock().to_dict() == runtime.clock().to_dict()
+    assert restored.overrides() == runtime.overrides()
+    assert restored.changes() == runtime.changes()
+    assert restored.source_fingerprint == runtime.source_fingerprint
+    _assert_attribute_equal(restored.attribute("holder", "tide-lamp"),
+                            runtime.attribute("holder", "tide-lamp"), "holder")
+    # 恢复后时钟同样不得倒退
+    try:
+        restored.advance_clock(6.0)
+    except ClockError:
+        pass
+    else:
+        raise AssertionError("恢复后时钟倒退却没被拒绝")
+    # 恢复出来的实例再拍快照，逻辑内容与原快照一致
+    again = restored.snapshot(snapshot_id="s2", created_at="2026-01-03T00:00:00Z")
+    assert again.content_fingerprint == snapshot.content_fingerprint
+
+
+def check_r07_two_runtimes_from_one_snapshot_are_isolated():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    runtime.commit(test_delta("tide-lamp", "holder", "tide-office"))
+    snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    left = create_runtime_from_snapshot(snapshot)
+    right = create_runtime_from_snapshot(snapshot)
+    assert left.runtime_id != right.runtime_id
+    left.commit(test_delta("tide-lamp", "holder", "lin-wan", reason="左"))
+    left.advance_clock(8.0)
+    assert right.override("holder", "tide-lamp").value == "tide-office"
+    assert right.changes() == snapshot.changes()
+    assert right.clock().now is None
+    assert snapshot.overrides()[0].value == "tide-office"
+
+
+def check_r09_clock_advances_on_instance():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    assert runtime.clock().now is None and runtime.clock().known_horizon == 4.0
+    try:
+        runtime.advance_clock(3.0)
+    except ClockError as e:
+        assert "known_horizon" in str(e)
+    else:
+        raise AssertionError("早于已知上界却没被拒绝")
+    assert runtime.advance_clock(4.0).now == 4.0
+    assert runtime.advance_clock(4.0).now == 4.0
+    try:
+        runtime.advance_clock(3.9)
+    except ClockError as e:
+        assert "倒退" in str(e)
+    else:
+        raise AssertionError("倒退却没被拒绝")
+    assert runtime.clock().now == 4.0
+
+
+def check_r15_same_content_different_identity():
+    a, b = _two_runtimes()
+    sa = a.snapshot(snapshot_id="sa", created_at="2026-01-01T00:00:00Z")
+    sb = b.snapshot(snapshot_id="sb", created_at="2026-01-01T00:00:00Z")
+    assert sa.content_fingerprint == sb.content_fingerprint
+    assert sa.snapshot_id != sb.snapshot_id
+    assert sa.origin.runtime_id != sb.origin.runtime_id
+    assert sa.integrity != sb.integrity
+
+
+def check_r16_same_value_different_provenance_is_not_merged():
+    with tempfile.TemporaryDirectory() as tmp_flow, tempfile.TemporaryDirectory() as tmp_claim:
+        flow_world = make_world(Path(tmp_flow), {
+            "lamp": entity_card("lamp", "item"),
+            "keeper": entity_card("keeper"),
+            "office": entity_card("office", "faction"),
+            "ev-give": event_card("ev-give", "transfer", when_sort=1.0,
+                                  by=("office",), to=("keeper",), object=("lamp",)),
+        })
+        claim_world = make_world(Path(tmp_claim), {
+            "lamp": entity_card("lamp", "item"),
+            "keeper": entity_card("keeper", extra="owns:\n- lamp"),
+        })
+        flow = create_runtime(load_world_state(flow_world))
+        claim = create_runtime(load_world_state(claim_world))
+    assert flow.attribute("holder", "lamp").value == claim.attribute("holder", "lamp").value == "keeper"
+    assert flow.attribute("holder", "lamp").resolution == "determined"
+    assert claim.attribute("holder", "lamp").resolution == "assertion-only"
+    assert [e.card_id for e in flow.attribute("holder", "lamp").candidates[0].support] == ["ev-give"]
+    assert [e.card_id for e in claim.attribute("holder", "lamp").candidates[0].support] == ["keeper"]
+    assert flow.source_fingerprint != claim.source_fingerprint
+    # 各自存成快照再恢复，来源与证据不合并
+    flow_back = create_runtime_from_snapshot(
+        flow.snapshot(snapshot_id="f", created_at="2026-01-01T00:00:00Z"))
+    claim_back = create_runtime_from_snapshot(
+        claim.snapshot(snapshot_id="c", created_at="2026-01-01T00:00:00Z"))
+    assert flow_back.attribute("holder", "lamp").resolution == "determined"
+    assert claim_back.attribute("holder", "lamp").resolution == "assertion-only"
+    assert [e.card_id for e in claim_back.attribute("holder", "lamp").candidates[0].support] == ["keeper"]
+
+
+def check_commit_boundary_and_overrides():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    rogue = StateDelta("tide-lamp", "holder", "tide-office", "executor", "越权")
+    try:
+        runtime.commit(rogue)
+    except DeltaError as e:
+        assert "executor" in str(e)
+    else:
+        raise AssertionError("未登记来源却没被拒绝")
+    assert runtime.overrides() == () and runtime.changes() == ()
+    try:
+        runtime.commit({"subject": "x"})
+    except DeltaError:
+        pass
+    else:
+        raise AssertionError("非 StateDelta 却没被拒绝")
+    runtime.commit(test_delta("tide-lamp", "holder", "tide-office"))
+    assert runtime.override("holder", "tide-lamp").value == "tide-office"
+    runtime.commit(test_delta("tide-lamp", "holder", None, reason="撤回"))
+    assert runtime.override("holder", "tide-lamp") is None
+    assert len(runtime.changes()) == 2
+    runtime.commit(test_delta("tide-lamp", "location", "grey-harbor"))
+    runtime.commit(test_delta("tide-lamp", "holder", "lin-wan"))
+    assert [(d.axis, d.subject) for d in runtime.overrides()] == [
+        ("holder", "tide-lamp"), ("location", "tide-lamp")]
+
+
+def check_state_is_shared_and_copy_is_private():
+    runtime = create_runtime(load_world_state(GREY_HARBOR))
+    assert runtime.state() is runtime.state()
+    private = runtime.state_copy()
+    assert private is not runtime.state()
+    assert private.to_dict() == runtime.state().to_dict()
+    private.entities.clear()
+    assert runtime.state().entities
+    assert runtime.state().to_dict() != private.to_dict()
+
+
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
     ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
@@ -488,6 +700,17 @@ CHECKS = [
     ("内容指纹不含身份与创建时间", check_content_fingerprint_ignores_identity_and_time),
     ("损坏或不兼容的快照明确拒绝", check_snapshot_rejects_bad_documents),
     ("快照物化每次返回新对象", check_snapshot_state_is_a_fresh_object),
+    ("R01 从灰港创建运行实例：状态与证据继承", check_r01_runtime_inherits_world),
+    ("R02 同一底稿两个实例：身份不同、初始内容一致", check_r02_two_runtimes_share_initial_content),
+    ("R03 修改实例 A：实例 B 不受影响", check_r03_change_in_a_does_not_touch_b),
+    ("R05 快照后继续修改：旧快照不变", check_r05_old_snapshot_survives_later_changes),
+    ("R06 从快照恢复：状态、时间、证据一致", check_r06_restore_from_snapshot_is_identical),
+    ("R07 同一快照两个实例：后续变化隔离", check_r07_two_runtimes_from_one_snapshot_are_isolated),
+    ("R09 推进世界时钟：不倒退、同刻允许", check_r09_clock_advances_on_instance),
+    ("R15 相同逻辑状态、不同运行身份", check_r15_same_content_different_identity),
+    ("R16 来源不同但当前值相同：证据不合并", check_r16_same_value_different_provenance_is_not_merged),
+    ("提交边界与覆盖层（含撤回）", check_commit_boundary_and_overrides),
+    ("基础状态共享只读，state_copy 私有", check_state_is_shared_and_copy_is_private),
 ]
 
 

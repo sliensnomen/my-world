@@ -1,0 +1,187 @@
+"""运行实例：共享不可变基础状态 + 独立覆盖层与时钟。
+
+实例之间共享 PR 01 的基础状态（引用，不复制）；每个实例有自己的覆盖层、变更历史与世界
+时钟。**任何实例的修改都不得影响其他实例、历史快照或作者原始资料**——运行时不写基础状态，
+只经 `commit` / `advance_clock` 改自己的覆盖层与时钟。
+
+V1 的状态变化是运行期覆盖层（见 `deltas`）：它不进入 PR 01 的证据体系，所以属性查询
+（`attribute` / `state`）仍是 PR 01 语义，运行期声明单独由 `override` / `overrides` 给出。
+"""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from simulation.evidence import Attribute, Ordering
+from simulation.world import WorldState
+
+from .clock import ANCHOR_UNANCHORED, WorldClock
+from .deltas import ALLOWED_ORIGINS, DeltaError, StateDelta
+from .identity import RuntimeId, content_fingerprint, new_runtime_id, new_snapshot_id
+from .serde import state_to_text
+from .snapshot import Snapshot, SnapshotOrigin
+
+
+@dataclass(frozen=True)
+class InitialState:
+    """初始世界状态：共享引用 + 缓存一次的载荷文本 + 世界来源指纹。
+
+    载荷文本只序列化一次——同一底稿开多少个实例都不重复序列化基础状态。
+    """
+
+    state: WorldState
+    base_state_text: str
+    source_fingerprint: str
+
+    @classmethod
+    def from_state(cls, state: WorldState) -> "InitialState":
+        text = state_to_text(state)
+        return cls(state, text, content_fingerprint(text))
+
+
+@dataclass(frozen=True)
+class RuntimeOrigin:
+    """运行实例的来源：直接从初始状态来，还是从某个快照恢复。"""
+
+    kind: str  # "initial" | "snapshot"
+    parent_snapshot_id: str | None = None
+
+
+def _known_horizon(state: WorldState) -> float | None:
+    """初始世界时间线上最大的 when_sort；没有可定序事件则为 None（未知不转成零）。"""
+    times = [entry.when_sort for entry in state.timeline
+             if entry.ordering is Ordering.WHEN_SORT and entry.when_sort is not None]
+    return max(times) if times else None
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Runtime:
+    """一次独立运行中的模拟世界。"""
+
+    def __init__(self, *, runtime_id: RuntimeId, base: InitialState, clock: WorldClock,
+                 overrides: dict, changes, origin: RuntimeOrigin):
+        self._runtime_id = runtime_id
+        self._base = base
+        self._clock = clock
+        self._overrides = dict(overrides)
+        self._changes = list(changes)
+        self._origin = origin
+
+    # ---- 身份与来源 ------------------------------------------------------
+
+    @property
+    def runtime_id(self) -> RuntimeId:
+        return self._runtime_id
+
+    @property
+    def source_fingerprint(self) -> str:
+        return self._base.source_fingerprint
+
+    @property
+    def origin(self) -> RuntimeOrigin:
+        return self._origin
+
+    # ---- 逻辑状态 --------------------------------------------------------
+
+    def state(self) -> WorldState:
+        """基础状态（PR 01 语义）。**共享只读视图**——需要私有副本用 `state_copy()`。"""
+        return self._base.state
+
+    def state_copy(self) -> WorldState:
+        """基础状态的私有深副本（O(状态规模)）。"""
+        return copy.deepcopy(self._base.state)
+
+    def attribute(self, axis: str, subject: str) -> Attribute:
+        """属性查询走 PR 01 语义；未知 id 抛 `KeyError`。"""
+        state = self._base.state
+        if subject not in state.entities:
+            raise KeyError(f"世界里没有这个 id：{subject!r}"
+                           "（既没有卡片，也没有被任何事件或断言引用）")
+        found = state.attributes.get((axis, subject))
+        return found if found is not None else Attribute(axis, subject)
+
+    def clock(self) -> WorldClock:
+        return self._clock
+
+    # ---- 运行期覆盖层 ----------------------------------------------------
+
+    def override(self, axis: str, subject: str) -> StateDelta | None:
+        return self._overrides.get((axis, subject))
+
+    def overrides(self) -> tuple[StateDelta, ...]:
+        """当前覆盖层，按 (axis, subject) 稳定序。"""
+        return tuple(self._overrides[key] for key in sorted(self._overrides))
+
+    def changes(self) -> tuple[StateDelta, ...]:
+        """变更历史，提交顺序。"""
+        return tuple(self._changes)
+
+    def commit(self, delta) -> None:
+        """提交边界：校验 delta，并按来源注册表拒绝未登记的来源。"""
+        if not isinstance(delta, StateDelta):
+            raise DeltaError(f"提交必须是 StateDelta，得到 {type(delta).__name__}")
+        delta.validate()
+        if delta.origin not in ALLOWED_ORIGINS:
+            raise DeltaError(f"未登记的来源 {delta.origin!r}："
+                             f"V1 只接受 {sorted(ALLOWED_ORIGINS)}")
+        key = (delta.axis, delta.subject)
+        if delta.value is None:
+            self._overrides.pop(key, None)
+        else:
+            self._overrides[key] = delta
+        self._changes.append(delta)
+
+    def advance_clock(self, to) -> WorldClock:
+        """推进世界时钟（单调不倒退；同刻允许相等）。"""
+        self._clock = self._clock.advance(to)
+        return self._clock
+
+    # ---- 快照 ------------------------------------------------------------
+
+    def snapshot(self, *, snapshot_id: str | None = None,
+                 created_at: str | None = None) -> Snapshot:
+        return Snapshot.build(
+            snapshot_id=snapshot_id or str(new_snapshot_id()),
+            created_at=created_at or _utc_now(),
+            origin=SnapshotOrigin("runtime", str(self._runtime_id),
+                                  self._origin.parent_snapshot_id),
+            source_fingerprint=self._base.source_fingerprint,
+            base_state_text=self._base.base_state_text,
+            clock=self._clock,
+            overrides=self.overrides(),
+            changes=self.changes(),
+        )
+
+
+def create_runtime(source, *, runtime_id: RuntimeId | None = None) -> Runtime:
+    """从 PR 01 的世界状态（或已包装的 `InitialState`）创建运行实例。
+
+    初始世界时间不替作者选：时钟初值 `None`（未锚定），`known_horizon` 记世界已知最新时刻。
+    """
+    base = source if isinstance(source, InitialState) else InitialState.from_state(source)
+    clock = WorldClock(None, _known_horizon(base.state), ANCHOR_UNANCHORED)
+    return Runtime(runtime_id=runtime_id or new_runtime_id(), base=base, clock=clock,
+                   overrides={}, changes=(), origin=RuntimeOrigin("initial"))
+
+
+def create_runtime_from_snapshot(snapshot: Snapshot, *,
+                                 runtime_id: RuntimeId | None = None) -> Runtime:
+    """从快照创建运行实例：不读世界目录，来源关系记在 `RuntimeOrigin` 里。
+
+    时钟的 `anchor` 保持快照里的原值（它记录「这个时间值当初是怎么锚定的」）；「从快照恢复」
+    这件事由 `RuntimeOrigin` 记录，所以恢复后再拍快照，逻辑内容与原快照一致。
+    """
+    base = InitialState(snapshot.state(), snapshot.base_state_text(),
+                        snapshot.source_fingerprint)
+    return Runtime(
+        runtime_id=runtime_id or new_runtime_id(),
+        base=base,
+        clock=snapshot.clock(),
+        overrides={(delta.axis, delta.subject): delta for delta in snapshot.overrides()},
+        changes=snapshot.changes(),
+        origin=RuntimeOrigin("snapshot", snapshot.snapshot_id),
+    )
