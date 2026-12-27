@@ -4,6 +4,14 @@
 时钟。**任何实例的修改都不得影响其他实例、历史快照或作者原始资料**——运行时不写基础状态，
 只经 `commit` / `advance_clock` 改自己的覆盖层与时钟。
 
+基础状态的不可变性由三件事保证：
+
+1. 基础状态**从缓存的载荷文本重建**，所以缓存文本与实时查询永远一致，外部传入的原始对象
+   也污染不到运行实例；
+2. 三张字典换成只读视图（`MappingProxyType`），值是冻结数据类、元组不可变——改共享状态
+   会被直接拒绝；
+3. 需要可改副本时用 `state_copy()`（私有深副本）。
+
 V1 的状态变化是运行期覆盖层（见 `deltas`）：它不进入 PR 01 的证据体系，所以属性查询
 （`attribute` / `state`）仍是 PR 01 语义，运行期声明单独由 `override` / `overrides` 给出。
 """
@@ -12,33 +20,72 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import MappingProxyType
 
 from simulation.evidence import Attribute, Ordering
 from simulation.world import WorldState
 
 from .clock import ANCHOR_UNANCHORED, WorldClock
 from .deltas import ALLOWED_ORIGINS, DeltaError, StateDelta
-from .identity import RuntimeId, content_fingerprint, new_runtime_id, new_snapshot_id
-from .serde import state_to_text
+from .identity import (RuntimeId, SnapshotId, as_runtime_id, as_snapshot_id,
+                       content_fingerprint, new_runtime_id, new_snapshot_id)
+from .serde import state_from_text, state_to_text
 from .snapshot import Snapshot, SnapshotOrigin
+
+
+def _frozen_state(state: WorldState) -> WorldState:
+    """把三张字典换成只读视图；值是冻结数据类，元组不可变。"""
+    return WorldState(
+        root=state.root,
+        entities=MappingProxyType(dict(state.entities)),
+        timeline=state.timeline,
+        attributes=MappingProxyType(dict(state.attributes)),
+        existences=MappingProxyType(dict(state.existences)),
+        anomalies=state.anomalies,
+        unreadable=state.unreadable,
+        issues=state.issues,
+    )
+
+
+def _mutable_copy(state: WorldState) -> WorldState:
+    """私有可改副本：调用方自持，改不到共享基础状态。"""
+    return WorldState(
+        root=state.root,
+        entities={key: copy.deepcopy(value) for key, value in state.entities.items()},
+        timeline=tuple(copy.deepcopy(entry) for entry in state.timeline),
+        attributes={key: copy.deepcopy(value) for key, value in state.attributes.items()},
+        existences={key: copy.deepcopy(value) for key, value in state.existences.items()},
+        anomalies=tuple(copy.deepcopy(item) for item in state.anomalies),
+        unreadable=tuple(copy.deepcopy(item) for item in state.unreadable),
+        issues=tuple(state.issues),
+    )
 
 
 @dataclass(frozen=True)
 class InitialState:
-    """初始世界状态：共享引用 + 缓存一次的载荷文本 + 世界来源指纹 + 已知时间上界。
+    """初始世界状态：共享只读引用 + 缓存的载荷文本 + 世界来源指纹 + 已知时间上界。
 
-    载荷文本与已知上界都只算一次——同一底稿开多少个实例都不重复扫描或序列化基础状态。
+    `known_horizon` 是**必填**字段：`None` 表示「已算出、上界未知」，与「还没算」是两种
+    状态——创建实例不会因为它是 `None` 就重扫时间线。
     """
 
     state: WorldState
     base_state_text: str
     source_fingerprint: str
-    known_horizon: float | None = None
+    known_horizon: float | int | None
 
     @classmethod
     def from_state(cls, state: WorldState) -> "InitialState":
         text = state_to_text(state)
-        return cls(state, text, content_fingerprint(text), _known_horizon(state))
+        frozen = _frozen_state(state_from_text(text))
+        return cls(frozen, text, content_fingerprint(text), _known_horizon(frozen))
+
+    @classmethod
+    def from_snapshot(cls, snapshot: Snapshot) -> "InitialState":
+        text = snapshot.base_state_text()
+        frozen = _frozen_state(state_from_text(text))
+        return cls(frozen, text, snapshot.source_fingerprint,
+                   snapshot.clock().known_horizon)
 
 
 @dataclass(frozen=True)
@@ -46,10 +93,10 @@ class RuntimeOrigin:
     """运行实例的来源：直接从初始状态来，还是从某个快照恢复。"""
 
     kind: str  # "initial" | "snapshot"
-    parent_snapshot_id: str | None = None
+    parent_snapshot_id: SnapshotId | None = None
 
 
-def _known_horizon(state: WorldState) -> float | None:
+def _known_horizon(state: WorldState) -> float | int | None:
     """初始世界时间线上最大的 when_sort；没有可定序事件则为 None（未知不转成零）。"""
     times = [entry.when_sort for entry in state.timeline
              if entry.ordering is Ordering.WHEN_SORT and entry.when_sort is not None]
@@ -86,15 +133,23 @@ class Runtime:
     def origin(self) -> RuntimeOrigin:
         return self._origin
 
+    @property
+    def base_state_text(self) -> str:
+        """缓存的基础状态载荷文本——与 `state()` 永远一致。"""
+        return self._base.base_state_text
+
     # ---- 逻辑状态 --------------------------------------------------------
 
     def state(self) -> WorldState:
-        """基础状态（PR 01 语义）。**共享只读视图**——需要私有副本用 `state_copy()`。"""
+        """基础状态（PR 01 语义），**共享只读视图**：改它会被拒绝。
+
+        需要可改副本用 `state_copy()`。
+        """
         return self._base.state
 
     def state_copy(self) -> WorldState:
-        """基础状态的私有深副本（O(状态规模)）。"""
-        return copy.deepcopy(self._base.state)
+        """基础状态的私有可改副本（O(状态规模)）。"""
+        return _mutable_copy(self._base.state)
 
     def attribute(self, axis: str, subject: str) -> Attribute:
         """属性查询走 PR 01 语义；未知 id 抛 `KeyError`。"""
@@ -122,7 +177,7 @@ class Runtime:
         return tuple(self._changes)
 
     def commit(self, delta) -> None:
-        """提交边界：校验 delta，并按来源注册表拒绝未登记的来源。"""
+        """提交边界：校验 delta（含来源注册表），通过才写自己的覆盖层。"""
         if not isinstance(delta, StateDelta):
             raise DeltaError(f"提交必须是 StateDelta，得到 {type(delta).__name__}")
         delta.validate()
@@ -143,12 +198,12 @@ class Runtime:
 
     # ---- 快照 ------------------------------------------------------------
 
-    def snapshot(self, *, snapshot_id: str | None = None,
-                 created_at: str | None = None) -> Snapshot:
+    def snapshot(self, *, snapshot_id=None, created_at: str | None = None) -> Snapshot:
+        identity = (new_snapshot_id() if snapshot_id is None else as_snapshot_id(snapshot_id))
         return Snapshot.build(
-            snapshot_id=snapshot_id or str(new_snapshot_id()),
+            snapshot_id=identity,
             created_at=created_at or _utc_now(),
-            origin=SnapshotOrigin("runtime", str(self._runtime_id),
+            origin=SnapshotOrigin("runtime", self._runtime_id,
                                   self._origin.parent_snapshot_id),
             source_fingerprint=self._base.source_fingerprint,
             base_state_text=self._base.base_state_text,
@@ -158,29 +213,28 @@ class Runtime:
         )
 
 
-def create_runtime(source, *, runtime_id: RuntimeId | None = None) -> Runtime:
+def create_runtime(source, *, runtime_id=None) -> Runtime:
     """从 PR 01 的世界状态（或已包装的 `InitialState`）创建运行实例。
 
     初始世界时间不替作者选：时钟初值 `None`（未锚定），`known_horizon` 记世界已知最新时刻。
     """
     base = source if isinstance(source, InitialState) else InitialState.from_state(source)
-    horizon = base.known_horizon if base.known_horizon is not None else _known_horizon(base.state)
-    clock = WorldClock(None, horizon, ANCHOR_UNANCHORED)
-    return Runtime(runtime_id=runtime_id or new_runtime_id(), base=base, clock=clock,
-                   overrides={}, changes=(), origin=RuntimeOrigin("initial"))
+    clock = WorldClock(None, base.known_horizon, ANCHOR_UNANCHORED)
+    return Runtime(
+        runtime_id=new_runtime_id() if runtime_id is None else as_runtime_id(runtime_id),
+        base=base, clock=clock, overrides={}, changes=(),
+        origin=RuntimeOrigin("initial"))
 
 
-def create_runtime_from_snapshot(snapshot: Snapshot, *,
-                                 runtime_id: RuntimeId | None = None) -> Runtime:
+def create_runtime_from_snapshot(snapshot: Snapshot, *, runtime_id=None) -> Runtime:
     """从快照创建运行实例：不读世界目录，来源关系记在 `RuntimeOrigin` 里。
 
     时钟的 `anchor` 保持快照里的原值（它记录「这个时间值当初是怎么锚定的」）；「从快照恢复」
     这件事由 `RuntimeOrigin` 记录，所以恢复后再拍快照，逻辑内容与原快照一致。
     """
-    base = InitialState(snapshot.state(), snapshot.base_state_text(),
-                        snapshot.source_fingerprint, snapshot.clock().known_horizon)
+    base = InitialState.from_snapshot(snapshot)
     return Runtime(
-        runtime_id=runtime_id or new_runtime_id(),
+        runtime_id=new_runtime_id() if runtime_id is None else as_runtime_id(runtime_id),
         base=base,
         clock=snapshot.clock(),
         overrides={(delta.axis, delta.subject): delta for delta in snapshot.overrides()},

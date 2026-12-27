@@ -19,7 +19,8 @@ from simulation.world import WorldState
 
 from .clock import ClockError, WorldClock
 from .deltas import DeltaError, StateDelta
-from .identity import content_fingerprint
+from .identity import (RuntimeId, SnapshotId, as_runtime_id, as_snapshot_id,
+                       content_fingerprint)
 from .serde import SnapshotError, canonical_json, state_from_text
 
 SNAPSHOT_FORMAT_VERSION = 1
@@ -37,15 +38,17 @@ class SnapshotIntegrityError(SnapshotError):
 
 @dataclass(frozen=True)
 class SnapshotOrigin:
-    """来源关系：哪个运行实例、哪个父快照产生了它。"""
+    """来源关系：哪个运行实例、哪个父快照产生了它（内部是类型化身份）。"""
 
     kind: str
-    runtime_id: str | None = None
-    parent_snapshot_id: str | None = None
+    runtime_id: RuntimeId | None = None
+    parent_snapshot_id: SnapshotId | None = None
 
     def to_dict(self) -> dict:
-        return {"kind": self.kind, "runtime_id": self.runtime_id,
-                "parent_snapshot_id": self.parent_snapshot_id}
+        return {"kind": self.kind,
+                "runtime_id": None if self.runtime_id is None else self.runtime_id.value,
+                "parent_snapshot_id": (None if self.parent_snapshot_id is None
+                                       else self.parent_snapshot_id.value)}
 
     @classmethod
     def from_dict(cls, data) -> "SnapshotOrigin":
@@ -61,12 +64,15 @@ class SnapshotOrigin:
             value = data[name]
             if value is not None and not isinstance(value, str):
                 raise SnapshotFormatError(f"origin.{name} 必须是字符串或 null")
-        return cls(kind, data["runtime_id"], data["parent_snapshot_id"])
+        runtime_id = None if data["runtime_id"] is None else as_runtime_id(data["runtime_id"])
+        parent = (None if data["parent_snapshot_id"] is None
+                  else as_snapshot_id(data["parent_snapshot_id"]))
+        return cls(kind, runtime_id, parent)
 
 
 @dataclass(frozen=True)
 class Snapshot:
-    snapshot_id: str
+    snapshot_id: SnapshotId
     format_version: int
     created_at: str
     origin: SnapshotOrigin
@@ -76,9 +82,10 @@ class Snapshot:
     payload: str
 
     @classmethod
-    def build(cls, *, snapshot_id: str, created_at: str, origin: SnapshotOrigin,
+    def build(cls, *, snapshot_id, created_at: str, origin: SnapshotOrigin,
               source_fingerprint: str, base_state_text: str, clock: WorldClock,
               overrides, changes) -> "Snapshot":
+        identity = as_snapshot_id(snapshot_id)
         payload_obj = {
             "base_state": base_state_text,
             "changes": [delta.to_dict() for delta in changes],
@@ -88,7 +95,7 @@ class Snapshot:
         }
         payload = canonical_json(payload_obj)
         body = {
-            "snapshot_id": snapshot_id,
+            "snapshot_id": identity.value,
             "format_version": SNAPSHOT_FORMAT_VERSION,
             "created_at": created_at,
             "origin": origin.to_dict(),
@@ -97,7 +104,7 @@ class Snapshot:
             "payload": payload_obj,
         }
         return cls(
-            snapshot_id=snapshot_id,
+            snapshot_id=identity,
             format_version=SNAPSHOT_FORMAT_VERSION,
             created_at=created_at,
             origin=origin,
@@ -146,7 +153,7 @@ class Snapshot:
 
     def document(self) -> dict:
         return {
-            "snapshot_id": self.snapshot_id,
+            "snapshot_id": self.snapshot_id.value,
             "format_version": self.format_version,
             "created_at": self.created_at,
             "origin": self.origin.to_dict(),
@@ -193,7 +200,7 @@ class Snapshot:
             raise SnapshotIntegrityError("快照内容指纹与 payload 不符")
 
         snapshot = cls(
-            snapshot_id=document["snapshot_id"],
+            snapshot_id=as_snapshot_id(document["snapshot_id"]),
             format_version=version,
             created_at=document["created_at"],
             origin=origin,

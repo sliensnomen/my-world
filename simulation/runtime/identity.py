@@ -30,12 +30,38 @@ class SnapshotId:
         return self.value
 
 
+class IdentityError(ValueError):
+    """身份类型混用或非法。"""
+
+
 def new_runtime_id() -> RuntimeId:
     return RuntimeId(uuid.uuid4().hex)
 
 
 def new_snapshot_id() -> SnapshotId:
     return SnapshotId(uuid.uuid4().hex)
+
+
+def as_runtime_id(value) -> RuntimeId:
+    """运行身份：接受 `RuntimeId` 或非空字符串；**拒绝快照身份**。"""
+    if isinstance(value, RuntimeId):
+        return value
+    if isinstance(value, SnapshotId):
+        raise IdentityError(f"这是快照身份，不能当运行身份用：{value!r}")
+    if isinstance(value, str) and value:
+        return RuntimeId(value)
+    raise IdentityError(f"运行身份必须是 RuntimeId 或非空字符串，得到 {value!r}")
+
+
+def as_snapshot_id(value) -> SnapshotId:
+    """快照身份：接受 `SnapshotId` 或非空字符串；**拒绝运行身份**。"""
+    if isinstance(value, SnapshotId):
+        return value
+    if isinstance(value, RuntimeId):
+        raise IdentityError(f"这是运行身份，不能当快照身份用：{value!r}")
+    if isinstance(value, str) and value:
+        return SnapshotId(value)
+    raise IdentityError(f"快照身份必须是 SnapshotId 或非空字符串，得到 {value!r}")
 
 
 def content_fingerprint(canonical_text: str) -> str:

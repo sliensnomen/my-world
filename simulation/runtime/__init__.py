@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from .clock import ClockError, WorldClock, finite_number
 from .deltas import ALLOWED_ORIGINS, AXES, DeltaError, StateDelta
-from .identity import (RuntimeId, SnapshotId, content_fingerprint, new_runtime_id,
+from .identity import (IdentityError, RuntimeId, SnapshotId, as_runtime_id,
+                       as_snapshot_id, content_fingerprint, new_runtime_id,
                        new_snapshot_id)
 from .runtime import (InitialState, Runtime, RuntimeOrigin, create_runtime,
                       create_runtime_from_snapshot)
@@ -20,11 +21,12 @@ from .snapshot import (SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotFormatError,
 from .store import SnapshotIOError, load_snapshot, save_snapshot
 
 __all__ = [
-    "ALLOWED_ORIGINS", "AXES", "ClockError", "DeltaError", "InitialState", "Runtime",
-    "RuntimeId", "RuntimeOrigin", "SNAPSHOT_FORMAT_VERSION", "Snapshot", "SnapshotError",
-    "SnapshotFormatError", "SnapshotIOError", "SnapshotId", "SnapshotIntegrityError",
-    "SnapshotOrigin", "StateDelta", "WorldClock", "canonical_json",
-    "content_fingerprint", "create_runtime", "create_runtime_from_snapshot",
-    "finite_number", "load_snapshot", "new_runtime_id", "new_snapshot_id",
-    "save_snapshot", "state_from_text", "state_to_text",
+    "ALLOWED_ORIGINS", "AXES", "ClockError", "DeltaError", "IdentityError",
+    "InitialState", "Runtime", "RuntimeId", "RuntimeOrigin", "SNAPSHOT_FORMAT_VERSION",
+    "Snapshot", "SnapshotError", "SnapshotFormatError", "SnapshotIOError", "SnapshotId",
+    "SnapshotIntegrityError", "SnapshotOrigin", "StateDelta", "WorldClock",
+    "as_runtime_id", "as_snapshot_id", "canonical_json", "content_fingerprint",
+    "create_runtime", "create_runtime_from_snapshot", "finite_number", "load_snapshot",
+    "new_runtime_id", "new_snapshot_id", "save_snapshot", "state_from_text",
+    "state_to_text",
 ]

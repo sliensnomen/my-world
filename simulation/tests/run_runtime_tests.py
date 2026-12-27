@@ -22,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from simulation.runtime import (ALLOWED_ORIGINS, ClockError, DeltaError,  # noqa: E402
-                                RuntimeId, SnapshotId, StateDelta, WorldClock,
-                                content_fingerprint, new_runtime_id,
+                                IdentityError, RuntimeId, SnapshotId, StateDelta,
+                                WorldClock, content_fingerprint, new_runtime_id,
                                 new_snapshot_id)
 from simulation.runtime.clock import finite_number  # noqa: E402
 from simulation.runtime.testsupport import test_delta  # noqa: E402
@@ -555,7 +555,7 @@ def check_r06_restore_from_snapshot_is_identical():
     restored = create_runtime_from_snapshot(snapshot)
     assert restored.runtime_id != runtime.runtime_id
     assert restored.origin.kind == "snapshot"
-    assert restored.origin.parent_snapshot_id == "s"
+    assert restored.origin.parent_snapshot_id == SnapshotId("s")
     assert restored.state().to_dict() == runtime.state().to_dict()
     assert restored.clock().to_dict() == runtime.clock().to_dict()
     assert restored.overrides() == runtime.overrides()
@@ -1058,6 +1058,107 @@ def check_no_hardcoded_fixture():
     assert not problems, "；".join(problems)
 
 
+# ---- 7. 二次审计：R19–R29 ------------------------------------------------
+
+def check_r19_shared_state_cannot_be_mutated():
+    a, b = _two_runtimes()
+    shared = a.state()
+    # 共享基础状态深层不可变：改字典一律被拒绝
+    for label, mutate in (("清空实体", lambda: shared.entities.clear()),
+                          ("清空属性", lambda: shared.attributes.clear()),
+                          ("清空存在", lambda: shared.existences.clear()),
+                          ("写入实体", lambda: shared.entities.__setitem__("x", None))):
+        try:
+            mutate()
+        except (TypeError, AttributeError):
+            # 只读视图：赋值/删除抛 TypeError，没有的修改方法抛 AttributeError——都是拒绝
+            pass
+        else:
+            raise AssertionError(f"共享基础状态居然可以被修改：{label}")
+    # B 与基础状态不受影响，缓存文本与实时查询一致
+    assert a.attribute("holder", "tide-lamp").value == "lin-wan"
+    assert b.attribute("holder", "tide-lamp").value == "lin-wan"
+    assert state_to_text(a.state()) == a.base_state_text
+    snapshot = b.snapshot(snapshot_id="sb", created_at="2026-01-01T00:00:00Z")
+    assert "tide-lamp" in snapshot.state().entities
+    assert snapshot.state().to_dict() == load_world_state(GREY_HARBOR).to_dict()
+
+
+def check_r20_external_state_cannot_pollute_after_init():
+    state = load_world_state(GREY_HARBOR)
+    expected = state.to_dict()
+    runtime = create_runtime(state)
+    # 初始化完成后改外部传入的对象
+    state.entities.clear()
+    state.attributes.clear()
+    state.existences.clear()
+    assert runtime.state().to_dict() == expected
+    assert state_to_text(runtime.state()) == runtime.base_state_text
+    assert runtime.attribute("holder", "tide-lamp").value == "lin-wan"
+    snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    assert snapshot.state().to_dict() == expected
+
+
+def check_r27_unknown_horizon_is_cached():
+    import simulation.runtime.runtime as runtime_module
+
+    with tempfile.TemporaryDirectory() as tmp:
+        files = {"lamp": entity_card("lamp", "item"),
+                 "harbor": entity_card("harbor", "location")}
+        for i in range(200):
+            files[f"ev-{i}"] = event_card(f"ev-{i}", "move", object=("lamp",), to=("harbor",))
+        world = make_world(Path(tmp), files)
+        calls = {"n": 0}
+        original = runtime_module._known_horizon
+
+        def counting(state):
+            calls["n"] += 1
+            return original(state)
+
+        runtime_module._known_horizon = counting
+        try:
+            base = InitialState.from_state(load_world_state(world))
+            after_base = calls["n"]
+            runtimes = [create_runtime(base) for _ in range(50)]
+        finally:
+            runtime_module._known_horizon = original
+    assert base.known_horizon is None
+    assert after_base == 1, after_base
+    # 已知上界「已算出、结果为未知」同样被缓存：创建实例不再重扫时间线
+    assert calls["n"] == 1, calls["n"]
+    assert all(r.clock().known_horizon is None for r in runtimes)
+
+
+def check_r29_identity_types_are_not_mixable():
+    state = load_world_state(GREY_HARBOR)
+    runtime = create_runtime(state)
+    try:
+        create_runtime(state, runtime_id=SnapshotId("s"))
+    except IdentityError as e:
+        assert "运行身份" in str(e)
+    else:
+        raise AssertionError("快照身份被当成了运行身份")
+    try:
+        runtime.snapshot(snapshot_id=RuntimeId("r"))
+    except IdentityError as e:
+        assert "快照身份" in str(e)
+    else:
+        raise AssertionError("运行身份被当成了快照身份")
+    # 字符串仍可用（JSON 表达），内部是类型化的
+    snapshot = runtime.snapshot(snapshot_id="s", created_at="2026-01-01T00:00:00Z")
+    assert isinstance(snapshot.snapshot_id, SnapshotId)
+    assert isinstance(snapshot.origin.runtime_id, RuntimeId)
+    assert snapshot.origin.runtime_id == runtime.runtime_id
+    typed = runtime.snapshot(snapshot_id=SnapshotId("s2"), created_at="2026-01-01T00:00:00Z")
+    assert typed.snapshot_id == SnapshotId("s2")
+    restored = create_runtime_from_snapshot(snapshot)
+    assert isinstance(restored.origin.parent_snapshot_id, SnapshotId)
+    assert restored.origin.parent_snapshot_id == snapshot.snapshot_id
+    # 文档里仍是字符串
+    assert snapshot.document()["snapshot_id"] == "s"
+    assert Snapshot.from_document(snapshot.document()).snapshot_id == SnapshotId("s")
+
+
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
     ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
@@ -1096,6 +1197,10 @@ CHECKS = [
     ("依赖方向锁：runtime 不碰判定层与折叠实现，PR 01 不反向依赖", check_dependency_direction_lock),
     ("只读锁：除显式快照路径外没有写调用", check_read_only_lock),
     ("无硬编码锁：实现里没有灰港的 id 与 examples 路径", check_no_hardcoded_fixture),
+    ("R19 直接改共享基础状态：被拒绝，其他实例与缓存不受影响", check_r19_shared_state_cannot_be_mutated),
+    ("R20 初始化后改外部传入的 WorldState：实例与缓存不受影响", check_r20_external_state_cannot_pollute_after_init),
+    ("R27 已知上界为未知时同样缓存，不重复扫描", check_r27_unknown_horizon_is_cached),
+    ("R29 运行身份与快照身份混用：明确拒绝", check_r29_identity_types_are_not_mixable),
 ]
 
 
