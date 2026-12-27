@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """simulation/execution（受控事件执行与世界状态转移）的回归网。
 
-E01–E58 验收场景 + 四值与有效状态基础检查 + 依赖方向／只读／无硬编码锁（变异自证见 PR 报告）。
+E01–E59 验收场景 + 四值与有效状态基础检查 + 依赖方向／只读／无硬编码锁（变异自证见 PR 报告）。
 不引 pytest。
 用法: python3 simulation/tests/run_execution_tests.py    退出码: 0=全绿 1=有偏差
 """
@@ -1704,6 +1704,16 @@ def check_e52():
         eff_ok = EffectiveWorld(rt_back).effective("custodian", "tongdeng")
         assert eff_ok.value == "wangwu" and eff_ok.source == "event" and eff_ok.event_id == "ev-real-1"
 
+        # 交叉核对「值匹配」半段：ref 真实存在于账本，但覆盖值不是该事件写入的值 → 不采信
+        borrowed = StateDelta("tongdeng", "custodian", "zhangsan", "executor",
+                              "借用真 ref 写第三值", 5.0, "ev-real-1")
+        rt_ok.replay_executor_deltas((borrowed,), token=EXECUTOR_WRITE_TOKEN)
+        cur_override = rt_ok.override("custodian", "tongdeng")
+        assert cur_override.value == "zhangsan" and cur_override.ref == "ev-real-1"
+        eff_bad_val = EffectiveWorld(rt_ok).effective("custodian", "tongdeng")
+        assert eff_bad_val.value == "licheng" and eff_bad_val.source == "base" \
+            and eff_bad_val.event_id is None, eff_bad_val
+
 
 def check_e53():
     import dataclasses as _dc
@@ -1950,6 +1960,71 @@ def check_e58():
         assert "totally-unknown-id" not in rt.state().entities
 
 
+def check_e59():
+    import dataclasses as _dc
+    from simulation.execution import ExecutionRecord, EffectiveWorld
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. 无 token / 假 token 挂账一律 PermissionError（包括伪造快照实例补挂假账本）
+        rt_fake, _ = _runtime(Path(tmp) / "fake", harbor_world_files())
+        base_snap = rt_fake.snapshot()
+        fake_delta = StateDelta("tongdeng", "custodian", "wangwu", "executor",
+                                "假覆盖", 5.0, "ev-fake-att")
+        from simulation.runtime import Snapshot
+        forged = Snapshot.build(
+            snapshot_id="forged-att", created_at="2026-01-01T00:00:00Z",
+            origin=base_snap.origin, source_fingerprint=base_snap.source_fingerprint,
+            base_state_text=base_snap.base_state_text(), clock=base_snap.clock(),
+            overrides=(fake_delta,), changes=(fake_delta,))
+        rf = create_runtime_from_snapshot(forged, state_version=1)
+        # 无 token 时交叉核对已正确回退基础态
+        assert EffectiveWorld(rf).effective("custodian", "tongdeng").value == "licheng"
+
+        engine_tmp = _engine(rt_fake)
+        vr = engine_tmp.validate(custody_proposal(event_id="ev-fake-att", receiver="wangwu"), rt_fake)
+        fake_rec = ExecutionRecord(
+            sequence=0, event_id=EventId("ev-fake-att"),
+            proposal=custody_proposal(event_id="ev-fake-att", receiver="wangwu"),
+            proposal_digest=custody_proposal(event_id="ev-fake-att", receiver="wangwu").digest(),
+            rule_id="custody-transfer", rule_version=1, runtime_id=str(rf.runtime_id),
+            world_time=5.0, origin="test", conditions=vr.conditions, reads=vr.reads,
+            before=(("custodian", "tongdeng", "licheng"),),
+            after=(("custodian", "tongdeng", "wangwu"),),
+            deltas=(fake_delta,), parents=(), reason="伪造")
+        for label, call in (
+            ("无token", lambda: rf.attach_execution_records([fake_rec])),
+            ("假token", lambda: rf.attach_execution_records([fake_rec], token=object())),
+        ):
+            try:
+                call()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError(f"{label} 挂接账本未抛 PermissionError")
+        assert rf.execution_records() == ()
+        assert EffectiveWorld(rf).effective("custodian", "tongdeng").value == "licheng"
+
+        # 2. 已有真实账本的实例：即使持真 token 也不允许清空或覆盖重挂
+        rt, _ = _runtime(Path(tmp) / "real", harbor_world_files())
+        eng = _engine(rt)
+        prop = custody_proposal(event_id="ev-double", receiver="wangwu")
+        assert eng.execute(prop, rt).status == "Committed"
+        ledger_before = rt.execution_records()
+        assert len(ledger_before) == 1
+
+        for label, recs in (("清空账本", []), ("换假账", [fake_rec])):
+            try:
+                rt.attach_execution_records(recs, token=EXECUTOR_WRITE_TOKEN)
+            except DeltaError:
+                pass
+            else:
+                raise AssertionError(f"{label} 竟能覆盖已有执行账本")
+            assert rt.execution_records() == ledger_before
+            assert rt.execution_lookup("ev-double") is ledger_before[0]
+
+        assert eng.execute(prop, rt).status == "Duplicate"
+        assert len(rt.execution_records()) == 1
+
+
 CHECKS = [
     ("事件身份类型与混用拒绝", check_event_identity_types),
     ("提案校验、内容指纹与禁带差分/验证结果", check_proposal_validation_and_digest),
@@ -2021,6 +2096,7 @@ CHECKS = [
     ("E56 畸形效果归 Error 不裸抛、EffectSpec 构造校验", check_e56),
     ("E57 基础值 direct_refs 取命中值候选而非首候选", check_e57),
     ("E58 提案异常包装、ORIGINS 白名单与禁写不存在实体", check_e58),
+    ("E59 挂接执行账本需凭据且禁止覆盖已有账本", check_e59),
 
 
 ]

@@ -25,6 +25,11 @@
   与 `Runtime.replay_executor_deltas(deltas, *, token)` 必须核对凭据。
 - **普通入口拒绝正式来源**：`Runtime.commit` / `commit_all` 一律拒绝 `origin="executor"` 的差分
   （抛 `DeltaError`），也没有 `token` 参数可绕。
+- **账本挂接也要凭据且不可覆盖**：`attach_execution_records(records, *, token=None)` 与
+  `commit_execution` 一样核对 `EXECUTOR_WRITE_TOKEN`（无 token 或假 token 抛 `PermissionError`），
+  且要求实例当前执行账本为空，否则抛 `DeltaError`——外部无法清空已有账本让已执行事件二次生效，
+  也不能给伪造快照补挂假账本骗过交叉核对（E59）。内部仅 `ExecutionSnapshot.restore()` 与 `replay()`
+  在全新实例上首次挂账时调用。
 - **测试覆盖不得隐藏正式结果**：`test-support` 差分若试图覆盖或撤回（`value=None`）当前已有的
   `executor` 覆盖，直接抛 `DeltaError`，整个批次不落地。有效状态查询（`EffectiveWorld`）既认
   `origin="executor"`，还要交叉核对运行实例账本（见下节「账本交叉核对」）。
@@ -71,7 +76,8 @@ Both > False > Unknown > True）：
 - **只认 `origin="executor"` 且有账本支撑的覆盖层**：PR 02 的 `test-support` 测试覆盖**不算**正式事件的
   事实来源。即便来源字符串是 `executor`，采信前还必须满足：`delta.ref` 非空、
   `runtime.execution_lookup(delta.ref)` 在权威账本里找得到该正式事件记录，且该记录的 `record.deltas`
-  里确有 `(delta.axis, delta.subject, delta.value)` 这一项。没有账本支撑的 `executor` 覆盖一律不采信，
+  里确有 `(delta.axis, delta.subject, delta.value)` 这一项（既核对记录存在，也核对值匹配——借用真事件
+  `ref` 但写入第三值的覆盖同样被拒，E52 已专项覆盖）。没有账本支撑的 `executor` 覆盖一律不采信，
   回退基础状态且不给 `source="event"`。
   - **堵住手写 PR 02 裸快照造「幽灵事实」**：外部用公开 `Snapshot.build` 或手写 JSON 经 `load_snapshot` +
     `create_runtime_from_snapshot` 塞入带假 `ref` 的 `executor` 差分时，裸快照恢复本身允许搬运数据（PR 02
@@ -253,8 +259,9 @@ LLM 接入与训练、人物自主决策/信念/认知边界、张力调度、�
 
 ## 测试、变异自证与性能
 
-`simulation/tests/run_execution_tests.py` 共 **70 项检查**：E01–E30、第一轮审计新增 **E31–E51**（21 项）、
-第二轮审计新增 **E52–E58**（7 项），以及基础类型/四值/有效状态检查与守卫锁（依赖方向、只读、无硬编码）。
+`simulation/tests/run_execution_tests.py` 共 **71 项检查**：E01–E30、第一轮审计新增 **E31–E51**（21 项）、
+第二轮审计新增 **E52–E58**（7 项）、第三轮复检新增 **E59**，以及基础类型/四值/有效状态检查与守卫锁
+（依赖方向、只读、无硬编码）。
 E31–E51 对应第一轮审计验收：
 
 - E31–E33（P1）：普通来源写不进正式状态；测试覆盖不能隐藏正式结果；差分绑定事件 ID 且与账本同成败。
@@ -271,7 +278,8 @@ E31–E51 对应第一轮审计验收：
 E52–E58 对应第二轮复检（全部经重封完整性哈希的快照文件或公开快照入口实测）：
 
 - E52（P1-1）：手写 PR 02 快照塞假 `ref` 的 `executor` 覆盖，`EffectiveWorld` 回退基础值、后续交接不因此
-  `Committed`；真实账本恢复后覆盖仍被正常采信。
+  `Committed`；真实账本恢复后覆盖仍被正常采信；借用真事件 `ref` 但覆盖值改为第三值（`zhangsan`）时
+  同样回退基础值 `licheng`（钉住交叉核对的值匹配半段）。
 - E53（P1-2）：重封哈希后，`before` 为空、换成无关属性、重复键、`deltas/after` 空效果、`deltas` 重复键
   均抛 `SnapshotError` 拒绝恢复。
 - E54（P1-2）：`world_time` 与 `at` 同设 `None`（配合同步 `at=None` 的内嵌 PR 02 快照隔离总账核对）、
@@ -283,9 +291,13 @@ E52–E58 对应第二轮复检（全部经重封完整性哈希的快照文件�
   `("card:ev-mv-z",)`。
 - E58（P3）：快照内提案 `actor=""` 重封哈希后抛 `SnapshotError`（不抛 `ProposalError`）；`ORIGINS` 白名单
   外 `origin` 拒绝；规则写不在实体索引的 `subject` 判 `Rejected` 且不创建实体。
+- E59（第三轮 P1）：无 token 或假 token 调 `attach_execution_records` 抛 `PermissionError`（含给伪造快照
+  实例补挂假账本）；已有真实账本的实例即使持真 token 清空或换假账也抛 `DeltaError`，原账本与索引不变、
+  原事件重提仍 `Duplicate`。
 
-**变异自证**：33 处定向变异在单次完整运行中全部使指定目标断言变红（首轮 8 处 + 第一轮修复新增 11 处
-+ 第二轮复检新增 14 处），涵盖 M01–M33。第二轮新增的 14 处分别为：不核对账本直接信覆盖→E52；允许重复
+**变异自证**：36 处定向变异全部使指定目标断言变红（首轮 8 处 + 第一轮修复新增 11 处 + 第二轮复检新增
+14 处 + 第三轮复检新增 3 处），涵盖 M01–M36（第三轮新增：挂账去 token 核对→E59、去非空防覆盖→E59、
+交叉核对去值匹配半段只留记录存在→E52）。第二轮新增的 14 处分别为：不核对账本直接信覆盖→E52；允许重复
 键→E53；去掉键集合对应→E53；允许空差分→E53；允许 `world_time=None`→E54；去掉 `parents/origin` 核对→E54；
 去掉 `conditions` 核对→E54；`validate` 跨实例放行→E38/E55；效果后处理保护区漏捕异常→E56；去掉
 `EffectSpec` 校验→E56；`direct_refs` 退回 `candidates[0]`→E57；不包装 `ProposalError`→E58；不查 `ORIGINS`

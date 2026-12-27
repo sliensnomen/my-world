@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
 
+from simulation.runtime.deltas import EXECUTOR_WRITE_TOKEN
 from simulation.runtime.identity import content_fingerprint
 from simulation.runtime.serde import SnapshotError, canonical_json
 from simulation.runtime.snapshot import (Snapshot, SnapshotFormatError,
@@ -120,7 +121,7 @@ class ExecutionSnapshot:
             raise SnapshotError("执行快照的 state_version 小于已提交事件数，历史不一致")
         engine_tmp = ExecutionEngine(runtime)
         engine_tmp.verify_history(runtime, records=records)
-        runtime.attach_execution_records(records)
+        runtime.attach_execution_records(records, token=EXECUTOR_WRITE_TOKEN)
         return runtime
 
 

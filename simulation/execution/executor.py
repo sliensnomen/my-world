@@ -260,7 +260,7 @@ class ExecutionEngine:
             runtime.advance_clock(target_clock)
         try:
             # 把被重放的历史记录原样挂到新实例账本（不新建条目），使 EffectiveWorld 能交叉核对
-            runtime.attach_execution_records(items)
+            runtime.attach_execution_records(items, token=EXECUTOR_WRITE_TOKEN)
         except ValueError as e:
             raise SnapshotError(f"差分重放历史记录结构不完整：{e}") from e
         return runtime

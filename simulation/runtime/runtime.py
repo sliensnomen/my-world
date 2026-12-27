@@ -260,8 +260,12 @@ class Runtime:
         """按事件 ID 索引查已提交记录（O(1)，不遍历历史）。"""
         return self._execution_index.get(event_id)
 
-    def attach_execution_records(self, records) -> None:
-        """恢复用：在全部校验通过后一次性挂上账本与索引。不对外改写来源。"""
+    def attach_execution_records(self, records, *, token=None) -> None:
+        """恢复/重放用：凭执行写入凭据在空账本实例上首次挂接账本与索引，禁止事后覆盖。"""
+        if token is not EXECUTOR_WRITE_TOKEN:
+            raise PermissionError("挂接执行账本必须持有执行写入凭据")
+        if self._execution_ledger:
+            raise DeltaError("运行实例已有执行账本，禁止清空或覆盖重挂")
         records = list(records)
         ids = [r.event_id.value for r in records]
         if len(set(ids)) != len(ids):
