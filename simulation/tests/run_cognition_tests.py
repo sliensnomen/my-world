@@ -568,6 +568,13 @@ def check_c22():
         assert st_w is Status.BOTH, f"字段 belief.status(wangwu) 冲突未保留 Both: {st_w}"
         assert st_l is Status.BOTH, f"字段 belief.status(licheng) 冲突未保留 Both: {st_l}"
         assert v.current_value("custodian", "tongdeng") is None, "字段 current_value 冲突时取了某一个值"
+        # 同一命题同时存在正向支持与明确否定证据 → 也必须 Both（不能被单方吞掉）
+        eng2 = CognitionEngine(rt)
+        eng2.grant_initial("s2", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5),
+                                  BeliefClaim("custodian", "tongdeng", "wangwu", negate=True, fact_time=5)],
+                           at_time=6)
+        st_pn = eng2.view_for("s2").belief_status("custodian", "tongdeng", "wangwu")
+        assert st_pn is Status.BOTH, f"字段 belief.status(正反同值并存) 未保留 Both: {st_pn}"
 
 
 def check_c23():
