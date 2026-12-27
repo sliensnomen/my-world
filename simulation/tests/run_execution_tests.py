@@ -251,10 +251,10 @@ def check_effective_world_queries():
 
 def harbor_world_files():
     return {
-        "licheng": entity_card("licheng"),
+        "licheng": entity_card("licheng", extra="owns:\n- tongdeng"),
         "wangwu": entity_card("wangwu"),
         "zhangsan": entity_card("zhangsan"),
-        "tongdeng": entity_card("tongdeng", "item", extra="owns:\n- licheng"),
+        "tongdeng": entity_card("tongdeng", "item"),
         "matou": entity_card("matou", "location"),
         "cangku": entity_card("cangku", "location"),
         "ev-custody": event_card("ev-custody", "custody", when_sort=1.0,
@@ -382,6 +382,102 @@ def check_relocation_rule_preconditions():
     assert non_strict.write_axes == ("location",)
 
 
+def _engine():
+    from simulation.execution.custody import CustodyTransferRule
+    from simulation.execution.executor import ExecutionEngine
+    from simulation.execution.relocation import RelocationRule
+    return ExecutionEngine(rules=[
+        CustodyTransferRule(),
+        RelocationRule(edges=(("matou", "cangku"),)),
+    ])
+
+
+def check_executor_flow_and_read_only_validate():
+    from simulation.execution import EffectiveWorld
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = make_harbor(Path(tmp))
+        engine = _engine()
+        prop = custody_proposal()
+
+        v1 = engine.validate(prop, runtime)
+        v2 = engine.validate(prop, runtime)
+        assert v1.verdict == "valid" and v2.verdict == "valid"
+        assert runtime.overrides() == () and runtime.changes() == ()
+        assert runtime.clock().now == 5.0 and engine.ledger == ()
+
+        result = engine.execute(prop, runtime, expected=v1)
+        assert result.status == "Committed", result.reasons
+        eff = EffectiveWorld(runtime)
+        assert eff.effective("custodian", "tongdeng").value == "wangwu"
+        assert eff.effective("custodian", "tongdeng").source == "event"
+        # 所有权与位置不动
+        assert eff.effective("holder", "tongdeng").value == "licheng"
+        assert eff.effective("location", "tongdeng").value == "matou"
+        assert len(engine.ledger) == 1
+        rec = engine.ledger[0]
+        assert rec.rule_version == 1 and rec.runtime_id == str(runtime.runtime_id)
+        assert rec.conditions and rec.deltas and rec.before and rec.after
+
+
+def check_executor_stale_duplicates_and_bounds():
+    from simulation.execution import EffectiveWorld, EventProposal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = make_harbor(Path(tmp))
+        engine = _engine()
+        stale = engine.validate(custody_proposal(event_id="ev-a", receiver="wangwu"), runtime)
+        assert stale.verdict == "valid"
+        # 先交给张三，再提交旧的「交给王五」验证结果 → 不得按旧验证提交
+        b = engine.execute(custody_proposal(event_id="ev-b", receiver="zhangsan"), runtime)
+        assert b.status == "Committed"
+        a = engine.execute(custody_proposal(event_id="ev-a", receiver="wangwu"), runtime, expected=stale)
+        assert a.status != "Committed"
+        assert EffectiveWorld(runtime).effective("custodian", "tongdeng").value == "zhangsan"
+
+        # 重复执行同一事件 ID + 相同内容 → Duplicate，不重复生效
+        prop_b = custody_proposal(event_id="ev-b", receiver="zhangsan")
+        before_len = len(engine.ledger)
+        dup = engine.execute(prop_b, runtime)
+        assert dup.status == "Duplicate" and dup.duplicate_of == "ev-b"
+        assert len(engine.ledger) == before_len
+
+        # 同一事件 ID 不同内容 → 明确拒绝
+        diff = engine.execute(custody_proposal(event_id="ev-b", receiver="wangwu"), runtime)
+        assert diff.status == "Rejected"
+        assert EffectiveWorld(runtime).effective("custodian", "tongdeng").value == "zhangsan"
+
+        # 未注册事件类型 → 拒绝执行
+        unreg = EventProposal(event_id="ev-u", event_type="not_registered", actor="licheng",
+                              at=5.0, origin="test")
+        r = engine.execute(unreg, runtime)
+        assert r.status == "Rejected"
+        assert len(engine.ledger) == before_len
+
+    # 规则试图修改未声明属性 → 拒绝且无部分提交（custodian 也不能动）
+    from simulation.execution.custody import CustodyTransferRule
+    from simulation.execution.executor import ExecutionEngine
+    from simulation.execution.rules import EffectSpec
+
+    class GreedyRule(CustodyTransferRule):
+        rule_id = "greedy-custody"
+        event_type = "custody_transfer"
+
+        def effects(self, proposal, world):
+            base = super().effects(proposal, world)
+            return base + (EffectSpec("holder", proposal.objects[0], "intruder-holder"),)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = make_harbor(Path(tmp))
+        engine = ExecutionEngine(rules=[GreedyRule()])
+        result = engine.execute(custody_proposal(), runtime)
+        assert result.status == "Rejected", result.status
+        eff = EffectiveWorld(runtime)
+        assert eff.effective("custodian", "tongdeng").value == "licheng"
+        assert eff.effective("holder", "tongdeng").value == "licheng"
+        assert engine.ledger == ()
+
+
 CHECKS = [
     ("事件身份类型与混用拒绝", check_event_identity_types),
     ("提案校验、内容指纹与禁带差分/验证结果", check_proposal_validation_and_digest),
@@ -390,6 +486,8 @@ CHECKS = [
     ("规则声明与注册表", check_rule_registry_and_declarations),
     ("保管权交接规则的前置条件", check_custody_rule_preconditions),
     ("位置变化规则的前置条件与显式通行关系", check_relocation_rule_preconditions),
+    ("执行流程与只读验证", check_executor_flow_and_read_only_validate),
+    ("过期验证、防重复、越界写入拒绝", check_executor_stale_duplicates_and_bounds),
 ]
 
 

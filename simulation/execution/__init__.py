@@ -13,10 +13,14 @@ from simulation.runtime.identity import IdentityError
 from .proposal import EventProposal
 from .validation import ValidationResult
 from .effective import EffectiveValue, EffectiveWorld
+from .rules import EffectSpec, EventRule, RuleRegistry
+from .records import ExecutionRecord, ExecutionResult
+from .executor import ExecutionEngine
 
 __all__ = [
     "ConditionResult", "EffectiveValue", "EffectiveWorld", "EventId", "EventProposal",
     "ExecutionError", "IdentityError", "ProposalError", "RuleError", "ValidationResult",
-    "as_event_id",
+    "as_event_id", "EffectSpec", "EventRule", "RuleRegistry",
+    "ExecutionRecord", "ExecutionResult", "ExecutionEngine",
 ]
 
