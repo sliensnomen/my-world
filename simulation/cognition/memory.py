@@ -137,6 +137,7 @@ class Mind:
         self.receipts: list[ReceiptRecord] = []
         self.referents: dict[str, tuple[str, ...]] = {}
         self._by_key: dict[tuple[str, str], list[int]] = {}
+        self._obs_delivery_refs: set[str] = set()
 
     @property
     def local_version(self) -> int:
@@ -162,7 +163,7 @@ class Mind:
             if obs.seq != obs_len + i + 1 or obs.subject_id != self.subject_id:
                 raise ValueError("观察序号不连续或主体不符")
 
-        ev_next = max(self.evidence.keys(), default=0) + 1
+        ev_next = len(self.evidence) + 1
         rev_next = len(self.revisions) + 1
         rcpt_next = len(self.receipts) + 1
         rev_ids = {r.seq for r in self.revisions}
@@ -188,14 +189,12 @@ class Mind:
                 raise ValueError(f"证据已被撤旧：{ev_seq}")
             if rev_seq not in rev_ids:
                 raise ValueError("撤旧指向不存在的修正记录")
+        new_obs_refs = {o.propagation_ref for o in observations if o.propagation_ref is not None}
         for rcpt in receipts:
             if not isinstance(rcpt, ReceiptRecord) or rcpt.seq != rcpt_next:
                 raise ValueError("回执序号不连续")
             rcpt_next += 1
-            if not any(o.propagation_ref == rcpt.delivery_id
-                       and o.subject_id == self.subject_id
-                       and o.seq <= obs_len + len(observations)
-                       for o in (*self.observations, *observations)):
+            if rcpt.delivery_id not in self._obs_delivery_refs and rcpt.delivery_id not in new_obs_refs:
                 raise ValueError("回执必须对应同批次或已有的本主体消息观察")
         for ref_id, axes in referents.items():
             if not isinstance(ref_id, str) or not ref_id:
@@ -215,6 +214,9 @@ class Mind:
     def _write_batch(self, *, observations, new_evidence, retractions, revisions,
                      receipts, referents) -> None:
         self.observations.extend(observations)
+        for o in observations:
+            if o.propagation_ref is not None:
+                self._obs_delivery_refs.add(o.propagation_ref)
         for ev_seq, rev_seq in retractions.items():
             self.evidence[ev_seq] = replace(self.evidence[ev_seq], retracted_by=rev_seq)
         for ev in new_evidence:
@@ -283,6 +285,7 @@ class Mind:
         mind.revisions = rev_list
         mind.receipts = rcpt_list
         mind._by_key = {}
+        mind._obs_delivery_refs = {o.propagation_ref for o in obs_list if o.propagation_ref is not None}
         for e in ev_list:
             mind._by_key.setdefault((e.axis, e.subject), []).append(e.seq)
         refs: dict[str, set[str]] = {}

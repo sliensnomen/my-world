@@ -513,6 +513,21 @@ def check_c19():
         eng.deliver_due(6)
         cmp = CognitionAuditor(eng).compare("zs", "custodian", "tongdeng", "licheng")
         assert cmp.objective_status is Status.FALSE and cmp.subject_belief_status is Status.TRUE, f"字段 错误消息传递 cmp: {cmp}"
+        # 5.5 四件事分离：发送者王五相信的是自己保管，发言却声称李成保管，接收者信了发言，客观仍是王五
+        rt2, _ = make_rt(Path(tmp) / "four")
+        eng2 = CognitionEngine(rt2)
+        eng2.grant_initial("wangwu", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)], at_time=5)
+        eng2.send_message(message_id="lie2", sender="wangwu", receiver="zhaoliu",
+                          claims=[BeliefClaim("custodian", "tongdeng", "zhangsan", fact_time=5)],
+                          deliver_at=6, sent_time=5)
+        eng2.deliver_due(6)
+        sender_belief = eng2.view_for("wangwu").belief_status("custodian", "tongdeng", "wangwu")
+        msg_sent_value = eng2.messages()[0].claims[0].value
+        receiver_belief = eng2.view_for("zhaoliu").belief_status("custodian", "tongdeng", "zhangsan")
+        obj_val = EffectiveWorld(rt2).effective("custodian", "tongdeng").value
+        assert sender_belief is Status.TRUE and msg_sent_value == "zhangsan" and receiver_belief is Status.TRUE and obj_val == "licheng", (
+            f"字段 5.5 四件事未分开: sender_belief={sender_belief}, speech={msg_sent_value}, "
+            f"receiver={receiver_belief}, objective={obj_val}")
 
 
 def check_c20():
@@ -943,7 +958,48 @@ def check_c39():
         assert r_unres.status == "Unresolved", f"前置 r_unres 状态: {r_unres.status}"
         assert rt.execution_records() == (), f"字段 未提交事件进入正式账本: {len(rt.execution_records())}"
         assert eng.sync() == 0
-        assert eng.view_for("licheng").observations == () and eng.view_for("wangwu").observations == (), "字段 未提交事件产生了正式观察"
+        class _ConflictingRule(EventRule):
+            rule_id = "test-conflict-rule"
+            version = 1
+            event_type = "conflict_probe"
+            read_axes = ("custodian",)
+            write_axes = ("custodian",)
+            input_spec = "注入 Both 前置"
+
+            def check_inputs(self, proposal):
+                return ()
+
+            def preconditions(self, proposal, world):
+                return (ConditionResult("both_cond", Status.BOTH, detail="矛盾来源并存"),)
+
+            def effects(self, proposal, world):
+                return (EffectSpec("custodian", "tongdeng", "wangwu"),)
+
+        class _ErrorRule(EventRule):
+            rule_id = "test-error-rule"
+            version = 1
+            event_type = "error_probe"
+            read_axes = ("custodian",)
+            write_axes = ("custodian",)
+            input_spec = "效果阶段抛错"
+
+            def check_inputs(self, proposal):
+                return ()
+
+            def preconditions(self, proposal, world):
+                return (ConditionResult("ok_cond", Status.TRUE, detail="ok"),)
+
+            def effects(self, proposal, world):
+                raise RuntimeError("模拟规则内部故障")
+
+        e03_err = exec_engine(rt, extra_rules=[_ConflictingRule(), _ErrorRule()])
+        r_conf = e03_err.execute(EventProposal(event_id="r3", event_type="conflict_probe",
+                                               at=5, origin="test"), rt)
+        r_err = e03_err.execute(EventProposal(event_id="r4", event_type="error_probe",
+                                              at=5, origin="test"), rt)
+        assert r_conf.status == "Conflict" and r_err.status == "Error", f"前置状态 r_conf={r_conf.status} r_err={r_err.status}"
+        assert rt.execution_records() == (), "字段 四种非提交状态进入正式账本"
+        assert eng.sync() == 0 and eng.view_for("licheng").observations == () and eng.view_for("wangwu").observations == (), "字段 未提交事件产生了正式观察"
 
 
 def check_c40():
