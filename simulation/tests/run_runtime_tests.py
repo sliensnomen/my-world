@@ -30,6 +30,9 @@ from simulation.runtime.testsupport import test_delta  # noqa: E402
 from simulation.runtime.serde import (SnapshotError, canonical_json,  # noqa: E402
                                       state_from_text, state_to_text)
 from simulation import load_world_state  # noqa: E402
+from simulation.runtime.snapshot import (SNAPSHOT_FORMAT_VERSION, Snapshot,  # noqa: E402
+                                         SnapshotFormatError, SnapshotIntegrityError,
+                                         SnapshotOrigin)
 
 BODY = "正文" * 120
 GREY_HARBOR = ROOT / "examples" / "grey-harbor"
@@ -333,6 +336,145 @@ def check_serde_rejects_malformed():
         raise AssertionError("坏 JSON 却没被拒绝")
 
 
+# ---- 3. 快照 --------------------------------------------------------------
+
+def _grey_snapshot(*, snapshot_id: str = "s1", created_at: str = "2026-12-27T00:00:00Z",
+                   clock: WorldClock | None = None, overrides=(), changes=()):
+    state = load_world_state(GREY_HARBOR)
+    base_text = state_to_text(state)
+    return Snapshot.build(
+        snapshot_id=snapshot_id,
+        created_at=created_at,
+        origin=SnapshotOrigin("initial"),
+        source_fingerprint=content_fingerprint(base_text),
+        base_state_text=base_text,
+        clock=clock or WorldClock(None, 4.0),
+        overrides=overrides,
+        changes=changes,
+    ), state
+
+
+def check_snapshot_build_and_fingerprints():
+    snapshot, state = _grey_snapshot()
+    assert snapshot.format_version == SNAPSHOT_FORMAT_VERSION == 1
+    assert snapshot.content_fingerprint == content_fingerprint(snapshot.payload)
+    payload = snapshot.payload_dict()
+    assert set(payload) == {"base_state", "changes", "clock", "overrides",
+                            "source_fingerprint"}
+    assert payload["clock"] == {"now": None, "known_horizon": 4.0, "anchor": "unanchored"}
+    assert snapshot.state().to_dict() == state.to_dict()
+    assert snapshot.clock().to_dict() == WorldClock(None, 4.0).to_dict()
+    assert snapshot.overrides() == () and snapshot.changes() == ()
+    assert snapshot.source_fingerprint == content_fingerprint(state_to_text(state))
+
+
+def check_snapshot_document_round_trip():
+    snapshot, _state = _grey_snapshot()
+    document = snapshot.document()
+    again = Snapshot.from_document(document)
+    for field in ("snapshot_id", "format_version", "created_at", "source_fingerprint",
+                  "content_fingerprint", "integrity", "payload"):
+        assert getattr(again, field) == getattr(snapshot, field), field
+    assert again.origin.to_dict() == snapshot.origin.to_dict()
+    assert again.document() == document
+
+
+def check_content_fingerprint_ignores_identity_and_time():
+    first, _ = _grey_snapshot(snapshot_id="a", created_at="2026-01-01T00:00:00Z")
+    second, _ = _grey_snapshot(snapshot_id="b", created_at="2027-01-01T00:00:00Z")
+    assert first.content_fingerprint == second.content_fingerprint
+    assert first.snapshot_id != second.snapshot_id
+    # 元数据进完整性，所以两份文档的完整性不同
+    assert first.integrity != second.integrity
+
+
+def check_snapshot_rejects_bad_documents():
+    snapshot, _state = _grey_snapshot()
+    good = snapshot.document()
+
+    def broken(mutate) -> dict:
+        data = copy.deepcopy(good)
+        mutate(data)
+        return data
+
+    format_cases = {
+        "未知格式版本": broken(lambda d: d.update(format_version=2)),
+        "格式版本类型错": broken(lambda d: d.update(format_version="1")),
+        "缺字段": broken(lambda d: d.pop("integrity")),
+        "字段类型错": broken(lambda d: d.update(snapshot_id=1)),
+        "payload 不是对象": broken(lambda d: d.update(payload=[])),
+        "payload 缺字段": broken(lambda d: d["payload"].pop("clock")),
+        "base_state 不是字符串": broken(lambda d: d["payload"].update(base_state=1)),
+        "origin 非法": broken(lambda d: d["origin"].update(kind="weird")),
+    }
+    for label, document in format_cases.items():
+        try:
+            Snapshot.from_document(document)
+        except SnapshotFormatError as e:
+            assert str(e), label
+        else:
+            raise AssertionError(f"{label} 却没被拒绝")
+
+    def resealed(mutate) -> dict:
+        """改内容但重算内容指纹与完整性——文档「自洽」，只剩语义问题可挑。"""
+        data = broken(mutate)
+        data["content_fingerprint"] = content_fingerprint(canonical_json(data["payload"]))
+        body = {key: value for key, value in data.items() if key != "integrity"}
+        data["integrity"] = content_fingerprint(canonical_json(body))
+        return data
+
+    semantic_cases = {
+        "来源指纹不一致": resealed(lambda d: d["payload"].update(source_fingerprint="x")),
+        "基础状态坏掉": resealed(lambda d: d["payload"].update(base_state="{不是 JSON")),
+        "覆盖层不合法": resealed(lambda d: d["payload"].update(overrides=[{"x": 1}])),
+        "时钟不合法": resealed(lambda d: d["payload"].update(clock={"now": "x"})),
+    }
+    for label, document in semantic_cases.items():
+        try:
+            Snapshot.from_document(document)
+        except SnapshotFormatError as e:
+            assert str(e), label
+        else:
+            raise AssertionError(f"{label} 却没被拒绝")
+
+    integrity_cases = {
+        "完整性被改": broken(lambda d: d.update(integrity="0" * 64)),
+        "内容指纹被改": broken(lambda d: d.update(content_fingerprint="0" * 64)),
+        "payload 被改": broken(lambda d: d["payload"].update(overrides=[{"x": 1}])),
+    }
+    for label, document in integrity_cases.items():
+        try:
+            Snapshot.from_document(document)
+        except SnapshotIntegrityError as e:
+            assert str(e), label
+        else:
+            raise AssertionError(f"{label} 却没被拒绝")
+
+    for label, document in {"文档不是对象": [], "缺 format_version": {"x": 1}}.items():
+        try:
+            Snapshot.from_document(document)
+        except SnapshotError:
+            pass
+        else:
+            raise AssertionError(f"{label} 却没被拒绝")
+
+
+def check_snapshot_state_is_a_fresh_object():
+    snapshot, state = _grey_snapshot()
+    first = snapshot.state()
+    second = snapshot.state()
+    assert first is not second
+    # 物化出的可变容器与证据字典都是新对象，改它们碰不到快照
+    first.entities.clear()
+    first.attributes.clear()
+    first.existences.clear()
+    assert snapshot.state().to_dict() == state.to_dict()
+    holder = snapshot.state().holder("tide-lamp")
+    evidence = holder.candidates[0].support[0].to_dict()
+    evidence["card_id"] = "篡改"
+    assert snapshot.state().holder("tide-lamp").candidates[0].support[0].card_id != "篡改"
+
+
 CHECKS = [
     ("三种身份类型互不相同，指纹只由内容决定", check_identity_types_are_distinct),
     ("世界时钟：不倒退、同刻允许、未知不转零、非有限拒绝", check_clock_rules),
@@ -341,6 +483,11 @@ CHECKS = [
     ("往返保留未决信息：冲突、候选、证据、阻塞原因、异常", check_round_trip_keeps_undecided_information),
     ("重建忽略派生字段", check_rebuild_ignores_derived_fields),
     ("坏数据明确拒绝并点名", check_serde_rejects_malformed),
+    ("快照构建：内容指纹、载荷结构与物化", check_snapshot_build_and_fingerprints),
+    ("快照文档往返逐字段一致", check_snapshot_document_round_trip),
+    ("内容指纹不含身份与创建时间", check_content_fingerprint_ignores_identity_and_time),
+    ("损坏或不兼容的快照明确拒绝", check_snapshot_rejects_bad_documents),
+    ("快照物化每次返回新对象", check_snapshot_state_is_a_fresh_object),
 ]
 
 
