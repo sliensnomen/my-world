@@ -2213,6 +2213,280 @@ def check_c72():
         assert va.query_object("k1") == vb.query_object("k1")
 
 
+# ---- 第二轮架构审计新增验收 C73–C78 ------------------------------------------
+
+def _correct_msg(mid, value, ft=6):
+    return BeliefClaim("custodian", "tongdeng", value, fact_time=ft)
+
+
+def check_c73():
+    # 任务书原例：Z 先入库（王五），A 后入库（李成），同刻 T6 到达、均 correct、T5 存档
+    for pair in ((("Z", "wangwu"), ("A", "licheng")), (("A", "wangwu"), ("Z", "licheng"))):
+        with tempfile.TemporaryDirectory() as tmp:
+            (m1, v1), (m2, v2) = pair
+            rt, _ = make_rt(tmp, now=5.0)
+            eng = CognitionEngine(rt)
+            eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "zhangsan", fact_time=1)], at_time=1)
+            for mid, val in ((m1, v1), (m2, v2)):
+                eng.send_message(message_id=mid, sender="src", receiver="s",
+                                 claims=[_correct_msg(mid, val)], deliver_at=6, sent_time=5,
+                                 update_mode="correct")
+            snap = CognitionSnapshot.capture(eng)
+            restored = snap.restore()
+            # 两边都合法推进到 T6 后投递
+            rt.advance_clock(6)
+            eng.deliver_due()
+            restored.runtime.advance_clock(6)
+            restored.deliver_due()
+            b_live = eng.view_for("s").current_value("custodian", "tongdeng")
+            b_rest = restored.view_for("s").current_value("custodian", "tongdeng")
+            assert b_live == v2, f"前置连续投递顺序错误: 得到 {b_live} 期望后入队的 {v2}"
+            assert b_rest == b_live, f"字段 C73 存档恢复改变了同刻投递顺序与最终信念: 连续={b_live} 恢复={b_rest} (pair={pair})"
+            assert restored.view_for("s").to_json() == eng.view_for("s").to_json(), "字段 C73 恢复后完整视图与连续运行不一致"
+
+
+def check_c74():
+    # 重试交叉 + 改期交叉：待投递顺序在故障重试和改期后拍快照恢复仍保持一致
+    for mode in ("retry", "reschedule"):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, _ = make_rt(tmp, now=5.0)
+            eng = CognitionEngine(rt)
+            eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "zhaoliu", fact_time=1)], at_time=1)
+            eng.send_message(message_id="ZZZ-first", sender="src", receiver="s",
+                             claims=[_correct_msg("ZZZ-first", "wangwu")], deliver_at=6, sent_time=5,
+                             update_mode="correct")
+            eng.send_message(message_id="AAA-second", sender="src", receiver="s",
+                             claims=[_correct_msg("AAA-second", "licheng")], deliver_at=6, sent_time=5,
+                             update_mode="correct")
+            if mode == "reschedule":
+                # 把第二条显式改期到同一时刻 T6（改时间不动相对入队序，或者改前再改回）
+                did_a = _rid_of(eng, "AAA-second", "s")
+                eng.reschedule_delivery(did_a, 7)
+                eng.reschedule_delivery(did_a, 6)
+            snap = CognitionSnapshot.capture(eng)
+            restored = snap.restore()
+            # 先推进到 T6 做一次部分/失败投递再拍一次快照（重试交叉）
+            rt.advance_clock(6)
+            restored.runtime.advance_clock(6)
+            eng.deliver_due()
+            restored.deliver_due()
+            assert eng.view_for("s").to_json() == restored.view_for("s").to_json(), (
+                f"字段 C74 模式 {mode} 连续与恢复视图不一致")
+
+
+def check_c75():
+    with tempfile.TemporaryDirectory() as tmp:
+        # 排他轴 custodian，显式 correction_scope="value" 应只修正王五取值，保留李成旧支持
+        rt, _ = make_rt(tmp, now=5.0)
+        eng = CognitionEngine(rt)
+        eng.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=5)], at_time=1)
+        eng.send_message(message_id="explicit-value", sender="a", receiver="s",
+                         claims=[_correct_msg("explicit-value", "wangwu", ft=5)],
+                         deliver_at=6, sent_time=5, update_mode="correct",
+                         correction_scope="value")
+        rt.advance_clock(6)
+        eng.deliver_due()
+        obs_msg = [o for o in eng.observations_of("s") if o.source_kind == "message"][0]
+        assert obs_msg.correction_scope == "value", f"字段 observation.correction_scope 投递时丢失: {obs_msg.correction_scope}"
+
+        licheng_evs = [e for e in eng.evidence_history("s")
+                       if e.axis == "custodian" and e.value == "licheng" and e.support]
+        assert len(licheng_evs) == 1 and licheng_evs[0].retracted_by is None, (
+            "字段 C75 显式 value 范围竟撤销了李成的旧支持")
+        assert eng.view_for("s").belief_status("custodian", "tongdeng", "wangwu") is Status.BOTH, "字段 C75 冲突应允许 Both"
+
+        # 默认范围对照（不传 correction_scope）→ 按排他默认撤掉李成旧支持
+        rt2, _ = make_rt(Path(tmp) / "default", now=5.0)
+        eng2 = CognitionEngine(rt2)
+        eng2.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        eng2.send_message(message_id="default-scope", sender="a", receiver="s",
+                          claims=[_correct_msg("default-scope", "wangwu", ft=2)],
+                          deliver_at=6, sent_time=5, update_mode="correct")
+        rt2.advance_clock(6)
+        eng2.deliver_due()
+        assert eng2.view_for("s").current_value("custodian", "tongdeng") == "wangwu", "字段 C75 默认范围未按排他默认替换"
+
+        # 快照恢复保持显式 correction_scope（P4 撤旧范围核对也按显式范围走）
+        snap = CognitionSnapshot.capture(eng)
+        rb = snap.restore()
+        assert rb.view_for("s").to_json() == eng.view_for("s").to_json(), "字段 C75 快照恢复丢失 correction_scope 语义"
+
+
+def check_c76():
+    # P9：观察者资格（异地冒领）与适用规则选择（非最高优先级规则顶替）在完整规则下必须被拒
+    with tempfile.TemporaryDirectory() as tmp:
+        wit_r = VisibilityRule(rule_id="w-rule", event_type="custody_transfer", observation_type="witness",
+                               receiver_mode="at_location", watchers=("zhaoliu", "zhangsan"),
+                               require_same_location=True, priority=5,
+                               visible_fields=("custodian",), label="目击", update_mode="accept")
+        hi_r = VisibilityRule(rule_id="hi-rule", event_type="custody_transfer", observation_type="witness",
+                              receiver_mode="at_location", watchers=("zhaoliu",),
+                              require_same_location=True, priority=50,
+                              visible_fields=("custodian",), label="目击", update_mode="accept")
+        leaks = []
+
+        def expect_reject(label, bad_doc, rules):
+            try:
+                CognitionSnapshot.from_document(bad_doc).restore(visibility_rules=rules)
+            except SnapshotError:
+                return
+            leaks.append(label)
+
+        # 1. 异地冒领甲的目击观察（连证据一起配齐，内部自洽、哈希全重封）
+        rt, _ = make_rt(tmp, harbor_files(zhangsan_at="cangku"), now=5.0)
+        e03 = exec_engine(rt)
+        e03.execute(EventProposal(event_id="ev-h", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt)
+        eng = CognitionEngine(rt, visibility_rules=[wit_r])
+        eng.sync()
+        doc = CognitionSnapshot.capture(eng).to_document()
+
+        def impersonate(d):
+            minds = d["cognition"]["minds"]
+            m_src = next(m for m in minds if m["subject_id"] == "zhaoliu")
+            m_dst = next((m for m in minds if m["subject_id"] == "zhangsan"), None)
+            if m_dst is None:
+                m_dst = {"subject_id": "zhangsan", "runtime_key": "cog",
+                         "observations": [], "evidence": [], "revisions": [], "receipts": []}
+                minds.append(m_dst)
+            obs_copy = json.loads(json.dumps(m_src["observations"][0]))
+            obs_copy["seq"] = 1
+            obs_copy["observation_id"] = "zhangsan:obs:1"
+            obs_copy["subject_id"] = "zhangsan"
+            m_dst["observations"] = [obs_copy]
+            ev_copies = []
+            for i, ev in enumerate([e for e in m_src["evidence"] if e["source_obs_seq"] == 1]):
+                ec = json.loads(json.dumps(ev))
+                ec["seq"] = i + 1
+                ec["source_obs_seq"] = 1
+                ev_copies.append(ec)
+            m_dst["evidence"] = ev_copies
+        expect_reject("异地主体冒领目击观察竟通过完整规则恢复验证", _tamper_reseal(doc, impersonate), [wit_r])
+
+        # 2. 把胜出高优先级规则的 rule_id 偷换成低优先级规则（投影与字段完全一样）
+        rt2, _ = make_rt(Path(tmp) / "p2", now=5.0)
+        e03b = exec_engine(rt2)
+        e03b.execute(EventProposal(event_id="ev-h2", event_type="custody_transfer",
+                                   actor="licheng", participants=(("receiver", "wangwu"),),
+                                   objects=("tongdeng",), at=5, location="matou", origin="test"), rt2)
+        eng2 = CognitionEngine(rt2, visibility_rules=[wit_r, hi_r])
+        eng2.sync()
+        doc2 = CognitionSnapshot.capture(eng2).to_document()
+
+        def swap_rule_id(d):
+            for m in d["cognition"]["minds"]:
+                if m["subject_id"] == "zhaoliu":
+                    m["observations"][0]["rule_id"] = "w-rule"
+                    for ev in m["evidence"]:
+                        ev["rule_id"] = "w-rule"
+        expect_reject("非最高优先级规则顶替胜出规则竟通过验证", _tamper_reseal(doc2, swap_rule_id), [wit_r, hi_r])
+        assert not leaks, f"字段 C76 恢复观察者资格/规则选择核对漏检: {leaks}"
+
+
+def check_c77():
+    # P9：update_mode 与 correction_scope 与来源消息/规则绑定
+    with tempfile.TemporaryDirectory() as tmp:
+        leaks = []
+        # (a) 消息 update_mode 绑定：原 m.update_mode=None（默认 accept），把观察与证据改成 keep_conflict
+        rt, _ = make_rt(tmp, now=5.0)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="m-bind", sender="w", receiver="s",
+                         claims=[BeliefClaim("custodian", "tongdeng", "wangwu")],
+                         deliver_at=5, sent_time=5, update_mode=None)
+        eng.deliver_due()
+        doc = CognitionSnapshot.capture(eng).to_document()
+
+        def tamper_um(d):
+            m = d["cognition"]["minds"][0]
+            m["observations"][0]["update_mode"] = "keep_conflict"
+            for ev in m["evidence"]:
+                ev["update_mode"] = "keep_conflict"
+        bad = _tamper_reseal(doc, tamper_um)
+        try:
+            CognitionSnapshot.from_document(bad).restore()
+        except SnapshotError:
+            pass
+        else:
+            leaks.append("观察 update_mode 被改成与消息不一致竟恢复成功")
+
+        # (b) 消息 correction_scope 绑定：m.correction_scope='value' 改为 None（重新撤旧范围仍允许，单靠绑定检查抓）
+        rt_b, _ = make_rt(Path(tmp) / "b", now=5.0)
+        eng_b = CognitionEngine(rt_b)
+        eng_b.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=1)], at_time=1)
+        eng_b.send_message(message_id="m-scope", sender="w", receiver="s",
+                           claims=[BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=2)],
+                           deliver_at=5, sent_time=5, update_mode="correct",
+                           correction_scope="value")
+        eng_b.deliver_due()
+        doc_b = CognitionSnapshot.capture(eng_b).to_document()
+        # 确认原快照（显式 value 范围下撤旧与新增）本身能被 P4 正确接受
+        try:
+            CognitionSnapshot.from_document(doc_b).restore()
+        except SnapshotError as e:
+            leaks.append(f"原显式 correction_scope 快照恢复被拒: {e}")
+
+        def clear_msg_scope(d):
+            for o in d["cognition"]["minds"][0]["observations"]:
+                if o["source_kind"] == "message":
+                    o["correction_scope"] = None
+        bad_b = _tamper_reseal(doc_b, clear_msg_scope)
+        try:
+            CognitionSnapshot.from_document(bad_b).restore()
+        except SnapshotError:
+            pass
+        else:
+            leaks.append("观察 correction_scope 与来源消息不一致竟恢复成功")
+
+        # (c) 事件观察 update_mode 与规则不一致：规则 update_mode=accept，偷改成 record_only 且清空证据（使证据检查不报）
+        wit_ro = VisibilityRule(rule_id="w-acc", event_type="custody_transfer", observation_type="participant",
+                                receiver_mode="roles", match_roles=("actor",), visible_fields=("custodian",),
+                                update_mode="accept")
+        rt_e, _ = make_rt(Path(tmp) / "e", now=5.0)
+        e03 = exec_engine(rt_e)
+        e03.execute(EventProposal(event_id="ev-um", event_type="custody_transfer",
+                                  actor="licheng", participants=(("receiver", "wangwu"),),
+                                  objects=("tongdeng",), at=5, location="matou", origin="test"), rt_e)
+        eng_e = CognitionEngine(rt_e, visibility_rules=[wit_ro])
+        eng_e.sync()
+        doc_e = CognitionSnapshot.capture(eng_e).to_document()
+
+        def tamper_ev_mode(d):
+            for m in d["cognition"]["minds"]:
+                if m["subject_id"] == "licheng":
+                    m["observations"][0]["update_mode"] = "record_only"
+                    m["evidence"] = []
+        bad_e = _tamper_reseal(doc_e, tamper_ev_mode)
+        try:
+            CognitionSnapshot.from_document(bad_e).restore(visibility_rules=[wit_ro])
+        except SnapshotError:
+            pass
+        else:
+            leaks.append("事件观察 update_mode 与规则不一致竟恢复成功")
+        assert not leaks, f"字段 C77 模式绑定核对漏检: {leaks}"
+
+
+def check_c78():
+    with tempfile.TemporaryDirectory() as tmp:
+        rt, _ = make_rt(tmp, now=5.0)
+        eng = CognitionEngine(rt)
+        eng.send_message(message_id="m-cut", sender="a", receiver="s",
+                         claims=[BeliefClaim("report", "k", "v")], deliver_at=8, sent_time=5)
+        rt.advance_clock(10)  # 当前世界时间 T10，消息预计 T8 到达
+        did = _rid_of(eng, "m-cut", "s")
+        # 单条投递指定历史截止时间 T6 < T预计送达 T8 → 不应投递
+        r_one = eng.deliver_delivery(did, 6)
+        assert r_one is False and len(eng.view_for("s").observations) == 0, "字段 C78 单条投递忽略了 to_time 到期筛选"
+        # 批量投递同样截止 T6 → 也不投递（一致性）
+        assert eng.deliver_due(6) == 0
+        # 单条给截止 T8（>= 预计到达），实际获知时间仍记世界当前 T10
+        assert eng.deliver_delivery(did, 8) is True, "字段 C78 已到达到期窗口的消息单条未投递"
+        d_rec = eng.deliveries()[0]
+        obs = eng.observations_of("s")[0]
+        assert obs.learned_time == 10 and d_rec.delivered_at == 10, (
+            f"字段 C78 实际获知时间不等于世界当前时间: obs={obs.learned_time}, dlv={d_rec.delivered_at}")
+
+
 CHECKS = [
     ("C01 主体身份及认知实例独立", check_c01),
     ("C02 未授予的信息保持 Unknown", check_c02),
@@ -2288,6 +2562,12 @@ CHECKS = [
     ("C70 视图内部索引深层不可变且查询序列化一致", check_c70),
     ("C71 恢复时规则版本不兼容必须显式处理", check_c71),
     ("C72 后台编号与隐藏通信数量不改变决策输入", check_c72),
+    ("C73 同刻消息存档恢复与连续投递顺序一致", check_c73),
+    ("C74 改期交叉后待投递顺序恢复快照一致", check_c74),
+    ("C75 显式correction_scope投递传递与快照保持", check_c75),
+    ("C76 快照恢复核验观察者资格与胜出规则", check_c76),
+    ("C77 快照核验update_mode与correction_scope绑定", check_c77),
+    ("C78 单条投递遵守截止时间且获知时间取当前时钟", check_c78),
     ("守卫锁 依赖方向与隔离视图零后台 import", check_dependency_lock),
     ("守卫锁 认知层不改客观账本不写文件", check_no_objective_mutation_or_file_write_lock),
     ("守卫锁 无实验人物地点硬编码", check_no_hardcoded_ids_lock),

@@ -154,25 +154,38 @@ class Delivery:
 
 
 class PendingQueue:
-    """待投递最小堆：按 `(deliver_at, 入队序号)` 排序（同刻顺序不受后台消息/投递 ID 影响）。
+    """待投递最小堆：按 `(deliver_at, 持久化入队序号)` 排序，恢复后保持原入队顺序。
 
-    peek 只窥视不移除；只有投递成功（ack）或明确失败/撤销（discard）才移出 `_pending_ids`，
-    堆内陈旧项在后续 peek 时惰性清理。引擎内部异常不会导致消息失去投递资格。
+    peek 只窥视不移除；只有投递成功（ack）或明确失败/撤销（discard）才移出 `_pending_ids`。
+    `enqueue_seq` 在创建投递时分配并随快照持久化，重排 `deliver_at` 不改变入队序号。
     """
 
     def __init__(self):
         self._heap: list[tuple] = []
         self._pending_ids: set[str] = set()
+        self._seq_of: dict[str, int] = {}
         self._enqueue_counter = 0
 
-    def push(self, delivery: Delivery) -> None:
+    def push(self, delivery: Delivery, *, enqueue_seq: int | None = None) -> None:
         if delivery.status != "pending":
             raise ValueError("只能把 pending 投递放入待投递队列")
         if delivery.delivery_id in self._pending_ids:
             return
+        if enqueue_seq is None:
+            self._enqueue_counter += 1
+            seq = self._enqueue_counter
+        else:
+            if isinstance(enqueue_seq, bool) or not isinstance(enqueue_seq, int) or enqueue_seq < 1:
+                raise ValueError("enqueue_seq 必须是正整数")
+            seq = enqueue_seq
+            self._enqueue_counter = max(self._enqueue_counter, seq)
+        self._seq_of[delivery.delivery_id] = seq
         self._pending_ids.add(delivery.delivery_id)
-        self._enqueue_counter += 1
-        heapq.heappush(self._heap, (delivery.deliver_at, self._enqueue_counter, delivery.delivery_id))
+        heapq.heappush(self._heap, (delivery.deliver_at, seq, delivery.delivery_id))
+
+    def enqueue_seq_map(self) -> dict[str, int]:
+        """当前所有待投递项的持久化入队序号映射（供快照保存）。"""
+        return {did: self._seq_of[did] for did in sorted(self._pending_ids)}
 
     def peek_due(self, now, skip=frozenset()):
         stashed = []
@@ -198,16 +211,18 @@ class PendingQueue:
     def reschedule(self, delivery_id: str, new_deliver_at) -> None:
         if delivery_id not in self._pending_ids:
             raise ValueError("只能重排仍在待投递集合中的投递")
-        updated = [(new_deliver_at if did == delivery_id else at, seq, did)
-                   for at, seq, did in self._heap if did in self._pending_ids]
-        self._heap = updated
+        seq_of = self._seq_of
+        self._heap = [(new_deliver_at if did == delivery_id else at, seq_of[did], did)
+                      for at, _seq, did in self._heap if did in self._pending_ids]
         heapq.heapify(self._heap)
 
     def ack(self, delivery_id: str) -> None:
         self._pending_ids.discard(delivery_id)
+        self._seq_of.pop(delivery_id, None)
 
     def discard(self, delivery_id: str) -> None:
         self._pending_ids.discard(delivery_id)
+        self._seq_of.pop(delivery_id, None)
 
     def pending_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._pending_ids))

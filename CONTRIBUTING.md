@@ -137,7 +137,7 @@ python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契�
 python3 simulation/tests/run_tests.py # 世界状态只读适配层：四值与折叠规则 + S01–S20 + 三把锁
 python3 simulation/tests/run_runtime_tests.py # 世界运行时与快照：R01–R18 + 不可变／隔离／完整性守卫
 python3 simulation/tests/run_execution_tests.py # 受控事件执行：E01–E59 + 四值与原子提交守卫
-python3 simulation/tests/run_cognition_tests.py # 主体观察与认知隔离：C01–C72 + 成对隐藏世界
+python3 simulation/tests/run_cognition_tests.py # 主体观察与认知隔离：C01–C78 + 成对隐藏世界
 ```
 
 以上命令直接走 Registry（唯一判定后端）。改判定加载或执行日程时，六条核心命令就是

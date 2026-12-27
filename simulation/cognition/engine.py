@@ -24,6 +24,36 @@ from .view import (BeliefGroup, EvidenceView, MessageView, ObservationView,
 from .visibility import FeedbackRule, VisibilityRule, extract_event_fields
 
 
+def sort_rules_for_event(rules) -> tuple:
+    """胜出规则排序：priority 大者优先，再按 rule_id 字典序小者优先（引擎与恢复共用）。"""
+    return tuple(sorted(rules, key=lambda r: (-r.priority, r.rule_id)))
+
+
+def base_hist_state_for(state) -> dict:
+    """从 PR 01 基础属性表计算初始历史属性字典（引擎与恢复共用）。"""
+    out: dict[tuple[str, str], object] = {}
+    for (axis, subject), attr in state.attributes.items():
+        if attr.resolution in ("determined", "assertion-only") and attr.value is not None:
+            out[(axis, subject)] = attr.value
+    return out
+
+
+def select_event_rules_for_subjects(rules_sorted, proposal, observer_loc_fn) -> dict:
+    """按正常运行完全相同的规则顺序与位置资格选出每个主体在本事件上的胜出规则。
+
+    快照恢复用同一函数核验「谁能看见、适用哪条规则」，保证口径不漂移。
+    """
+    best_rule: dict = {}
+    for rule in rules_sorted:
+        for recv in rule.candidate_receivers(proposal):
+            if recv in best_rule:
+                continue
+            obs_loc = observer_loc_fn(recv)
+            if rule.allows_receiver(proposal, obs_loc):
+                best_rule[recv] = rule
+    return best_rule
+
+
 def record_binding_digest(record) -> str:
     """正式事件记录与认知观察绑定的摘要（快照恢复逐条核对）。"""
     payload = {
@@ -279,8 +309,8 @@ class CognitionEngine:
                 raise CognitionError(f"可见性规则 ID 重复：{rule.rule_id}")
             self._rules[rule.rule_id] = rule
             self._rules_by_event.setdefault(rule.event_type, []).append(rule)
-        for rules in self._rules_by_event.values():
-            rules.sort(key=lambda r: (-r.priority, r.rule_id))
+        for ev_type in self._rules_by_event:
+            self._rules_by_event[ev_type] = list(sort_rules_for_event(self._rules_by_event[ev_type]))
 
         self._feedback_rules: dict[str, FeedbackRule] = {}
         for fb in feedback_rules:
@@ -325,11 +355,7 @@ class CognitionEngine:
         return tuple(self._consumed_event_ids)
 
     def _base_hist_state(self) -> dict:
-        out: dict[tuple[str, str], object] = {}
-        for (axis, subject), attr in self._runtime.state().attributes.items():
-            if attr.resolution in ("determined", "assertion-only") and attr.value is not None:
-                out[(axis, subject)] = attr.value
-        return out
+        return base_hist_state_for(self._runtime.state())
 
     def _fold_hist_state(self, rec) -> None:
         for axis, subject, value in rec.after:
@@ -443,15 +469,10 @@ class CognitionEngine:
             builder = _BatchBuilder(self)
             try:
                 available = extract_event_fields(rec)
-                best_rule: dict[str, VisibilityRule] = {}
                 rules = self._rules_by_event.get(rec.proposal.event_type, ())
-                for rule in rules:
-                    for recv in rule.candidate_receivers(rec.proposal):
-                        if recv in best_rule:
-                            continue
-                        obs_loc = self._hist_lookup(self._hist_state, ("location", recv))
-                        if rule.allows_receiver(rec.proposal, obs_loc):
-                            best_rule[recv] = rule
+                best_rule = select_event_rules_for_subjects(
+                    rules, rec.proposal,
+                    lambda recv: self._hist_lookup(self._hist_state, ("location", recv)))
                 for subject_id in sorted(best_rule):
                     rule = best_rule[subject_id]
                     content = rule.project_content(available)
@@ -588,7 +609,7 @@ class CognitionEngine:
             source_kind="message", visible_origin=msg.visible_origin,
             actual_origin=msg.actual_origin, rule_id=msg.rule_id, rule_version=msg.rule_version,
             update_mode=update_mode, propagation_ref=d.delivery_id, receipt=rcp_fields,
-            reason="消息修正认知")
+            reason="消息修正认知", correction_scope=msg.correction_scope)
         builder.apply()
         self._deliveries[delivery_id] = replace(d, status="delivered", delivered_at=now,
                                                obs_seq=obs.seq)
@@ -657,6 +678,8 @@ class CognitionEngine:
         check_time(cutoff, "to_time")
         if cutoff is None or cutoff > now:
             raise CognitionError(f"投递时间参数 {cutoff} 越过当前世界时钟 {now}")
+        if d.deliver_at > cutoff:
+            return False  # 到期筛选看 cutoff，实际获知时间仍由 _deliver_one 记为世界当前 now
         return self._deliver_one(delivery_id, now)
 
     def fail_delivery(self, delivery_id: str) -> None:

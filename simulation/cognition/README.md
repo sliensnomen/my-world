@@ -121,8 +121,10 @@ simulation/cognition/
   二元组编码，无分隔符碰撞，C66），各自独立 `pending` / `delivered` / `failed` 状态。同一 `message_id`
   可向多个接收者用不同 `deliver_at` 投递（C17）；重复发送若改了 `deliver_at` 会抛 `CognitionError`
   （C67），显式改期请调用 `reschedule_delivery(delivery_id, new_deliver_at)`（只针对仍为 `pending` 的项）。
-- **待投递队列可重试**：最小堆 `PendingQueue` 按 `(deliver_at, 入队序号)` 排序（同刻顺序**不受后台消息 ID
-  或投递 ID 影响**），采用 peek 窥视 + 成功后 `ack` 才移出 `_pending_ids` 的机制。批量 `deliver_due` 遇到
+- **待投递队列可重试与顺序持久化**：最小堆 `PendingQueue` 按 `(deliver_at, 持久化入队序号 enqueue_seq)` 排序
+  （同刻顺序**不受后台消息 ID 或投递 ID 影响**）。`enqueue_seq` 随快照 `pending_enqueue_seqs` 保存，恢复时
+  按原序号重新入堆——同刻两消息 `Z`/`A` 存档恢复后投递顺序与连续运行一致（C73、C74）；`reschedule_delivery`
+  改期只改 `deliver_at`、保留原 `enqueue_seq`；采用 peek 窥视 + 成功后 `ack` 才移出 `_pending_ids` 的机制。批量 `deliver_due` 遇到
   某条投递发生引擎/规则内部异常时：已成功投递的照常保留且不重复；异常项**保持 `pending` 与投递资格**、
   错误详情记入后台 `engine.delivery_errors()`；本批后续到期消息照常处理（C57）。之后反复重试只补投
   失败项一次（C58），异常现场快照恢复后与连续运行最终状态一致（C59）。`fail_delivery` 才表示明确失败
@@ -161,6 +163,7 @@ simulation/cognition/
     技能，C69）。显式参数 `correction_scope` 可指定 `"value"` 或 `"axis_subject"`；在非排他轴上指定
     `"axis_subject"` 会抛 `CognitionError`（必须先显式声明排他）。默认开启 `retract_not_newer_fact_time`
     防倒退保护；负向主张（`negate=True`）只撤对应那个值的正向支持。`correct` 消息入队时必须有非空主张。
+  消息上的显式 `correction_scope` 在投递时完整传入观察与修正计算，不会在投递中丢失（C75）。
 - 撤旧**从不物理删除**旧证据或旧观察：旧 `EvidenceItem` 只被标上 `retracted_by`（指向修正记录序号），
   同时新增一条 `RevisionRecord`（时间、原因、撤了哪些、立了哪些），写入 `view.revisions` 摘要，
   完整内容可由 `engine.evidence_history` / `CognitionAuditor.trace_belief` 查询（C23）。
@@ -231,6 +234,10 @@ JSON，`fingerprint()` 为其 sha256；因此两个客观状态不同但主体�
   6. 时间顺序 `sent_time <= deliver_at <= delivered_at`。
 - 恢复后时间核对：非初始观察 `learned_time` 不得为 `None` 且不得晚于快照 `world_time`（同步塞入未来
   消息观察与回执也拒绝，C56）；初始观察 `learned_time=None` 无论快照时钟是否已锚定都合法（C68）。
+- **来源绑定与观察者资格核验（P8/P9）**：快照核对消息观察的 `update_mode` 与 `correction_scope` 与来源消息
+  一致（C77）；事件观察在提供同版本规则时复用正常运行的 `select_event_rules_for_subjects`（按事件发生前
+  历史位置与 `candidate_receivers`/`allows_receiver`）核验该主体确有观察资格且该规则是胜出规则，并核对
+  `rule_version`、`observation_type`、`update_mode == rule.update_mode`（C76）。
 - **恢复后行为**：pending 消息立即恢复后**仍保持未送达**，调用 `deliver_due` 后恰好投递一次（C43）；
   已消费事件不会被重新消费（C44）。从同一快照恢复的多个实例后续演化互不影响（C45）。
 - **继续消费未来正式事件与规则版本核对（C71）**：`restore(visibility_rules=..., feedback_rules=...)`
@@ -263,7 +270,8 @@ JSON，`fingerprint()` 为其 sha256；因此两个客观状态不同但主体�
 2. **默认最大事实时间窗口**（批准 V1）：仅限排他轴默认窗口；事实时间与获知时间始终分开存放。
 3. **`watchers` 显式指定潜在目击者**（批准）：`at_location` 只检查规则声明的 `watchers`，不遍历全主体。
 4. **多规则命中取最高优先级一条观察**（暂时批准 V1 互斥规则语义）：按 `priority` 与 `rule_id` 定唯一规则。
-5. **投递时间领先客观世界时钟**（**否决，已移除**）：现在投递的实际获知时间恒等于当前世界时钟，
+5. **投递时间领先客观世界时钟**（**否决，已移除**）：现在投递的实际获知时间恒等于当前世界时钟；
+   单条投递指定 `to_time` 时也按 `deliver_at <= to_time` 筛选到期资格、实际获知时间仍记世界当前时钟（C78）；
    参数不得越过世界时钟，模块不推进时钟。
 6. **主体视图包含观察及修正摘要**（批准）：观察与修正摘要均不含后台消息 ID、事件 ID 或真实来源性质。
 7. **仅有 PR03 快照时默认不补历史认知**（批准）：`from_pr03_snapshot` 默认游标在账本末尾，只推进历史状态。
@@ -274,7 +282,7 @@ JSON，`fingerprint()` 为其 sha256；因此两个客观状态不同但主体�
 
 ## 测试、实验与性能证据
 
-- 套件：`simulation/tests/run_cognition_tests.py` 共 **77 项检查**全绿：C01–C72、成对隐藏世界重点实验、
+- 套件：`simulation/tests/run_cognition_tests.py` 共 **83 项检查**全绿：C01–C78、成对隐藏世界重点实验、
   PR 03 接口同步失败原子回滚与重试测试、3 道守卫锁。已在 Python 3.12 与 3.14 上运行通过。
   C15、C17、C43、C49、C50 及成对隐藏世界实验均已改为**先合法推进客观世界时钟**再投递，不放宽断言。
 - 四组实验世界：世界 A `C49`、世界 B `C50`、世界 C `C51`、世界 D `C52`；成对隐藏世界实验与 C60、C72

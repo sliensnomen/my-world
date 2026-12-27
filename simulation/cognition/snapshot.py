@@ -16,9 +16,10 @@ from simulation.runtime.serde import canonical_json
 from simulation.runtime.store import save_snapshot
 
 from .belief import BeliefPolicy, EvidenceItem, check_time
-from .engine import (CognitionEngine,
+from .engine import (CognitionEngine, base_hist_state_for,
                      expected_evidence_signatures, is_valid_retraction_target,
-                     record_binding_digest, _claims_content)
+                     record_binding_digest, select_event_rules_for_subjects,
+                     sort_rules_for_event, _claims_content)
 from .errors import CognitionSnapshotError
 from .memory import Mind, ReceiptRecord, RevisionRecord
 from .message import Delivery, Message, PendingQueue, make_delivery_id
@@ -76,6 +77,7 @@ class CognitionSnapshot:
             "consumed_count": engine._consumed_count,
             "consumed_event_ids": list(engine._consumed_event_ids),
             "delivery_errors": [list(x) for x in engine._delivery_errors],
+            "pending_enqueue_seqs": engine._pending_queue.enqueue_seq_map(),
         }
         cog_text = canonical_json(cog_doc)
         world_time = engine._runtime.clock().now
@@ -176,6 +178,7 @@ class CognitionSnapshot:
             registered_rules = cog_doc["registered_rules"]
             registered_fb_rules = cog_doc["registered_feedback_rules"]
             raw_delivery_errors = cog_doc.get("delivery_errors", [])
+            raw_pend_seqs = cog_doc.get("pending_enqueue_seqs")
         except Exception as e:
             raise CognitionSnapshotError(f"认知快照缺字段或结构错误：{e}") from e
 
@@ -243,6 +246,17 @@ class CognitionSnapshot:
                 raise CognitionSnapshotError(f"delivery_errors 记录非法：{item!r}")
             delivery_errors.append((item[0], item[1]))
 
+        pend_ids_expected = {did for did, d in deliveries.items() if d.status == "pending"}
+        if not isinstance(raw_pend_seqs, dict) or set(raw_pend_seqs) != pend_ids_expected:
+            raise CognitionSnapshotError("pending_enqueue_seqs 与待投递记录集合不一致")
+        pend_seq_vals = []
+        for did, seq in raw_pend_seqs.items():
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+                raise CognitionSnapshotError("pending_enqueue_seqs 的序号必须是正整数")
+            pend_seq_vals.append(seq)
+        if len(set(pend_seq_vals)) != len(pend_seq_vals):
+            raise CognitionSnapshotError("pending_enqueue_seqs 序号出现重复")
+
         minds: dict[str, Mind] = {}
         try:
             for m_data in raw_minds:
@@ -265,17 +279,62 @@ class CognitionSnapshot:
         # 预建一次性索引（O(N) 建索引，避免投递/回执嵌套扫描）
         ledger_by_id = {r.event_id.value: (i, r) for i, r in enumerate(ledger)}
         obs_by_prop_ref: dict[str, list[ObservationRecord]] = {}
+        event_obs_by_eid: dict[str, list[tuple[str, ObservationRecord]]] = {}
         receipt_by_did: dict[str, ReceiptRecord] = {}
         receipt_owner: dict[str, str] = {}
         for sid, mind in minds.items():
             for o in mind.observations:
                 if o.propagation_ref is not None:
                     obs_by_prop_ref.setdefault(o.propagation_ref, []).append(o)
+                if o.source_kind == "event" and o.source_event_id is not None:
+                    event_obs_by_eid.setdefault(o.source_event_id, []).append((sid, o))
             for r in mind.receipts:
                 if r.delivery_id in receipt_by_did:
                     raise CognitionSnapshotError("同一投递出现多条回执（跨主体或同主体重复）")
                 receipt_by_did[r.delivery_id] = r
                 receipt_owner[r.delivery_id] = sid
+
+        # P9：有同版本原规则时，复用正常运行的历史状态与规则选择逻辑核验「谁能看见、适用哪条规则」
+        rules_by_event_sorted: dict[str, tuple] = {}
+        for r in vr_tuple:
+            rules_by_event_sorted.setdefault(r.event_type, []).append(r)
+        rules_by_event_sorted = {k: sort_rules_for_event(v) for k, v in rules_by_event_sorted.items()}
+
+        verified_keys: set[tuple[str, int]] = set()
+        hist_now = base_hist_state_for(rt.state())
+        for rec in ledger[:consumed_count]:
+            entries = event_obs_by_eid.get(rec.event_id.value, [])
+            rules_for_ev = rules_by_event_sorted.get(rec.proposal.event_type, ())
+            if entries:
+                best_for_ev = select_event_rules_for_subjects(
+                    rules_for_ev, rec.proposal,
+                    lambda recv: hist_now.get(("location", recv)))
+                from .visibility import extract_event_fields
+                avail = extract_event_fields(rec)
+                for sid, o in entries:
+                    rule = rule_by_id.get(o.rule_id)
+                    if rule is None or rule.version != o.rule_version:
+                        continue  # 无同版本原规则：留给下面的部分验证标记（不计入完整重投影）
+                    if o.subject_id not in best_for_ev or best_for_ev[o.subject_id].rule_id != rule.rule_id:
+                        raise CognitionSnapshotError(
+                            f"观察 {o.observation_id} 的主体 {o.subject_id} 不具备该事件的观察资格或不是胜出规则")
+                    if o.rule_version != rule.version or o.observation_type != rule.observation_type:
+                        raise CognitionSnapshotError(f"事件观察的规则版本或观察类型与胜出规则不一致：{o.observation_id}")
+                    if o.update_mode != rule.update_mode or o.correction_scope is not None:
+                        raise CognitionSnapshotError(f"事件观察的更新模式或修正范围与胜出规则不一致：{o.observation_id}")
+                    content_fields = [k for k, _ in o.content]
+                    if len(set(content_fields)) != len(content_fields) or not set(content_fields) <= set(rule.visible_fields):
+                        raise CognitionSnapshotError(f"事件观察含有未授权或重复的可见字段：{o.observation_id}")
+                    if tuple(rule.project_content(avail)) != o.content:
+                        raise CognitionSnapshotError(f"事件观察内容与声明规则的投影结果不一致：{o.observation_id}")
+                    if tuple(rule.claims_from_content(o.content, rec.world_time)) != o.claims:
+                        raise CognitionSnapshotError(f"事件观察 claims 不由可见内容生成：{o.observation_id}")
+                    verified_keys.add((sid, o.seq))
+            for axis, subject, value in rec.after:
+                if value is None:
+                    hist_now.pop((axis, subject), None)
+                else:
+                    hist_now[(axis, subject)] = value
 
         # 跨主体观察校验与 P4 语义关系核对
         verified_proj = 0
@@ -309,11 +368,17 @@ class CognitionSnapshot:
                         raise CognitionSnapshotError("消息观察与投递的接收者/状态/序号不对应")
                     if o.learned_time != d.delivered_at:
                         raise CognitionSnapshotError("消息观察学习时间与投递时间不一致")
+                    m_for_o = messages[d.message_id]
+                    eff_m_mode = m_for_o.update_mode if m_for_o.update_mode is not None else policy_obj.default_message_mode
+                    if o.update_mode != eff_m_mode or o.correction_scope != m_for_o.correction_scope:
+                        raise CognitionSnapshotError(f"消息观察的 update_mode 或 correction_scope 与来源消息不一致：{o.observation_id}")
                 elif o.source_kind in ("initial", "feedback"):
                     if o.source_event_id is not None or o.propagation_ref is not None:
                         raise CognitionSnapshotError("初始/反馈观察不得携带事件或投递外部引用")
                     if o.source_kind == "initial" and o.content != _claims_content(o.claims):
                         raise CognitionSnapshotError(f"初始观察内容与其主张 claims 不一致：{o.observation_id}")
+                    if o.correction_scope is not None and o.source_kind == "initial":
+                        raise CognitionSnapshotError("初始观察不应携带 correction_scope")
                 else:
                     raise CognitionSnapshotError(f"未知观察来源类别：{o.source_kind}")
 
@@ -332,23 +397,11 @@ class CognitionSnapshot:
                         raise CognitionSnapshotError(
                             f"观察 {o.observation_id} 产生的信念证据内容/时间与来源观察主张不对应")
 
-                # P4：事件观察内容须在可见字段范围内，claims 来自可见内容；有原规则时重投影核对
+                # P4 / P9：事件观察在完整规则核验块或下面的部分核对里计数
                 if o.source_kind == "event":
-                    _, rec = ledger_by_id[o.source_event_id]
-                    rule = rule_by_id.get(o.rule_id)
-                    if rule is not None and rule.version == o.rule_version:
-                        content_fields = [k for k, _ in o.content]
-                        if len(set(content_fields)) != len(content_fields) or not set(content_fields) <= set(rule.visible_fields):
-                            raise CognitionSnapshotError(f"事件观察含有未授权或重复的可见字段：{o.observation_id}")
-                        from .visibility import extract_event_fields
-                        avail = extract_event_fields(rec)
-                        if tuple(rule.project_content(avail)) != o.content:
-                            raise CognitionSnapshotError(f"事件观察内容与声明规则的投影结果不一致：{o.observation_id}")
-                        if tuple(rule.claims_from_content(o.content, rec.world_time)) != o.claims:
-                            raise CognitionSnapshotError(f"事件观察 claims 不由可见内容生成：{o.observation_id}")
+                    if (sid, o.seq) in verified_keys:
                         verified_proj += 1
                     else:
-                        # 未提供原规则：只做不依赖规则实现的核对，并如实记为未重投影验证
                         for c in o.claims:
                             if c.negate:
                                 continue
@@ -426,9 +479,8 @@ class CognitionSnapshot:
         eng._messages = messages
         eng._deliveries = deliveries
         eng._pending_queue = PendingQueue()
-        for d in deliveries.values():
-            if d.status == "pending":
-                eng._pending_queue.push(d)
+        for did in sorted(raw_pend_seqs):
+            eng._pending_queue.push(deliveries[did], enqueue_seq=raw_pend_seqs[did])
         eng._consumed_count = consumed_count
         eng._consumed_event_ids = list(consumed_ids)
         eng._consumed_event_set = set(consumed_ids)
