@@ -247,12 +247,149 @@ def check_effective_world_queries():
         assert world.existence_of("ghost")[0] is Status.UNKNOWN
         assert world.existence_of("lamp2")[0] is Status.TRUE  # 有实体卡，未终结
 
+# ---- 2. 规则声明与内置规则 -----------------------------------------------
+
+def harbor_world_files():
+    return {
+        "licheng": entity_card("licheng"),
+        "wangwu": entity_card("wangwu"),
+        "zhangsan": entity_card("zhangsan"),
+        "tongdeng": entity_card("tongdeng", "item", extra="owns:\n- licheng"),
+        "matou": entity_card("matou", "location"),
+        "cangku": entity_card("cangku", "location"),
+        "ev-custody": event_card("ev-custody", "custody", when_sort=1.0,
+                                 by=("licheng",), to=("licheng",), object=("tongdeng",)),
+        "ev-m1": event_card("ev-m1", "move", when_sort=1.0, object=("licheng",), to=("matou",)),
+        "ev-m2": event_card("ev-m2", "move", when_sort=1.0, object=("wangwu",), to=("matou",)),
+        "ev-m3": event_card("ev-m3", "move", when_sort=1.0, object=("zhangsan",), to=("matou",)),
+        "ev-m4": event_card("ev-m4", "move", when_sort=1.0, object=("tongdeng",), to=("matou",)),
+    }
+
+
+def make_harbor(tmp: Path):
+    root = make_world(tmp, harbor_world_files())
+    runtime = create_runtime(load_world_state(root))
+    runtime.advance_clock(5.0)
+    return runtime
+
+
+def custody_proposal(event_id="ev-p1", actor="licheng", receiver="wangwu",
+                     obj="tongdeng", at=5.0, location="matou", parents=()):
+    from simulation.execution import EventProposal
+    return EventProposal(event_id=event_id, event_type="custody_transfer", actor=actor,
+                         participants=(("receiver", receiver),), objects=(obj,), at=at,
+                         location=location, origin="test", parents=parents, rule_version=1)
+
+
+def check_rule_registry_and_declarations():
+    from simulation.execution.custody import CustodyTransferRule
+    from simulation.execution.errors import RuleError
+    from simulation.execution.relocation import RelocationRule
+    from simulation.execution.rules import EventRule, RuleRegistry
+
+    registry = RuleRegistry()
+    custody = CustodyTransferRule()
+    registry.register(custody)
+    registry.register(RelocationRule(edges=(("matou", "cangku"),)))
+    assert registry.get("custody_transfer").write_axes == ("custodian",)
+    assert registry.get("custody_transfer").read_axes == ("custodian", "location")
+    assert registry.versions() == {"custody_transfer": 1, "relocation": 1}
+    for action in (lambda: registry.register(CustodyTransferRule()),
+                   lambda: registry.get("not-registered"),
+                   lambda: registry.get("custody_transfer", 99)):
+        try:
+            action()
+        except RuleError:
+            pass
+        else:
+            raise AssertionError("注册表没拒绝重复/未注册/版本不符")
+
+    class BadRule(EventRule):
+        rule_id = "bad"
+        event_type = "bad_type"
+        write_axes = ()
+        input_spec = ""
+
+    try:
+        registry.register(BadRule())
+    except RuleError:
+        pass
+    else:
+        raise AssertionError("声明不全的规则没被拒")
+
+
+def check_custody_rule_preconditions():
+    from simulation.execution import EffectiveWorld
+    from simulation.execution.custody import CustodyTransferRule
+    from simulation.execution.validation import ValidationResult
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = make_harbor(Path(tmp))
+        world = EffectiveWorld(runtime)
+        rule = CustodyTransferRule()
+        by_name = {c.name: c for c in rule.preconditions(custody_proposal(), world)}
+        assert by_name and all(c.status is Status.TRUE for c in by_name.values()), {
+            n: c.status.value for n, c in by_name.items()}
+
+        cases = [
+            (custody_proposal(actor="wangwu"), "deliverer_is_custodian", Status.FALSE),
+            (custody_proposal(receiver="licheng"), "distinct_parties", Status.FALSE),
+            (custody_proposal(location="cangku"), "deliverer_at_location", Status.FALSE),
+        ]
+        for prop, name, expected in cases:
+            conditions = {c.name: c for c in rule.preconditions(prop, world)}
+            assert conditions[name].status is expected, (name, conditions[name].status)
+        verdict, _ = ValidationResult.summarize(rule.preconditions(custody_proposal(actor="wangwu"), world))
+        assert verdict == "rejected"
+
+
+def check_relocation_rule_preconditions():
+    from simulation.execution import EffectiveWorld, EventProposal
+    from simulation.execution.relocation import RelocationRule
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = make_harbor(Path(tmp))
+        world = EffectiveWorld(runtime)
+
+        def prop(eid, to, from_=None, mover="licheng"):
+            params = {"to": to}
+            if from_ is not None:
+                params["from"] = from_
+            return EventProposal(event_id=eid, event_type="relocation", actor=mover,
+                                 objects=(mover,), at=5.0, params=params, origin="test")
+
+        non_strict = RelocationRule(edges=(("matou", "cangku"),))
+        ok = non_strict.preconditions(prop("ev-r1", "cangku", "matou"), world)
+        assert all(c.status is Status.TRUE for c in ok), [(c.name, c.status.value) for c in ok]
+
+        # 无法证明可达（未声明不等于禁止）→ 该条件 Unknown
+        unk = {c.name: c for c in non_strict.preconditions(prop("ev-r2", "matou", "matou"), world)}
+        assert unk["mechanism_and_reachability"].status is Status.UNKNOWN
+
+        # 明确禁止规则拒绝 → False
+        strict = RelocationRule(edges=(("matou", "cangku"),), strict_edges=True)
+        st = {c.name: c for c in strict.preconditions(prop("ev-r3", "matou", "matou"), world)}
+        assert st["mechanism_and_reachability"].status is Status.FALSE
+
+        # 起点不一致 → False
+        fm = {c.name: c for c in non_strict.preconditions(prop("ev-r4", "cangku", "cangku"), world)}
+        assert fm["from_matches_current"].status is Status.FALSE
+
+        # 目标不是 location → False
+        dest = {c.name: c for c in non_strict.preconditions(prop("ev-r5", "tongdeng", "matou"), world)}
+        assert dest["destination_exists"].status is Status.FALSE
+
+    assert non_strict.write_axes == ("location",)
+
 
 CHECKS = [
     ("事件身份类型与混用拒绝", check_event_identity_types),
     ("提案校验、内容指纹与禁带差分/验证结果", check_proposal_validation_and_digest),
     ("四值汇总：Unknown/Both 不转成 True，条件证据独立", check_four_value_verdict_mapping),
     ("有效状态查询：运行期事件优先、忽略测试覆盖、不掩盖基础冲突、存在性映射", check_effective_world_queries),
+    ("规则声明与注册表", check_rule_registry_and_declarations),
+    ("保管权交接规则的前置条件", check_custody_rule_preconditions),
+    ("位置变化规则的前置条件与显式通行关系", check_relocation_rule_preconditions),
 ]
 
 
