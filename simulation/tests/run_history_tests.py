@@ -2276,6 +2276,7 @@ def check_h105():
         document = HistorySnapshot.capture(root).document()
         bad = dict(document)
         bad["checkpoint_position_ceiling"] = 0
+        bad["checkpoint_origins"] = []
         resign_history_document(bad)
         try:
             HistoryManager.from_snapshot(bad, execution_rules=[CustodyTransferRule()])
