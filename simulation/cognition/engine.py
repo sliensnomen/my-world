@@ -453,15 +453,14 @@ class CognitionEngine:
     def sync(self) -> int:
         """消费绑定 Runtime 正式执行账本中尚未消费的事件，返回本次消费条数。
 
-        只认 `runtime.execution_records()`（Committed 正式历史）。每条事件单独作为一个
+        只从 `runtime.iter_execution_records(consumed_count)` 读取未消费正式历史。每条事件单独作为一个
         原子批次：先为所有可见主体算好观察与信念变更并预校验，任一失败则本事件整体不写、
         游标不推进（此前已消费事件不回退、重试不会重复给它们发观察）。
         """
-        ledger = self._runtime.execution_records()
+        ledger = self._runtime.iter_execution_records(self._consumed_count)
         consumed_now = 0
-        while self._consumed_count < len(ledger):
+        for rec in ledger:
             idx = self._consumed_count
-            rec = ledger[idx]
             event_id = rec.event_id.value
             if event_id in self._consumed_event_set:
                 self._consumed_count = idx + 1

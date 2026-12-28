@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 
 from simulation.cognition import CognitionEngine
 from simulation.runtime.runtime import Runtime
@@ -12,14 +13,15 @@ from .checkpoint import Checkpoint
 from .comparison import (cognition_fingerprint, compare_histories, history_content_fingerprint,
                          objective_state_fingerprint)
 from .errors import (BranchStateError, CheckpointMismatchError, DuplicateHistoryError,
-                     HistoryNotFoundError, MissingCheckpointError)
+                     HistoryNotFoundError, HistorySnapshotError, MissingCheckpointError)
 from .identity import as_checkpoint_id, as_history_id, new_history_id
 from .lineage import (ancestors, children_of, common_ancestor, common_prefix,
                       divergence_checkpoint)
-from .runtime_adapter import ManagedCognitionEngine, ManagedRuntime, clone_cognition, _overlay_from
+from .runtime_adapter import ChainSequence, ManagedCognitionEngine, ManagedRuntime, clone_cognition, _overlay_from
 
 MODES = ("single", "multi", "research")
 ASSESSMENT_STATES = ("unassessed", "marked_possible", "excluded_by_external_proof")
+DESIGNATIONS = ("candidate", "committed")
 
 
 class HistoryManager:
@@ -28,21 +30,40 @@ class HistoryManager:
     def __init__(self, *, mode="single"):
         if mode not in MODES:
             raise BranchStateError(f"未知历史模式：{mode!r}")
-        self.mode = mode
+        self._mode = mode
         self._branches: dict[str, Branch] = {}
         self._checkpoints: dict[str, Checkpoint] = {}
+        self._lineage_connected: dict[str, bool] = {}
         self._audit = AuditLog()
+
+    @property
+    def mode(self):
+        return self._mode
+
+    def _ensure_designation_allowed(self, designation, switch=False) -> None:
+        if designation not in DESIGNATIONS:
+            raise BranchStateError(f"未知历史指定身份：{designation!r}")
+        if designation == "committed" and self.mode == "single" and self.committed() and not switch:
+            raise BranchStateError("单历史模式已有正式历史；请用 designate_committed 或显式 switch=True")
+
+    def _apply_initial_designation(self, designation, switch=False) -> None:
+        self._ensure_designation_allowed(designation, switch)
+        if designation == "committed" and self.mode == "single" and switch:
+            for branch in self._branches.values():
+                if branch._designation == "committed":
+                    branch._designation = "candidate"
+                    self._audit.record("designate_candidate", branch.history_id,
+                                       reason="显式创建/恢复切换，原历史保留")
 
     def create_root(self, source, *, history_id=None, execution_rules=(), visibility_rules=(),
                     policy=None, feedback_rules=(), origin="author", reason="",
-                    designation="candidate", author_locked=False) -> Branch:
+                    designation="candidate", author_locked=False, switch=False) -> Branch:
         identity = new_history_id() if history_id is None else as_history_id(history_id)
         self._ensure_new(identity)
+        self._apply_initial_designation(designation, switch)
         if isinstance(source, CognitionEngine):
             runtime = ManagedRuntime.from_runtime(source.runtime)
             cognition = clone_cognition(source, runtime)
-            if execution_rules == ():
-                execution_rules = ()
         elif isinstance(source, Runtime):
             runtime = ManagedRuntime.from_runtime(source)
             cognition = ManagedCognitionEngine(
@@ -56,6 +77,7 @@ class HistoryManager:
                         designation=designation, author_locked=author_locked,
                         origin=origin, reason=reason)
         self._branches[str(identity)] = branch
+        self._lineage_connected[str(identity)] = True
         self._audit.record("create_root", identity, reason=reason, details={"origin": origin})
         return branch
 
@@ -85,7 +107,10 @@ class HistoryManager:
     def _register_checkpoint(self, checkpoint: Checkpoint) -> Checkpoint:
         key = str(checkpoint.checkpoint_id)
         if key in self._checkpoints:
-            raise CheckpointMismatchError(f"检查点身份重复：{key}")
+            if self._checkpoints[key].fork_point.checkpoint_content_digest == \
+                    checkpoint.fork_point.checkpoint_content_digest:
+                return self._checkpoints[key]
+            raise CheckpointMismatchError(f"检查点身份重复且内容不同：{key}")
         self._checkpoints[key] = checkpoint
         return checkpoint
 
@@ -100,10 +125,12 @@ class HistoryManager:
         return checkpoint
 
     def fork(self, parent_history_id, *, at_checkpoint_id=None, history_id=None,
-             designation="candidate", author_locked=False, origin="fork", reason="") -> Branch:
+             designation="candidate", author_locked=False, origin="fork", reason="",
+             switch=False) -> Branch:
         parent = self.get(parent_history_id)
         identity = new_history_id() if history_id is None else as_history_id(history_id)
         self._ensure_new(identity)
+        self._apply_initial_designation(designation, switch)
         if at_checkpoint_id is None:
             checkpoint = (self.checkpoint(parent.recovery_checkpoint_id)
                           if parent.lifecycle != "active" else self.save_checkpoint(parent.history_id))
@@ -119,6 +146,7 @@ class HistoryManager:
                        designation=designation, author_locked=author_locked,
                        origin=origin, reason=reason)
         self._branches[str(identity)] = child
+        self._lineage_connected[str(identity)] = True
         self._audit.record("fork", parent.history_id, reason=reason,
                            details={"child": str(identity), "checkpoint_id": str(checkpoint.checkpoint_id)})
         return child
@@ -130,7 +158,7 @@ class HistoryManager:
             branch.recovery_checkpoint_id = str(checkpoint.checkpoint_id)
         elif branch.recovery_checkpoint_id is None:
             raise BranchStateError("非活跃历史缺少恢复检查点")
-        branch.lifecycle = "frozen"
+        branch._lifecycle = "frozen"
         branch.runtime.lock_frozen()
         branch.cognition.lock_frozen()
         self._audit.record("freeze", branch.history_id, reason=reason,
@@ -141,12 +169,14 @@ class HistoryManager:
         branch = self.get(history_id)
         if branch.lifecycle == "active":
             self.freeze(history_id, reason=reason)
-        branch.lifecycle = "archived"
+        branch._lifecycle = "archived"
         self._audit.record("archive", branch.history_id, reason=reason)
         return branch
 
     def resume(self, history_id, *, reason="") -> Branch:
         branch = self.get(history_id)
+        if branch.read_only:
+            raise BranchStateError("只读研究恢复的历史不能转为可运行状态")
         if branch.lifecycle == "active":
             return branch
         if branch.recovery_checkpoint_id is None:
@@ -157,13 +187,13 @@ class HistoryManager:
         branch.cognition = cognition
         branch.execution_rules = checkpoint.execution_rules
         branch._execution_engine = None
-        branch.lifecycle = "active"
+        branch._lifecycle = "active"
         self._audit.record("resume", branch.history_id, reason=reason,
                            details={"checkpoint_id": str(checkpoint.checkpoint_id)})
         return branch
 
     def designate_committed(self, history_ids) -> None:
-        if isinstance(history_ids, (str,)):
+        if isinstance(history_ids, str):
             ids = (str(as_history_id(history_ids)),)
         else:
             ids = tuple(str(as_history_id(value)) for value in history_ids)
@@ -173,60 +203,115 @@ class HistoryManager:
             self.get(identity)
         if self.mode == "single":
             for branch in self._branches.values():
-                if branch.designation == "committed" and str(branch.history_id) not in ids:
-                    branch.designation = "candidate"
+                if branch._designation == "committed" and str(branch.history_id) not in ids:
+                    branch._designation = "candidate"
                     self._audit.record("designate_candidate", branch.history_id,
                                        reason="正式历史切换，原历史保留")
         for identity in ids:
             branch = self.get(identity)
-            branch.designation = "committed"
+            branch._designation = "committed"
             self._audit.record("designate_committed", identity, reason="指定正式运行轨迹")
 
     def designate_candidate(self, history_id, *, reason="") -> None:
         branch = self.get(history_id)
-        branch.designation = "candidate"
+        branch._designation = "candidate"
         self._audit.record("designate_candidate", branch.history_id, reason=reason)
 
     def committed(self) -> tuple[str, ...]:
         return tuple(key for key, branch in self._branches.items()
-                     if branch.designation == "committed")
+                     if branch._designation == "committed")
 
     def set_author_lock(self, history_id, locked=True, *, reason="") -> None:
         branch = self.get(history_id)
-        branch.author_locked = bool(locked)
+        branch._author_locked = bool(locked)
         self._audit.record("author_lock" if locked else "author_unlock",
                            branch.history_id, reason=reason)
 
     def record_external_assessment(self, history_id, state, *, reason="", proof_ref=None) -> None:
         if state not in ASSESSMENT_STATES:
             raise BranchStateError(f"未知或未获证明能力支持的评估状态：{state!r}")
-        if state == "excluded_by_external_proof" and not proof_ref:
-            raise BranchStateError("外部逻辑排除必须提供证明引用")
+        if state == "excluded_by_external_proof" and (not proof_ref or not reason):
+            raise BranchStateError("外部逻辑排除必须同时提供证明引用与排除理由")
         branch = self.get(history_id)
-        branch.assessment_state = state
+        branch._assessment_state = state
+        branch._assessment_record = None if state == "unassessed" else {
+            "state": state, "reason": reason, "proof_ref": proof_ref, "origin": "external-proof",
+        }
         self._audit.record("external_assessment", branch.history_id, reason=reason,
                            details={"state": state, "proof_ref": proof_ref})
 
     @classmethod
-    def from_snapshot(cls, document, *, mode="research", execution_rules=(),
-                      visibility_rules=None, feedback_rules=None, policy=None):
+    def from_snapshot(cls, document, *, mode="research", purpose="run", execution_rules=(),
+                      visibility_rules=None, feedback_rules=None, policy=None, switch=False):
         manager = cls(mode=mode)
-        manager.restore_snapshot_dict(document, execution_rules=execution_rules,
+        manager.restore_snapshot_dict(document, purpose=purpose, execution_rules=execution_rules,
                                       visibility_rules=visibility_rules,
-                                      feedback_rules=feedback_rules, policy=policy)
+                                      feedback_rules=feedback_rules, policy=policy, switch=switch)
         return manager
 
-    def restore_snapshot_dict(self, document, *, execution_rules=(), visibility_rules=None,
-                              feedback_rules=None, policy=None):
+    @staticmethod
+    def _validate_no_lineage_cycle(parent_map) -> None:
+        for start in parent_map:
+            seen = set()
+            current = start
+            while current is not None and current in parent_map:
+                if current in seen:
+                    raise HistorySnapshotError(f"历史谱系出现循环，涉及 {current}")
+                seen.add(current)
+                current = parent_map[current]
+
+    def _parent_link_valid(self, branch: Branch) -> bool:
+        parent_id = branch.parent_history_id
+        if parent_id is None or parent_id not in self._branches:
+            return False
+        checkpoint = branch.fork_checkpoint
+        point = branch.fork_point
+        if checkpoint is None or point is None:
+            return False
+        parent = self.get(parent_id)
+        if checkpoint.fork_point.source_history_id != str(parent.history_id):
+            return False
+        if parent.runtime._base.source_fingerprint != checkpoint.base.source_fingerprint:
+            return False
+        records = parent.runtime.execution_records()
+        n = point.event_prefix_length
+        if n > len(records) or point.change_prefix_length > len(parent.runtime.changes()):
+            return False
+        if ChainSequence(records[:n]).digest != point.event_prefix_digest:
+            return False
+        if ChainSequence(parent.runtime.changes()[:point.change_prefix_length]).digest != point.change_prefix_digest:
+            return False
+        if point.clock_now is not None and (parent.runtime.clock().now is None or point.clock_now > parent.runtime.clock().now):
+            return False
+        return True
+
+    def _relink_all(self) -> None:
+        for branch in self._branches.values():
+            self._lineage_connected[str(branch.history_id)] = (
+                branch.parent_history_id is not None and self._parent_link_valid(branch))
+
+    def restore_snapshot_dict(self, document, *, purpose="run", execution_rules=(),
+                              visibility_rules=None, feedback_rules=None, policy=None,
+                              switch=False):
         from .snapshot import HistorySnapshot
 
         snapshot = document if isinstance(document, HistorySnapshot) \
             else HistorySnapshot.from_document(document)
+        body = json.loads(snapshot.body_text)
+        identity = as_history_id(body["history_id"])
+        self._ensure_new(identity)
+        self._ensure_designation_allowed(body["designation"], switch)
+        mapping = {str(branch.history_id): branch.parent_history_id for branch in self._branches.values()}
+        mapping[str(identity)] = body["parent_history_id"]
+        self._validate_no_lineage_cycle(mapping)
         branch, checkpoint, audit = snapshot.restore_verified(
-            execution_rules=execution_rules, visibility_rules=visibility_rules,
-            feedback_rules=feedback_rules, policy=policy)
-        self._ensure_new(branch.history_id)
-        self._branches[str(branch.history_id)] = branch
+            purpose=purpose, execution_rules=execution_rules,
+            visibility_rules=visibility_rules, feedback_rules=feedback_rules, policy=policy)
+        self._apply_initial_designation(body["designation"], switch)
+        self._branches[str(identity)] = branch
+        self._lineage_connected[str(identity)] = False
+        if branch.fork_checkpoint is not None:
+            self._register_checkpoint(branch.fork_checkpoint)
         self._register_checkpoint(checkpoint)
         existing_ids = {record.audit_id for record in self._audit.records()}
         for record in audit.records():
@@ -234,12 +319,15 @@ class HistoryManager:
                 self._audit._records.append(replace(record, sequence=len(self._audit.records()) + 1))
                 existing_ids.add(record.audit_id)
         self._audit.record("restore_snapshot", branch.history_id,
-                           details={"checkpoint_id": str(checkpoint.checkpoint_id)})
+                           details={"checkpoint_id": str(checkpoint.checkpoint_id), "purpose": purpose})
+        self._relink_all()
         return branch
 
     def parent_present(self, history_id) -> bool:
-        parent = self.get(history_id).parent_history_id
-        return parent is not None and parent in self._branches
+        branch = history_id if isinstance(history_id, Branch) else self.get(history_id)
+        return (branch.parent_history_id is not None and
+                self._lineage_connected.get(str(branch.history_id), False) and
+                self._parent_link_valid(branch))
 
     def audit_records(self):
         return self._audit.records()

@@ -1,9 +1,11 @@
 """单条可能历史及其运行操作；管理元数据与世界内事件分离。"""
 from __future__ import annotations
 
+import copy
+
 from simulation.execution import ExecutionEngine
 
-from .errors import BranchFrozenError
+from .errors import BranchFrozenError, BranchStateError
 from .identity import HistoryId
 
 
@@ -13,7 +15,8 @@ class Branch:
                  lifecycle="active", designation="candidate", author_locked=False,
                  origin="root", reason="", assessment_state="unassessed",
                  fork_point_record=None, fork_checkpoint_id=None,
-                 fork_checkpoint_document=None):
+                 fork_checkpoint_document=None, read_only=False, validation_scope="full-rules",
+                 assessment_record=None):
         self.history_id = history_id
         self.parent_history_id = parent_history_id
         self.runtime = runtime
@@ -23,14 +26,41 @@ class Branch:
         self._fork_point_record = fork_point_record
         self._fork_checkpoint_id = fork_checkpoint_id
         self.fork_checkpoint_document = fork_checkpoint_document
-        self.lifecycle = lifecycle
-        self.designation = designation
-        self.author_locked = bool(author_locked)
+        self._lifecycle = lifecycle
+        self._designation = designation
+        self._author_locked = bool(author_locked)
         self.origin = origin
         self.reason = reason
-        self.assessment_state = assessment_state
+        self._assessment_state = assessment_state
+        self._assessment_record = copy.deepcopy(assessment_record)
+        self._read_only = bool(read_only)
+        self.validation_scope = validation_scope
         self.recovery_checkpoint_id = None if fork_checkpoint is None else str(fork_checkpoint.checkpoint_id)
         self._execution_engine = None
+
+    @property
+    def lifecycle(self):
+        return self._lifecycle
+
+    @property
+    def designation(self):
+        return self._designation
+
+    @property
+    def author_locked(self):
+        return self._author_locked
+
+    @property
+    def assessment_state(self):
+        return self._assessment_state
+
+    @property
+    def assessment_record(self):
+        return copy.deepcopy(self._assessment_record)
+
+    @property
+    def read_only(self):
+        return self._read_only
 
     @property
     def fork_point(self):
@@ -45,6 +75,8 @@ class Branch:
         return tuple(sorted((rule.rule_id, rule.version) for rule in self.execution_rules))
 
     def _ensure_active(self):
+        if self._read_only:
+            raise BranchStateError(f"历史 {self.history_id} 以只读研究用途恢复")
         if self.lifecycle != "active":
             raise BranchFrozenError(f"历史 {self.history_id} 当前为 {self.lifecycle}，拒绝修改")
 

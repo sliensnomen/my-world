@@ -47,6 +47,16 @@ def history_content_fingerprint(runtime, cognition) -> str:
     return content_fingerprint(canonical_json(payload))
 
 
+def _normalized_event(record):
+    document = record.to_dict()
+    document.pop("runtime_id", None)
+    return document
+
+
+def event_chain_fingerprint(records) -> str:
+    return content_fingerprint(canonical_json([_normalized_event(record) for record in records]))
+
+
 def _effective_values(runtime):
     world = EffectiveWorld(runtime)
     keys = set(runtime.state().attributes) | set(runtime._overrides)
@@ -107,6 +117,7 @@ def compare_histories(manager, left, right) -> HistoryDiff:
         identities_equal=a.history_id == b.history_id,
         objective_state_equal=objective_state_fingerprint(a.runtime) == objective_state_fingerprint(b.runtime),
         cognition_equal=cognition_fingerprint(a.cognition) == cognition_fingerprint(b.cognition),
-        event_history_equal=ids_a == ids_b,
+        event_history_equal=(event_chain_fingerprint(a.runtime.execution_records()) ==
+                             event_chain_fingerprint(b.runtime.execution_records())),
         causal_origin_equal=(a.origin, a.parent_history_id, a.fork_checkpoint_id) ==
                             (b.origin, b.parent_history_id, b.fork_checkpoint_id))

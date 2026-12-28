@@ -248,13 +248,10 @@ class Checkpoint:
             OverlayMap.from_parts(self.overrides_base, self.overrides_head).items())]
         index_doc = sorted(OverlayMap.from_parts(
             self.execution_index_base, self.execution_index_head).keys())
-        rules = sorted((rule.rule_id, rule.version) for rule in self.execution_rules)
-        visibility = sorted((rule.rule_id, rule.version) for rule in self.visibility_rules)
         payload = {
             "fork_point": self.fork_point.content(), "base_fingerprint": self.base.source_fingerprint,
             "overrides": overlay_doc, "execution_index": index_doc,
-            "cognition_digest": self.cognition.digest(), "execution_rules": rules,
-            "visibility_rules": visibility,
+            "cognition_digest": self.cognition.digest(),
         }
         return content_fingerprint(canonical_json(payload))
 

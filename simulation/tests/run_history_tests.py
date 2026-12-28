@@ -16,7 +16,8 @@ sys.path.insert(0, str(ROOT))
 
 from simulation import load_world_state  # noqa: E402
 from simulation.runtime import create_runtime  # noqa: E402
-from simulation.runtime.deltas import StateDelta  # noqa: E402
+from simulation.runtime.deltas import StateDelta, EXECUTOR_WRITE_TOKEN  # noqa: E402
+from simulation.cognition import BeliefPolicy  # noqa: E402
 from simulation.runtime.identity import RuntimeId, content_fingerprint  # noqa: E402
 from simulation.runtime.serde import canonical_json  # noqa: E402
 from simulation.execution import EventProposal, ExecutionEngine  # noqa: E402
@@ -26,12 +27,12 @@ from simulation.execution.conditions import ConditionResult  # noqa: E402
 from simulation.cognition import BeliefClaim, VisibilityRule  # noqa: E402
 from simulation import Status  # noqa: E402
 from simulation.history import (  # noqa: E402
-    AuditLog, BranchFrozenError, BranchStateError, ChainSequence, Checkpoint, CheckpointCycleError,
+    AuditLog, Branch, BranchFrozenError, BranchStateError, ChainSequence, Checkpoint, CheckpointCycleError,
     CheckpointDepthError, CheckpointError, CheckpointId, CheckpointMismatchError, CheckpointStore,
     DeltaCheckpoint, DuplicateCheckpointError, DuplicateHistoryError, HistoryId, HistoryManager,
     HistorySnapshot, HistorySnapshotError, IdentityError, ManagedCognitionEngine, ManagedRuntime,
     MissingCheckpointError, OverlayMap, RuleVersionError, as_history_id, clone_cognition,
-    load_history_snapshot, new_history_id, save_history_snapshot,
+    load_history_snapshot, new_history_id, save_history_snapshot, CheckpointMismatchError,
 )
 
 BODY = "正文" * 80
@@ -1375,6 +1376,8 @@ def check_experiment_a():
         result = late.execute_event(dispatch_proposal("late-dispatch", "qinghe", at=4))
         assert result.status == "Rejected" and late.assessment_state == "unassessed", \
             "字段 experiment_A.deadline 截止时间或拒绝语义错误"
+        assert manager.compare("A", "B").event_history_equal is False, \
+            "字段 event_history_equal 同 ID 不同接收者被误判相同历史"
 
 
 def check_experiment_b():
@@ -1506,6 +1509,319 @@ def check_experiment_e():
         assert outcome == outcomes[0], f"字段 experiment_E.{mode} 存档恢复或分叉改变完整认知因果"
 
 
+def record_ids(records):
+    return tuple(str(record.event_id) for record in records)
+
+
+def check_h76():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        root.execute_event(custody_proposal("ev-1", receiver="wangwu"))
+        a = manager.fork("root", history_id="A")
+        root.execute_event(custody_proposal("ev-2", actor="wangwu", receiver="licheng"))
+        b = manager.fork("root", history_id="B")
+        a.execute_event(custody_proposal("ev-a1", receiver="zhangsan"))
+        b.execute_event(custody_proposal("ev-b1", receiver="zhaoliu"))
+        a1 = manager.fork("A", history_id="A1")
+        b1 = manager.fork("B", history_id="B1")
+        for left, right in ((a, b), (a1, b1)):
+            forward = record_ids(manager.common_prefix(left.history_id, right.history_id))
+            backward = record_ids(manager.common_prefix(right.history_id, left.history_id))
+            assert forward == backward == ("ev-1",), \
+                f"字段 common_prefix 交换对称或共同过去错误：{forward} / {backward}"
+            assert manager.divergence_checkpoint(left.history_id, right.history_id) == \
+                manager.divergence_checkpoint(right.history_id, left.history_id), \
+                "字段 divergence_checkpoint 交换参数后结果不同"
+
+
+def check_h77():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        left = manager.fork("root", history_id="left")
+        right = manager.fork("root", history_id="right")
+        left.execute_event(custody_proposal("same-id", receiver="wangwu"))
+        right.execute_event(custody_proposal("same-id", receiver="zhangsan"))
+        diff = manager.compare("left", "right")
+        assert record_ids(left.runtime.execution_records()) == record_ids(right.runtime.execution_records()), \
+            "字段 history_ids 同 ID 反例夹具未成立"
+        assert diff.event_history_equal is False, "字段 event_history_equal 同 ID 不同内容被判相同"
+
+
+def _root_and_child_documents(tmp):
+    manager, root, _, _ = make_manager(tmp)
+    root.execute_event(custody_proposal("ev-prefix"))
+    child = manager.fork("root", history_id="child")
+    root_doc = HistorySnapshot.capture(root).document()
+    child_doc = HistorySnapshot.capture(child, audit_records=manager.audit_records()).document()
+    return root_doc, child_doc
+
+
+def check_h78():
+    for order in ("child-first", "parent-first"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root_doc, child_doc = _root_and_child_documents(tmp)
+            manager = HistoryManager(mode="research")
+            docs = (child_doc, root_doc) if order == "child-first" else (root_doc, child_doc)
+            for document in docs:
+                manager.restore_snapshot_dict(document, execution_rules=[CustodyTransferRule()])
+            child = manager.get("child")
+            assert child.fork_checkpoint is not None, "字段 fork_checkpoint 恢复未建立实际检查点"
+            assert manager.parent_present("child"), f"字段 lineage_connected {order} 未重连父历史"
+            assert record_ids(manager.common_prefix("child", "root")) == ("ev-prefix",), \
+                f"字段 common_prefix {order} 重连后共同过去错误"
+
+
+def check_h79():
+    with tempfile.TemporaryDirectory() as tmp:
+        _, child_doc = _root_and_child_documents(tmp)
+        other_files = history_files()
+        other_files["different"] = card("different")
+        other_world = make_world(Path(tmp) / "other", other_files)
+        other_source = create_runtime(load_world_state(other_world))
+        other_source.advance_clock(5)
+        manager = HistoryManager(mode="research")
+        manager.create_root(other_source, history_id="root", execution_rules=[CustodyTransferRule()])
+        manager.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
+        assert not manager.parent_present("child"), "字段 parent_present 同名异源父历史被错误连接"
+        assert manager.ancestors("child") == () and manager.common_prefix("child", "root") == (), \
+            "字段 lineage_connected 异源父历史仍给出共同过去"
+        assert manager.children_of("root") == (), "字段 lineage_connected 异源父历史 children 错误连接"
+
+
+def check_h80():
+    manager = HistoryManager(mode="research")
+    try:
+        manager._validate_no_lineage_cycle({"a": "b", "b": "a"})
+    except HistorySnapshotError:
+        pass
+    else:
+        raise AssertionError("字段 lineage_cycle 跨快照导入循环未拒绝")
+    try:
+        manager._validate_no_lineage_cycle({"self": "self"})
+    except HistorySnapshotError:
+        pass
+    else:
+        raise AssertionError("字段 lineage_cycle 自父引用未拒绝")
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        child = manager.fork("root", history_id="original-child")
+        doc_first = HistorySnapshot.capture(Branch(
+            history_id="P", parent_history_id="root", runtime=child.runtime,
+            cognition=child.cognition, execution_rules=child.execution_rules,
+            fork_checkpoint=child.fork_checkpoint)).document()
+        doc_second = HistorySnapshot.capture(Branch(
+            history_id="root", parent_history_id="P", runtime=child.runtime,
+            cognition=child.cognition, execution_rules=child.execution_rules,
+            fork_checkpoint=child.fork_checkpoint)).document()
+        target = HistoryManager(mode="research")
+        target.restore_snapshot_dict(doc_first, execution_rules=[CustodyTransferRule()])
+        try:
+            target.restore_snapshot_dict(doc_second, execution_rules=[CustodyTransferRule()])
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 lineage_cycle 先后导入两个快照形成循环")
+
+
+def check_h81():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        root.execute_event(custody_proposal("ev-visibility"))
+        document = HistorySnapshot.capture(root).document()
+        try:
+            HistoryManager.from_snapshot(document, execution_rules=[CustodyTransferRule()])
+        except RuleVersionError:
+            pass
+        else:
+            raise AssertionError("字段 visibility_rules 恢复后继续运行却缺少原规则")
+        wrong_policy = BeliefPolicy(default_message_mode="correct")
+        try:
+            HistoryManager.from_snapshot(document, execution_rules=[CustodyTransferRule()],
+                                         visibility_rules=participant_rules(), policy=wrong_policy)
+        except RuleVersionError:
+            pass
+        else:
+            raise AssertionError("字段 belief_policy 不兼容策略被恢复")
+        read_only = HistoryManager.from_snapshot(document, purpose="read_only",
+            execution_rules=[CustodyTransferRule()]).get("root")
+        assert read_only.read_only and read_only.validation_scope == "partial-rules", \
+            "字段 restoration_scope 只读恢复未标注部分规则"
+        try:
+            read_only.advance_clock(6)
+        except BranchStateError:
+            pass
+        else:
+            raise AssertionError("字段 read_only 只读恢复历史仍允许修改")
+        full = HistoryManager.from_snapshot(document, execution_rules=[CustodyTransferRule()],
+                                            visibility_rules=participant_rules()).get("root")
+        assert full.validation_scope == "full-rules" and not full.read_only, \
+            "字段 validation_scope 完整规则恢复标注错误"
+        bad = HistorySnapshot.capture(manager.get("root")).document()
+        bad["current_point"]["checkpoint_content_digest"] = "0" * 64
+        resign_history_document(bad)
+        try:
+            HistoryManager.from_snapshot(bad, purpose="read_only")
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 current_point.checkpoint_content_digest 只读恢复跳过完整摘要核验")
+
+
+def check_h82():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        source = root.runtime
+        manager.create_root(source, history_id="committed", designation="committed")
+        for call in (
+            lambda: manager.create_root(source, history_id="committed-2", designation="committed"),
+            lambda: manager.fork("root", designation="committed"),
+        ):
+            try:
+                call()
+            except BranchStateError:
+                pass
+            else:
+                raise AssertionError("字段 designation 单历史模式创建入口绕过正式数量约束")
+        switched = manager.fork("root", history_id="switched", designation="committed", switch=True)
+        assert switched.designation == "committed" and manager.get("committed").designation == "candidate", \
+            "字段 designation switch=True 未显式切换正式身份"
+        document = HistorySnapshot.capture(switched).document()
+        try:
+            other = HistoryManager(mode="single")
+            other.create_root(source, history_id="other", designation="committed")
+            other.restore_snapshot_dict(document, execution_rules=[CustodyTransferRule()])
+        except DuplicateHistoryError:
+            raise AssertionError("字段 designation 测试夹具身份意外重复")
+        except BranchStateError:
+            pass
+        else:
+            raise AssertionError("字段 designation 恢复入口未拒绝额外正式历史")
+        for field in ("lifecycle", "designation", "author_locked", "assessment_state"):
+            try:
+                setattr(root, field, None)
+            except AttributeError:
+                pass
+            else:
+                raise AssertionError(f"字段 {field} 可直接赋值绕过管理审计")
+
+
+def check_h83():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        manager.record_external_assessment("root", "excluded_by_external_proof",
+                                           reason="库存证明不含该可能性", proof_ref="proof://A/17")
+        document = HistorySnapshot.capture(root).document()
+        restored = HistoryManager.from_snapshot(document, purpose="read_only").get("root")
+        assert restored.assessment_state == "excluded_by_external_proof", "字段 assessment_state 排除状态丢失"
+        assert restored.assessment_record is not None and \
+            restored.assessment_record["reason"] == "库存证明不含该可能性" and \
+            restored.assessment_record["proof_ref"] == "proof://A/17", \
+            "字段 assessment_record 排除理由或证明引用丢失"
+        bad = HistorySnapshot.capture(root).document()
+        bad["assessment_state"] = "invented-state"
+        resign_history_document(bad)
+        try:
+            HistoryManager.from_snapshot(bad, purpose="read_only")
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 assessment_state 恢复接受非法状态")
+        bad_proof = HistorySnapshot.capture(root).document()
+        bad_proof["assessment_record"] = None
+        resign_history_document(bad_proof)
+        try:
+            HistoryManager.from_snapshot(bad_proof, purpose="read_only")
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 assessment_record 逻辑排除缺失证明仍恢复")
+
+
+def check_h84():
+    with tempfile.TemporaryDirectory() as tmp:
+        source, _ = make_rt(tmp)
+        transfer(source, "ev-old")
+        rt = ManagedRuntime.from_runtime(source)
+        shared_base = rt._overrides.base
+        old_value = rt.override("custodian", "tongdeng").value
+        original_apply = rt._apply_deltas
+        def apply_then_fail(items):
+            original_apply(items)
+            raise RuntimeError("测试注入提交后异常")
+        rt._apply_deltas = apply_then_fail
+        try:
+            result = ExecutionEngine(rt, rules=[CustodyTransferRule()]).execute(
+                custody_proposal("ev-fail", actor=old_value, receiver="zhangsan"), rt)
+            assert result.status == "Error", "字段 transaction 异常注入未进入 Error 分支"
+        finally:
+            rt._apply_deltas = original_apply
+        assert isinstance(rt._overrides, OverlayMap) and isinstance(rt._changes, ChainSequence) and \
+            isinstance(rt._execution_ledger, ChainSequence) and isinstance(rt._execution_index, OverlayMap), \
+            "字段 transaction_types 异常回滚把持久化容器换成普通 list/dict"
+        assert rt.override("custodian", "tongdeng").value == old_value and \
+            len(rt.execution_records()) == 1 and rt.execution_lookup("ev-fail") is None, \
+            "字段 transaction_rollback 异常回滚未恢复内容"
+        assert rt._overrides.base is shared_base, "字段 transaction_sharing 回滚破坏共享底表"
+
+
+class _ProbeKey:
+    comparisons = 0
+
+    def __init__(self, value):
+        self.value = value
+
+    def __hash__(self):
+        return self.value
+
+    def __eq__(self, other):
+        type(self).comparisons += 1
+        return isinstance(other, _ProbeKey) and self.value == other.value
+
+
+def check_h85():
+    _ProbeKey.comparisons = 0
+    mapping = OverlayMap()
+    for index in range(400):
+        mapping[_ProbeKey(index)] = index
+    for index in range(400):
+        assert mapping[_ProbeKey(index)] == index, "字段 overlay_value 查找值错误"
+    assert _ProbeKey.comparisons < 20_000, \
+        f"字段 index_comparisons 更新链查找随历史超线性增长：{_ProbeKey.comparisons}"
+
+
+def check_h86():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        root.execute_event(custody_proposal("ev-sync-check"), sync_cognition=False)
+        def forbidden():
+            raise AssertionError("字段 cognition_sync 同步再次物化完整执行账本")
+        root.runtime.execution_records = forbidden
+        try:
+            consumed = root.cognition.sync()
+        finally:
+            root.runtime.__dict__.pop("execution_records", None)
+        assert consumed == 1 and root.cognition.consumed_count == 1, "字段 cognition_sync 增量同步结果错误"
+        chain = ChainSequence(("a", "b", "c"))
+        assert tuple(chain.iter_from(0)) == ("a", "b", "c") and tuple(chain.iter_from(1)) == ("b", "c"), \
+            "字段 iter_from 链尾跳过的起始位置错误"
+
+
+def check_h87():
+    from simulation.tests.bench_history import write_output, fork_phase_stats
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "partial.json"
+        write_output({"rows": [{"id": 1}]}, path, complete=False)
+        partial = json.loads(path.read_text(encoding="utf-8"))
+        assert partial["rows"] == [{"id": 1}] and partial["complete"] is False, \
+            "字段 benchmark_partial 未逐组合保存结果"
+        write_output({"rows": [{"id": 1}, {"id": 2}]}, path, complete=True)
+        complete = json.loads(path.read_text(encoding="utf-8"))
+        assert complete["complete"] is True and len(complete["rows"]) == 2, "字段 benchmark_complete 完成标记错误"
+        phases = fork_phase_stats((0.1, 0.2, 0.3))
+        assert phases["cold_seconds"] == 0.1 and phases["warm_median_seconds"] == 0.25, \
+            "字段 cold_warm 未区分冷启动与已有缓存分叉"
+
+
 CHECKS = [
     ("H01 历史身份显式值与同类型转换", check_h01),
     ("H02 非法历史身份拒绝", check_h02),
@@ -1587,6 +1903,18 @@ CHECKS = [
     ("实验 C 不同历史相同终局", check_experiment_c),
     ("实验 D 多代分叉与恢复", check_experiment_d),
     ("实验 E 存档恢复分叉不改变认知历史", check_experiment_e),
+    ("H76 共同前缀与分歧检查点交换对称", check_h76),
+    ("H77 同 ID 不同内容事件历史不等价", check_h77),
+    ("H78 快照重连谱系不受导入顺序影响", check_h78),
+    ("H79 同名异源父历史不连接", check_h79),
+    ("H80 谱系循环引用拒绝", check_h80),
+    ("H81 恢复用途区分规则与策略兼容及完整摘要", check_h81),
+    ("H82 单历史模式全入口约束与管理字段只读", check_h82),
+    ("H83 外部排除理由与证明独立持久化", check_h83),
+    ("H84 异常回滚保持持久容器类型与共享", check_h84),
+    ("H85 持久索引查找比较次数有界", check_h85),
+    ("H86 PR04 同步不重复物化完整账本", check_h86),
+    ("H87 性能逐组合落盘与冷暖分叉区分", check_h87),
 ]
 
 

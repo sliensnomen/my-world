@@ -43,6 +43,7 @@ class ChainSequence(MutableSequence):
 
     def __init__(self, values=()):
         self._tail = None
+        self._cache = None
         for value in values:
             self.append(value)
 
@@ -60,25 +61,31 @@ class ChainSequence(MutableSequence):
     def digest(self) -> str:
         return "" if self._tail is None else self._tail.digest
 
-    def __len__(self):
-        return 0 if self._tail is None else self._tail.length
-
-    def __iter__(self):
+    def _ensure_cache(self) -> None:
+        if self._cache is not None:
+            return
         values = []
         node = self._tail
         while node is not None:
             values.append(node.value)
             node = node.prev
-        yield from reversed(values)
+        self._cache = list(reversed(values))
+
+    def __len__(self):
+        return 0 if self._tail is None else self._tail.length
+
+    def __iter__(self):
+        self._ensure_cache()
+        return iter(self._cache)
 
     def __getitem__(self, index):
-        if isinstance(index, slice):
-            return tuple(self)[index]
-        values = tuple(self)
-        return values[index]
+        self._ensure_cache()
+        value = self._cache[index]
+        return tuple(value) if isinstance(index, slice) else value
 
     def _replace(self, values) -> None:
         self._tail = None
+        self._cache = None
         for value in values:
             self.append(value)
 
@@ -99,6 +106,15 @@ class ChainSequence(MutableSequence):
 
     def append(self, value) -> None:
         self._tail = LNode.append(self._tail, value)
+        if self._cache is not None:
+            self._cache.append(value)
+
+    def clone(self) -> "ChainSequence":
+        return ChainSequence.from_tail(self._tail)
+
+    def iter_from(self, start: int):
+        self._ensure_cache()
+        return iter(self._cache[start:])
 
     def __eq__(self, other):
         if isinstance(other, ChainSequence):
@@ -115,17 +131,19 @@ class MapNode:
 
 
 class OverlayMap(MutableMapping):
-    """不可变底表加持久更新链；每个分支只持有自己的链头。"""
+    """不可变底表加持久更新链；查找缓存为本分支私有且与当前链头同步。"""
 
     def __init__(self, values=()):
         self._base = MappingProxyType(dict(values))
         self._head = None
+        self._cache = None
 
     @classmethod
     def from_parts(cls, base, head) -> "OverlayMap":
         result = cls()
         result._base = base
         result._head = head
+        result._cache = None
         return result
 
     @property
@@ -139,30 +157,9 @@ class OverlayMap(MutableMapping):
     def clone(self) -> "OverlayMap":
         return self.from_parts(self._base, self._head)
 
-    def _find(self, key):
-        node = self._head
-        while node is not None:
-            if node.key == key:
-                return node
-            node = node.prev
-        return None
-
-    def __getitem__(self, key):
-        node = self._find(key)
-        if node is not None:
-            if node.deleted:
-                raise KeyError(key)
-            return node.value
-        return self._base[key]
-
-    def __setitem__(self, key, value) -> None:
-        self._head = MapNode(key, value, self._head)
-
-    def __delitem__(self, key) -> None:
-        self[key]
-        self._head = MapNode(key, None, self._head, True)
-
-    def __iter__(self):
+    def _ensure_cache(self) -> None:
+        if self._cache is not None:
+            return
         result = dict(self._base)
         nodes = []
         node = self._head
@@ -174,10 +171,31 @@ class OverlayMap(MutableMapping):
                 result.pop(node.key, None)
             else:
                 result[node.key] = node.value
-        return iter(result)
+        self._cache = result
+
+    def __getitem__(self, key):
+        self._ensure_cache()
+        return self._cache[key]
+
+    def __setitem__(self, key, value) -> None:
+        self._ensure_cache()
+        self._head = MapNode(key, value, self._head)
+        self._cache[key] = value
+
+    def __delitem__(self, key) -> None:
+        self._ensure_cache()
+        if key not in self._cache:
+            raise KeyError(key)
+        del self._cache[key]
+        self._head = MapNode(key, None, self._head, True)
+
+    def __iter__(self):
+        self._ensure_cache()
+        return iter(self._cache)
 
     def __len__(self):
-        return sum(1 for _ in self)
+        self._ensure_cache()
+        return len(self._cache)
 
 
 def _overlay_from(source) -> OverlayMap:
@@ -247,6 +265,20 @@ class ManagedRuntime(Runtime):
     def advance_clock(self, to):
         self._ensure_mutable()
         return super().advance_clock(to)
+
+    def _execution_transaction_backup(self):
+        overrides = self._overrides.clone() if isinstance(self._overrides, OverlayMap) else dict(self._overrides)
+        changes = self._changes.clone() if isinstance(self._changes, ChainSequence) else list(self._changes)
+        ledger = self._execution_ledger.clone() if isinstance(self._execution_ledger, ChainSequence) \
+            else list(self._execution_ledger)
+        index = self._execution_index.clone() if isinstance(self._execution_index, OverlayMap) \
+            else dict(self._execution_index)
+        return (overrides, changes, self._state_version, ledger, index)
+
+    def iter_execution_records(self, start: int = 0):
+        if isinstance(self._execution_ledger, ChainSequence):
+            return self._execution_ledger.iter_from(start)
+        return iter(self._execution_ledger[start:])
 
 
 class ManagedCognitionEngine(CognitionEngine):

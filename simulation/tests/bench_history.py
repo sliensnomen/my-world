@@ -30,6 +30,23 @@ def stats(values):
             "unit": "s", "repeats": len(values)}
 
 
+def write_output(payload, path, *, complete):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {**payload, "complete": bool(complete)}
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def fork_phase_stats(values):
+    values = tuple(values)
+    cold = values[0]
+    warm = values[1:] or values
+    return {"cold_seconds": cold, "warm_median_seconds": statistics.median(warm),
+            "warm_min_seconds": min(warm), "warm_max_seconds": max(warm)}
+
+
 def make_root(size, history=100, subjects=10, beliefs=5, pending=100):
     start = time.perf_counter()
     source = create_runtime(in_memory_world(size))
@@ -102,6 +119,7 @@ def execute_unique(branch, index, count=1):
 
 def measure_cell(size, branches, implementation, history=100, repeats=3):
     fork_times = []
+    fork_phases = []
     first_reads = []
     first_writes = []
     repeated_writes = []
@@ -118,9 +136,14 @@ def measure_cell(size, branches, implementation, history=100, repeats=3):
             factory = overlay_copy_factory(root)
         else:
             factory = shared_factory(manager)
-        start = time.perf_counter()
-        children = [factory(index) for index in range(branches)]
-        fork_times.append((time.perf_counter() - start) / branches)
+        branch_times = []
+        children = []
+        for index in range(branches):
+            start = time.perf_counter()
+            children.append(factory(index))
+            branch_times.append(time.perf_counter() - start)
+        fork_times.append(statistics.median(branch_times))
+        fork_phases.append(fork_phase_stats(branch_times))
         structural = {
             "base_shared_after_fork": all(child.runtime._base is root.runtime._base for child in children),
             "event_prefix_shared_after_fork": all(
@@ -153,7 +176,10 @@ def measure_cell(size, branches, implementation, history=100, repeats=3):
         "common_events": history, "subjects": 10, "beliefs_per_subject": 5,
         "pending_messages": 100, "root_create": stats(root_times),
         "structural_proof": structural,
-        "fork_per_branch": stats(fork_times), "first_read": stats(first_reads),
+        "fork_per_branch": stats(fork_times),
+        "cold_fork": stats([phase["cold_seconds"] for phase in fork_phases]),
+        "warm_fork": stats([phase["warm_median_seconds"] for phase in fork_phases]),
+        "first_read": stats(first_reads),
         "first_write": stats(first_writes), "repeated_write_per_event": stats(repeated_writes),
         "compare": stats(compare_times) if compare_times else None,
         "freeze": stats(freeze_times) if freeze_times else None,
@@ -226,6 +252,9 @@ def main():
     branch_counts = (10, 100) if args.quick else (10, 100, 1000)
     histories = (1000,) if args.quick else (100, 1000, 10000)
     results = []
+    output_path = Path(args.output)
+    output_env = {"python": sys.version, "platform": platform.platform(),
+                  "machine": platform.machine()}
     for history in histories:
         for size in sizes:
             for branches in branch_counts:
@@ -235,6 +264,7 @@ def main():
                         results.append({"implementation": implementation, "objects": size,
                                         "branches": branches, "common_events": history,
                                         "skipped": reason})
+                        write_output({"environment": output_env, "results": results}, output_path, complete=False)
                         print(f"SKIP {implementation} objects={size} branches={branches} history={history}: {reason}",
                               flush=True)
                         continue
@@ -242,6 +272,7 @@ def main():
                     row = measure_cell(size, branches, implementation, history,
                                        repeats=2 if args.quick else 3)
                     results.append(row)
+                    write_output({"environment": output_env, "results": results}, output_path, complete=False)
                     print(f"  fork ms={row['fork_per_branch']['median'] * 1000:.4f} "
                           f"peak MB={row['peak_increment_bytes'] / 1e6:.3f} "
                           f"marginal KB={row['last_branch_marginal_bytes'] / 1e3:.3f}", flush=True)
@@ -275,10 +306,8 @@ def main():
                    "C": "共享 InitialState、复制全部动态容器的中间对照"},
         "results": results, "full_snapshots": snapshot_rows, "deep_chains": deep_rows,
     }
-    path = Path(args.output)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"WROTE {path}")
+    write_output(output, output_path, complete=True)
+    print(f"WROTE {output_path}")
     return 0
 
 
