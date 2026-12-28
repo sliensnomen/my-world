@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import os  # noqa: E402  (used below via module global)
@@ -1864,10 +1865,14 @@ def check_h89():
             execution_rules=[CustodyTransferRule()], visibility_rules=participant_rules()).get("root")
         assert not upgraded.read_only and upgraded.validation_scope == "full-rules", \
             "字段 validation_scope 补齐并重新验证后未恢复完整运行资格"
+        before_count = len(upgraded.cognition.observations_of("licheng"))
         assert upgraded.execute_event(custody_proposal(
             "ev-after-upgrade", actor="wangwu", receiver="licheng")).status == "Committed", \
             "字段 upgrade_event 升级后事件未成功"
-        assert upgraded.cognition.observations_of("licheng"), "字段 upgrade_observation 升级后仍缺观察规则"
+        assert len(upgraded.cognition.observations_of("licheng")) == before_count + 1 and any(
+            observation.source_event_id == "ev-after-upgrade"
+            for observation in upgraded.cognition.observations_of("licheng")), \
+            "字段 upgrade_observation 补齐后缺少 ev-after-upgrade 对应的新增观察"
         tampered = HistorySnapshot.capture(root).document()
         tampered["visibility_rule_versions"] = []
         resign_history_document(tampered)
@@ -2303,6 +2308,71 @@ def check_h105():
             raise AssertionError("字段 direct_restore_integrity restore_verified 未校验对象完整性")
 
 
+def check_h106():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        child = manager.fork("root", history_id="child")
+        document = HistorySnapshot.capture(child).document()
+        target = HistoryManager(mode="research")
+        target.create_root(root.runtime, history_id="root", execution_rules=[CustodyTransferRule()],
+                           visibility_rules=participant_rules())
+        target.save_checkpoint("root")
+        target.restore_snapshot_dict(document, purpose="read_only", execution_rules=[CustodyTransferRule()])
+        completed = target.fork(
+            "root", at_checkpoint_id=target.get("child").fork_checkpoint_id,
+            history_id="completed", visibility_rules=participant_rules())
+        assert completed.execute_event(custody_proposal("ev-before-export")).status == "Committed"
+        try:
+            first = HistorySnapshot.capture(completed).document()
+        except Exception as e:
+            raise AssertionError("字段 export_after_upgrade 补齐规则后导出失败") from e
+        assert first["fork_point"] is not None, "字段 export_after_upgrade 补齐分支无法导出"
+        target.freeze("completed")
+        target.resume("completed")
+        second = HistorySnapshot.capture(completed).document()
+        assert first["fork_point"]["checkpoint_content_digest"] == second["fork_point"]["checkpoint_content_digest"], \
+            "字段 export_after_upgrade 冻结恢复前后分叉检查点改变"
+        before_fp = completed.cognition.view_for("licheng").to_json()
+        restored = HistoryManager.from_snapshot(second, purpose="run", execution_rules=[CustodyTransferRule()],
+                                                visibility_rules=participant_rules()).get("completed")
+        assert restored.cognition.view_for("licheng").to_json() == before_fp, \
+            "字段 export_after_upgrade 再导入后认知指纹不一致"
+        assert restored.execute_event(custody_proposal(
+            "ev-after-import", actor="wangwu", receiver="licheng")).status == "Committed", \
+            "字段 export_after_upgrade 再导入后无法继续执行"
+        assert restored.cognition.view_for("licheng").to_json() != before_fp, \
+            "字段 export_after_upgrade 再导入后人物认知未继续更新"
+        for entry in (lambda rules: HistoryManager.from_snapshot(first, purpose="run", execution_rules=rules),
+                      lambda rules: HistoryManager.from_snapshot(second, purpose="run", execution_rules=rules)):
+            try:
+                entry([CustodyTransferRule()])
+            except RuleVersionError:
+                pass
+            else:
+                raise AssertionError("字段 export_after_upgrade 缺原可见性规则仍恢复运行")
+
+
+def check_h107():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        child = manager.fork("root", history_id="child")
+        document = HistorySnapshot.capture(child).document()
+        partial = HistoryManager.from_snapshot(document, purpose="read_only",
+            execution_rules=[CustodyTransferRule()]).get("child")
+        copied_rt = ManagedRuntime.from_runtime(partial.runtime)
+        copied_cognition = clone_cognition(partial.cognition, copied_rt)
+        shallow_cognition = copy.copy(partial.cognition)
+        for label, source in (("runtime-copy", copied_rt), ("cognition-clone", copied_cognition),
+                              ("shallow-copy", shallow_cognition)):
+            target = HistoryManager(mode="research")
+            try:
+                target.create_root(source, history_id=f"copied-{label}")
+            except BranchStateError:
+                pass
+            else:
+                raise AssertionError(f"字段 copy_qualification {label} 公开复制后丢失只读规则资格")
+
+
 CHECKS = [
     ("H01 历史身份显式值与同类型转换", check_h01),
     ("H02 非法历史身份拒绝", check_h02),
@@ -2414,6 +2484,8 @@ CHECKS = [
     ("H103 检查点直接恢复也集中核验规则资格", check_h103),
     ("H104 检查点来源链区分同位置不同历史状态", check_h104),
     ("H105 位置交叉核验与直接恢复完整性", check_h105),
+    ("H106 补齐规则后导出冻结恢复与再导入", check_h106),
+    ("H107 公开复制接口继承只读规则资格", check_h107),
 ]
 
 

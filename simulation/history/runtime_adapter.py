@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import MutableMapping, MutableSequence
+import copy
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -228,6 +229,7 @@ class ManagedRuntime(Runtime):
         result._changes = _chain_from(source._changes)
         result._execution_ledger = _chain_from(source._execution_ledger)
         result._execution_index = _overlay_from(source._execution_index)
+        result._read_only_for_history = getattr(source, "_read_only_for_history", False)
         return result
 
     def clone_for_branch(self, *, frozen=False) -> "ManagedRuntime":
@@ -362,4 +364,15 @@ def clone_cognition(source: CognitionEngine, runtime: ManagedRuntime, *, frozen=
     result._rule_changes = list(source._rule_changes)
     result._session_id = new_session_id()
     result._restoration_info = dict(source._restoration_info)
+    result._read_only_for_history = getattr(source, "_read_only_for_history", False)
+    result._validation_scope = getattr(source, "_validation_scope", "full-rules")
+    required = getattr(source, "_required_rule_versions", None)
+    if required is None:
+        required = {
+            "execution": [[rule.rule_id, rule.version] for rule in getattr(source, "_execution_rules", ())],
+            "visibility": [[rule.rule_id, rule.version] for rule in source._rules.values()],
+            "feedback": [[rule.rule_id, rule.version] for rule in source._feedback_rules.values()],
+            "policy": source.policy.to_dict(),
+        }
+    result._required_rule_versions = copy.deepcopy(required)
     return result

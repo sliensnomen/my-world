@@ -179,12 +179,17 @@ class HistoryManager:
         runtime, cognition = checkpoint.restore(
             execution_rules=effective_execution, visibility_rules=effective_visibility,
             feedback_rules=effective_feedback, policy=effective_policy)
+        resolved_checkpoint = replace(
+            checkpoint, execution_rules=tuple(effective_execution),
+            visibility_rules=tuple(effective_visibility), feedback_rules=tuple(effective_feedback),
+            policy=effective_policy, required_rule_versions=required)
         child = Branch(history_id=identity, parent_history_id=str(parent.history_id),
                        runtime=runtime, cognition=cognition,
-                       execution_rules=effective_execution, fork_checkpoint=checkpoint,
+                       execution_rules=effective_execution, fork_checkpoint=resolved_checkpoint,
                        designation=designation, author_locked=author_locked,
                        origin=origin, reason=reason,
                        required_rule_versions=required)
+        self._checkpoints[str(resolved_checkpoint.checkpoint_id)] = resolved_checkpoint
         self._apply_initial_designation(designation, switch)
         self._branches[str(identity)] = child
         self._lineage_connected[str(identity)] = True
