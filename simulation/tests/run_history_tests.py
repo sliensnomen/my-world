@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-import os
+import os  # noqa: E402  (used below via module global)
 import subprocess
 import sys
 import tempfile
@@ -2129,7 +2129,9 @@ CHECKS = [
 
 def main() -> int:
     failed = 0
-    for name, fn in CHECKS:
+    only = os.environ.get("HISTORY_FILTER")
+    selected = [item for item in CHECKS if only in item[0]] if only else CHECKS
+    for name, fn in selected:
         try:
             fn()
         except AssertionError as e:
@@ -2140,7 +2142,7 @@ def main() -> int:
             failed += 1
         else:
             print(f"PASS {name}")
-    total = len(CHECKS)
+    total = len(selected)
     if failed:
         print(f"\n{total} 项检查 | {failed} 项失败")
         return 1
