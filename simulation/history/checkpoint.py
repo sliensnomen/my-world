@@ -44,7 +44,7 @@ class MindMaterial:
 
     def content(self) -> dict:
         return {
-            "subject_id": self.subject_id, "runtime_key": self.runtime_key,
+            "subject_id": self.subject_id,
             "observations": _record_docs(self.observations),
             "evidence": _record_docs(self.evidence_items),
             "revisions": _record_docs(self.revisions), "receipts": _record_docs(self.receipts),
@@ -70,21 +70,24 @@ class CognitionMaterial:
     minds: tuple[MindMaterial, ...]
     consumed_count: int
     consumed_event_ids: tuple[str, ...]
-    hist_state: tuple
+    hist_state_base: object
+    hist_state_head: object
     messages: tuple
     deliveries: tuple
     pending_order: tuple[tuple[str, int], ...]
     delivery_errors: tuple
     rule_changes: tuple
     restoration_info_text: str
+    cached_digest: str | None = None
 
     @classmethod
     def capture(cls, engine) -> "CognitionMaterial":
+        hist_state = _overlay_from(engine._hist_state)
         return cls(
             minds=tuple(MindMaterial.capture(engine._minds[key]) for key in sorted(engine._minds)),
             consumed_count=engine._consumed_count,
             consumed_event_ids=tuple(engine._consumed_event_ids),
-            hist_state=tuple(sorted(engine._hist_state.items())),
+            hist_state_base=hist_state.base, hist_state_head=hist_state.head,
             messages=tuple(engine._messages[key] for key in sorted(engine._messages)),
             deliveries=tuple(engine._deliveries[key] for key in sorted(engine._deliveries)),
             pending_order=tuple(sorted(engine._pending_queue.enqueue_seq_map().items())),
@@ -97,16 +100,18 @@ class CognitionMaterial:
             "minds": [mind.content() for mind in self.minds],
             "consumed_count": self.consumed_count,
             "consumed_event_ids": list(self.consumed_event_ids),
-            "hist_state": [[list(key), value] for key, value in self.hist_state],
+            "hist_state": [[list(key), value] for key, value in sorted(
+                OverlayMap.from_parts(self.hist_state_base, self.hist_state_head).items())],
             "messages": _record_docs(self.messages), "deliveries": _record_docs(self.deliveries),
             "pending_order": [list(item) for item in self.pending_order],
             "delivery_errors": [list(item) for item in self.delivery_errors],
             "rule_changes": [list(item) for item in self.rule_changes],
-            "restoration_info": self.restoration_info_text,
         }
 
     def digest(self) -> str:
-        return content_fingerprint(canonical_json(self.content()))
+        if self.cached_digest is None:
+            return content_fingerprint(canonical_json(self.content()))
+        return self.cached_digest
 
     def restore(self, engine: ManagedCognitionEngine) -> None:
         engine._minds = {material.subject_id: material.restore(str(engine.runtime.runtime_id))
@@ -114,7 +119,7 @@ class CognitionMaterial:
         engine._consumed_count = self.consumed_count
         engine._consumed_event_ids = list(self.consumed_event_ids)
         engine._consumed_event_set = set(self.consumed_event_ids)
-        engine._hist_state = dict(self.hist_state)
+        engine._hist_state = OverlayMap.from_parts(self.hist_state_base, self.hist_state_head)
         engine._messages = {message.message_id: message for message in self.messages}
         engine._deliveries = {delivery.delivery_id: delivery for delivery in self.deliveries}
         for delivery_id, seq in self.pending_order:
@@ -209,6 +214,12 @@ class Checkpoint:
         overrides = _overlay_from(runtime._overrides)
         execution_index = _overlay_from(runtime._execution_index)
         material = CognitionMaterial.capture(cognition)
+        cached_digest = getattr(cognition, "_checkpoint_digest_cache", None)
+        if cached_digest is None:
+            cached_digest = material.digest()
+        material = replace(material, cached_digest=cached_digest)
+        if isinstance(cognition, ManagedCognitionEngine):
+            cognition._checkpoint_digest_cache = cached_digest
         pending_digest = content_fingerprint(canonical_json(
             [list(item) for item in material.pending_order]))
         point = ForkPoint(
@@ -265,6 +276,7 @@ class Checkpoint:
             self.execution_index_base, self.execution_index_head)
         cognition = ManagedCognitionEngine(
             runtime, visibility_rules=self.visibility_rules, policy=self.policy,
-            feedback_rules=self.feedback_rules, frozen=frozen)
+            feedback_rules=self.feedback_rules, frozen=frozen,
+            _known_hist_state={})
         self.cognition.restore(cognition)
         return runtime, cognition

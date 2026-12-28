@@ -291,7 +291,7 @@ class CognitionEngine:
     """绑定一个运行历史实例的主体认知引擎。客观世界的修改仍只能由 PR03 执行器完成。"""
 
     def __init__(self, runtime: Runtime, *, visibility_rules=(), policy: BeliefPolicy | None = None,
-                 feedback_rules=()):
+                 feedback_rules=(), _known_hist_state=None):
         if not isinstance(runtime, Runtime):
             raise CognitionBindingError(f"认知引擎必须绑定 Runtime，得到 {type(runtime).__name__}")
         self._runtime = runtime
@@ -326,7 +326,8 @@ class CognitionEngine:
         self._consumed_count = 0
         self._consumed_event_ids: list[str] = []
         self._consumed_event_set: set[str] = set()
-        self._hist_state = self._base_hist_state()
+        self._hist_state = self._base_hist_state() if _known_hist_state is None \
+            else dict(_known_hist_state)
 
         self._messages: dict[str, Message] = {}
         self._deliveries: dict[str, Delivery] = {}

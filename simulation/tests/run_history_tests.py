@@ -533,6 +533,14 @@ def check_h32():
                 pass
             else:
                 raise AssertionError("字段 lifecycle 冻结历史仍允许修改")
+        root.runtime = root.runtime.clone_for_branch()
+        root.cognition = clone_cognition(root.cognition, root.runtime)
+        try:
+            root.advance_clock(6)
+        except BranchFrozenError:
+            pass
+        else:
+            raise AssertionError("字段 lifecycle 新运行实例绕过冻结分支管理态")
 
 
 def check_h33():
@@ -801,6 +809,30 @@ def check_h50():
                 pass
             else:
                 raise AssertionError("字段 current_point.event_prefix 完整性重算后仍绕过前缀语义校验")
+        bad_fork = HistorySnapshot.capture(child).document()
+        bad_fork["fork_point"]["checkpoint_content_digest"] = "0" * 64
+        resign_history_document(bad_fork)
+        try:
+            HistoryManager.from_snapshot(bad_fork, execution_rules=[CustodyTransferRule()])
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 fork_point.checkpoint_digest 分叉检查点摘要未核验")
+
+
+def check_h70():
+    with tempfile.TemporaryDirectory() as tmp:
+        source_manager, child, _ = _snapshot_case(tmp)
+        document = HistorySnapshot.capture(child,
+            audit_records=source_manager.audit_records()).document()
+        target, root, _, _ = make_manager(Path(tmp) / "target")
+        existing_audit = tuple(record.audit_id for record in target.audit_records())
+        target.restore_snapshot_dict(document, execution_rules=[CustodyTransferRule()])
+        after = tuple(record.audit_id for record in target.audit_records())
+        assert all(audit_id in after for audit_id in existing_audit), \
+            "字段 management_audit 恢复新历史替换已有管理审计"
+        assert target.get("root") is root and target.get("child").parent_history_id == "root", \
+            "字段 history_registry 恢复破坏已有分支"
 
 
 def check_h51():
@@ -910,6 +942,27 @@ def check_h15():
             "字段 shared_base 基础世界被重复物化"
         assert all(child.runtime.state() is root.runtime.state() for child in children), \
             "字段 shared_base 只读世界未共享"
+        original_state = ManagedRuntime.state
+        calls = []
+        def counted_state(self):
+            calls.append(str(self.runtime_id))
+            return original_state(self)
+        ManagedRuntime.state = counted_state
+        try:
+            manager.fork("root", history_id="no-base-rescan")
+        finally:
+            ManagedRuntime.state = original_state
+        assert calls == [], "字段 shared_base 分叉仍通过认知构造扫描基础属性表"
+        child = manager.get("no-base-rescan")
+        assert child.cognition._hist_state.base is root.cognition._hist_state.base, \
+            "字段 shared_hist_state 历史位置基础索引未共享"
+        child.execute_event(custody_proposal("ev-hist-state"))
+        assert len(child.cognition._hist_state) == len(root.cognition._hist_state), \
+            "字段 shared_hist_state 子历史事件不应改变根索引长度"
+        root.execute_event(custody_proposal("ev-hist-root", actor="licheng", receiver="zhangsan"))
+        assert root.cognition._hist_state[("custodian", "tongdeng")] == "zhangsan" and \
+            child.cognition._hist_state[("custodian", "tongdeng")] == "wangwu", \
+            "字段 shared_hist_state 写时覆盖索引相互污染"
 
 
 def check_h16():
@@ -1112,6 +1165,14 @@ def check_h68():
         assert manager.history_content_fingerprint("root") == expected, \
             "字段 long_recovery 长期检查点后恢复改变历史内容"
         assert len(root.runtime.execution_records()) == 5, "字段 long_recovery 事件重复消费或丢失"
+        message(root.cognition, "cache-invalidation", "wangwu", deliver_at=10)
+        before = manager.save_checkpoint("root")
+        delivery = next(d for d in root.cognition.deliveries()
+                        if d.message_id == "cache-invalidation")
+        root.cognition.reschedule_delivery(delivery.delivery_id, 11)
+        after = manager.save_checkpoint("root")
+        assert before.fork_point.checkpoint_content_digest != after.fork_point.checkpoint_content_digest, \
+            "字段 checkpoint_cache 认知改期后复用了过期摘要"
 
 
 def check_h69():
@@ -1515,6 +1576,7 @@ CHECKS = [
     ("H67 客观认知与历史指纹分维度", check_h67),
     ("H68 多检查点长期运行恢复一致", check_h68),
     ("H69 隐藏编号与入队顺序互换", check_h69),
+    ("H70 恢复快照保留已有分支与管理审计", check_h70),
     ("H71 百事件百分支结构共享不变量", check_h71),
     ("H72 原始世界文件全程不变", check_h72),
     ("H73 归档恢复与作者保护", check_h73),

@@ -1,6 +1,8 @@
 """可能历史管理器：根创建、精确分叉、冻结恢复、指定身份与作者保护。"""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from simulation.cognition import CognitionEngine
 from simulation.runtime.runtime import Runtime
 
@@ -14,7 +16,7 @@ from .errors import (BranchStateError, CheckpointMismatchError, DuplicateHistory
 from .identity import as_checkpoint_id, as_history_id, new_history_id
 from .lineage import (ancestors, children_of, common_ancestor, common_prefix,
                       divergence_checkpoint)
-from .runtime_adapter import ManagedCognitionEngine, ManagedRuntime, clone_cognition
+from .runtime_adapter import ManagedCognitionEngine, ManagedRuntime, clone_cognition, _overlay_from
 
 MODES = ("single", "multi", "research")
 ASSESSMENT_STATES = ("unassessed", "marked_possible", "excluded_by_external_proof")
@@ -48,6 +50,7 @@ class HistoryManager:
                 feedback_rules=feedback_rules)
         else:
             raise BranchStateError("根历史必须从既有 Runtime 或 CognitionEngine 创建")
+        cognition._hist_state = _overlay_from(cognition._hist_state)
         branch = Branch(history_id=identity, parent_history_id=None, runtime=runtime,
                         cognition=cognition, execution_rules=execution_rules,
                         designation=designation, author_locked=author_locked,
@@ -225,7 +228,11 @@ class HistoryManager:
         self._ensure_new(branch.history_id)
         self._branches[str(branch.history_id)] = branch
         self._register_checkpoint(checkpoint)
-        self._audit = audit
+        existing_ids = {record.audit_id for record in self._audit.records()}
+        for record in audit.records():
+            if record.audit_id not in existing_ids:
+                self._audit._records.append(replace(record, sequence=len(self._audit.records()) + 1))
+                existing_ids.add(record.audit_id)
         self._audit.record("restore_snapshot", branch.history_id,
                            details={"checkpoint_id": str(checkpoint.checkpoint_id)})
         return branch

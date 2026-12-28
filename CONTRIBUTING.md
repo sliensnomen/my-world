@@ -138,6 +138,7 @@ python3 simulation/tests/run_tests.py # 世界状态只读适配层：四值与�
 python3 simulation/tests/run_runtime_tests.py # 世界运行时与快照：R01–R18 + 不可变／隔离／完整性守卫
 python3 simulation/tests/run_execution_tests.py # 受控事件执行：E01–E59 + 四值与原子提交守卫
 python3 simulation/tests/run_cognition_tests.py # 主体观察与认知隔离：C01–C78 + 成对隐藏世界
+python3 simulation/tests/run_history_tests.py # 可能历史与增量检查点：H01–H75 + 五个实验
 ```
 
 以上命令直接走 Registry（唯一判定后端）。改判定加载或执行日程时，六条核心命令就是
@@ -156,7 +157,7 @@ python3 simulation/tests/run_cognition_tests.py # 主体观察与认知隔离：
 
 | 检查名（分支保护依赖） | 跑什么 |
 |---|---|
-| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `tests/test_unified.py` → `tests/test_write_parity.py` → `simulation/tests/run_tests.py`（世界状态只读适配层） → `simulation/tests/run_runtime_tests.py`（世界运行时与快照） → `simulation/tests/run_execution_tests.py`（受控事件执行） → `simulation/tests/run_cognition_tests.py`（主体观察与认知隔离） → `spine/tests/run_tests.py`（spine 冻结区） |
+| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `tests/test_unified.py` → `tests/test_write_parity.py` → `simulation/tests/run_tests.py`（世界状态只读适配层） → `simulation/tests/run_runtime_tests.py`（世界运行时与快照） → `simulation/tests/run_execution_tests.py`（受控事件执行） → `simulation/tests/run_cognition_tests.py`（主体观察与认知隔离） → `simulation/tests/run_history_tests.py`（可能历史与增量检查点） → `spine/tests/run_tests.py`（spine 冻结区） |
 | `classlint (3.12)` / `classlint (3.14)` | `classlint/tests/run_tests.py` |
 
 **CI 不审计这个仓库本身**（为什么：本仓库没有 `entries/` 之类的入口目录，`canonlint . --strict`

@@ -254,6 +254,7 @@ class ManagedCognitionEngine(CognitionEngine):
 
     def __init__(self, *args, frozen=False, **kwargs):
         self._history_frozen = bool(frozen)
+        self._checkpoint_digest_cache = None
         super().__init__(*args, **kwargs)
 
     def _ensure_mutable(self) -> None:
@@ -264,48 +265,47 @@ class ManagedCognitionEngine(CognitionEngine):
         self._history_frozen = True
         self._view_cache.clear()
 
-    def sync(self, *args, **kwargs):
+    def _run_mutation(self, name, *args, **kwargs):
         self._ensure_mutable()
-        return super().sync(*args, **kwargs)
+        try:
+            return getattr(super(), name)(*args, **kwargs)
+        finally:
+            self._checkpoint_digest_cache = None
+
+    def sync(self, *args, **kwargs):
+        return self._run_mutation("sync", *args, **kwargs)
 
     def grant_initial(self, *args, **kwargs):
-        self._ensure_mutable()
-        return super().grant_initial(*args, **kwargs)
+        return self._run_mutation("grant_initial", *args, **kwargs)
 
     def send_message(self, *args, **kwargs):
-        self._ensure_mutable()
-        return super().send_message(*args, **kwargs)
+        return self._run_mutation("send_message", *args, **kwargs)
 
     def deliver_due(self, *args, **kwargs):
-        self._ensure_mutable()
-        return super().deliver_due(*args, **kwargs)
+        return self._run_mutation("deliver_due", *args, **kwargs)
 
     def deliver_delivery(self, *args, **kwargs):
-        self._ensure_mutable()
-        return super().deliver_delivery(*args, **kwargs)
+        return self._run_mutation("deliver_delivery", *args, **kwargs)
 
     def reschedule_delivery(self, *args, **kwargs):
-        self._ensure_mutable()
-        return super().reschedule_delivery(*args, **kwargs)
+        return self._run_mutation("reschedule_delivery", *args, **kwargs)
 
     def fail_delivery(self, *args, **kwargs):
-        self._ensure_mutable()
-        return super().fail_delivery(*args, **kwargs)
+        return self._run_mutation("fail_delivery", *args, **kwargs)
 
     def record_action_feedback(self, *args, **kwargs):
-        self._ensure_mutable()
-        return super().record_action_feedback(*args, **kwargs)
+        return self._run_mutation("record_action_feedback", *args, **kwargs)
 
     def instantiate_subject(self, *args, **kwargs):
-        self._ensure_mutable()
-        return super().instantiate_subject(*args, **kwargs)
+        return self._run_mutation("instantiate_subject", *args, **kwargs)
 
 
 def clone_cognition(source: CognitionEngine, runtime: ManagedRuntime, *, frozen=False):
     """复制全部可变容器；冻结观察、证据和消息记录对象可安全共享。"""
     result = ManagedCognitionEngine(
         runtime, visibility_rules=tuple(source._rules.values()), policy=source._policy,
-        feedback_rules=tuple(source._feedback_rules.values()), frozen=frozen)
+        feedback_rules=tuple(source._feedback_rules.values()), frozen=frozen,
+        _known_hist_state={})
     from simulation.cognition.memory import Mind
 
     for subject_id, old in source._minds.items():
@@ -321,7 +321,7 @@ def clone_cognition(source: CognitionEngine, runtime: ManagedRuntime, *, frozen=
     result._consumed_count = source._consumed_count
     result._consumed_event_ids = list(source._consumed_event_ids)
     result._consumed_event_set = set(source._consumed_event_set)
-    result._hist_state = dict(source._hist_state)
+    result._hist_state = _overlay_from(source._hist_state)
     result._messages = dict(source._messages)
     result._deliveries = dict(source._deliveries)
     for delivery_id, seq in source._pending_queue.enqueue_seq_map().items():

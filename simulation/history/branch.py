@@ -12,7 +12,8 @@ class Branch:
                  runtime, cognition, execution_rules=(), fork_checkpoint=None,
                  lifecycle="active", designation="candidate", author_locked=False,
                  origin="root", reason="", assessment_state="unassessed",
-                 fork_point_record=None, fork_checkpoint_id=None):
+                 fork_point_record=None, fork_checkpoint_id=None,
+                 fork_checkpoint_document=None):
         self.history_id = history_id
         self.parent_history_id = parent_history_id
         self.runtime = runtime
@@ -21,6 +22,7 @@ class Branch:
         self.fork_checkpoint = fork_checkpoint
         self._fork_point_record = fork_point_record
         self._fork_checkpoint_id = fork_checkpoint_id
+        self.fork_checkpoint_document = fork_checkpoint_document
         self.lifecycle = lifecycle
         self.designation = designation
         self.author_locked = bool(author_locked)

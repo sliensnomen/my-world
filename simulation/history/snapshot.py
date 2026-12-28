@@ -81,11 +81,16 @@ class HistorySnapshot:
         current = Checkpoint.capture(branch.history_id, branch.runtime, branch.cognition,
                                      execution_rules=branch.execution_rules)
         cognition = CognitionSnapshot.capture(branch.cognition).to_document()
+        fork_document = branch.fork_checkpoint_document
+        if branch.fork_checkpoint is not None:
+            fork_runtime, fork_cognition = branch.fork_checkpoint.restore()
+            fork_document = CognitionSnapshot.capture(fork_cognition).to_document()
         body = {
             "kind": HISTORY_KIND, "format_version": HISTORY_FORMAT_VERSION,
             "history_id": str(branch.history_id), "parent_history_id": branch.parent_history_id,
             "fork_point": None if branch.fork_point is None else branch.fork_point.to_dict(),
             "fork_checkpoint_id": branch.fork_checkpoint_id,
+            "fork_checkpoint_document": fork_document,
             "recovery_checkpoint_id": branch.recovery_checkpoint_id,
             "lifecycle": branch.lifecycle, "designation": branch.designation,
             "author_locked": branch.author_locked, "origin": branch.origin,
@@ -117,7 +122,7 @@ class HistorySnapshot:
         if content_fingerprint(text) != document.get("integrity"):
             raise HistorySnapshotError("历史快照外层完整性校验失败")
         required = {"kind", "format_version", "history_id", "parent_history_id", "fork_point", "fork_checkpoint_id",
-                    "recovery_checkpoint_id", "lifecycle", "designation", "author_locked",
+                    "fork_checkpoint_document", "recovery_checkpoint_id", "lifecycle", "designation", "author_locked",
                     "origin", "reason", "assessment_state", "execution_rule_versions",
                     "visibility_rule_versions", "feedback_rule_versions", "cognition_document",
                     "current_point", "audit"}
@@ -131,6 +136,11 @@ class HistorySnapshot:
             ForkPoint.from_dict(body["current_point"])
             if body["fork_point"] is not None:
                 ForkPoint.from_dict(body["fork_point"])
+                if not isinstance(body["fork_checkpoint_document"], dict):
+                    raise HistorySnapshotError("子历史缺少分叉检查点状态文档")
+                CognitionSnapshot.from_document(body["fork_checkpoint_document"])
+            elif body["fork_checkpoint_document"] is not None:
+                raise HistorySnapshotError("根历史不得携带分叉检查点状态文档")
             CognitionSnapshot.from_document(body["cognition_document"])
             AuditLog.from_list(body["audit"])
         except Exception as e:
@@ -166,6 +176,18 @@ class HistorySnapshot:
             _validate_current_point(current_point, runtime, cognition)
             fork_point = None if body["fork_point"] is None else ForkPoint.from_dict(body["fork_point"])
             _validate_fork_point(fork_point, parent_id, runtime, cognition)
+            if fork_point is not None:
+                fork_restored = CognitionSnapshot.from_document(
+                    body["fork_checkpoint_document"]).restore(
+                        visibility_rules=visibility_rules, feedback_rules=feedback_rules, policy=policy)
+                fork_runtime = ManagedRuntime.from_runtime(fork_restored.runtime)
+                fork_cognition = clone_cognition(fork_restored, fork_runtime)
+                _validate_current_point(fork_point, fork_runtime, fork_cognition)
+                if _rules_signature(cognition._rules.values()) == body["visibility_rule_versions"]:
+                    rebound = Checkpoint.capture(fork_point.source_history_id,
+                        fork_runtime, fork_cognition, execution_rules=execution_rules)
+                    if rebound.fork_point.checkpoint_content_digest != fork_point.checkpoint_content_digest:
+                        raise HistorySnapshotError("分叉检查点内容摘要与分叉时状态不一致")
             current = Checkpoint.capture(history_id, runtime, cognition,
                                          execution_rules=execution_rules)
             branch = Branch(
@@ -174,7 +196,8 @@ class HistorySnapshot:
                 lifecycle=body["lifecycle"], designation=body["designation"],
                 author_locked=body["author_locked"], origin=body["origin"],
                 reason=body["reason"], assessment_state=body["assessment_state"],
-                fork_point_record=fork_point, fork_checkpoint_id=body["fork_checkpoint_id"])
+                fork_point_record=fork_point, fork_checkpoint_id=body["fork_checkpoint_id"],
+                fork_checkpoint_document=body["fork_checkpoint_document"])
             branch.recovery_checkpoint_id = str(current.checkpoint_id)
             if branch.lifecycle != "active":
                 runtime.lock_frozen()
