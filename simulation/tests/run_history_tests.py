@@ -2283,6 +2283,15 @@ def check_h105():
             pass
         else:
             raise AssertionError("字段 position_cross_check 当前位置与位置上界不一致仍接受")
+        bad_origin = HistorySnapshot.capture(root).document()
+        bad_origin["checkpoint_origins"][0]["previous_digest"] = "broken-link"
+        resign_history_document(bad_origin)
+        try:
+            HistoryManager.from_snapshot(bad_origin, execution_rules=[CustodyTransferRule()])
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 provenance_chain 前序摘要链接断裂仍接受")
         snapshot = HistorySnapshot.capture(root)
         broken = HistorySnapshot(snapshot.body_text, "0" * 64)
         try:
