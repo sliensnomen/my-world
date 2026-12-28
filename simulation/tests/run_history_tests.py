@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from simulation import load_world_state  # noqa: E402
 from simulation.runtime import create_runtime  # noqa: E402
 from simulation.runtime.deltas import StateDelta, EXECUTOR_WRITE_TOKEN  # noqa: E402
-from simulation.cognition import BeliefPolicy  # noqa: E402
+from simulation.cognition import BeliefPolicy, CognitionSnapshot  # noqa: E402
 from simulation.runtime.identity import RuntimeId, content_fingerprint  # noqa: E402
 from simulation.runtime.serde import canonical_json  # noqa: E402
 from simulation.execution import EventProposal, ExecutionEngine  # noqa: E402
@@ -2001,6 +2001,14 @@ def check_h95():
             raise AssertionError("字段 recovery_binding 错误恢复检查点仍改变冻结历史")
         assert root.lifecycle == "frozen" and root.runtime.clock().now == 5.0, \
             "字段 recovery_binding 拒绝错误恢复后冻结进度改变"
+        same_history_wrong = manager.save_checkpoint("root")
+        root._recovery_checkpoint_id = str(same_history_wrong.checkpoint_id)
+        try:
+            manager.resume("root")
+        except CheckpointMismatchError:
+            pass
+        else:
+            raise AssertionError("字段 recovery_binding 同历史不同内容的恢复检查点也被接受")
 
 
 def check_h96():
@@ -2128,16 +2136,29 @@ def check_h100():
             raise AssertionError("字段 pending_prefix 凭不同 pending 检查点凭空带入消息")
 
         root_b = manager_b.get("root")
+        other_base = make_world(Path(tmp) / "base-b", {**history_files(), "base-only": card("base-only")})
+        other_source = create_runtime(load_world_state(other_base))
+        other_source.advance_clock(5)
+        manager_other = HistoryManager(mode="research")
+        other_root = manager_other.create_root(other_source, history_id="root",
+                                               execution_rules=[CustodyTransferRule()])
+        other_cp = manager_other.save_checkpoint("root")
+        assert other_root.runtime.source_fingerprint != root_a.runtime.source_fingerprint, \
+            "字段 fixture 两个世界基础指纹必须确实不同"
+        fork_runtime, fork_cognition = other_cp.restore()
         bad = HistorySnapshot.capture(child_a).document()
-        other_doc = HistorySnapshot.capture(root_b).document()
-        bad["fork_checkpoint_document"] = other_doc
+        bad["fork_point"] = other_cp.fork_point.to_dict()
+        bad["fork_checkpoint_id"] = str(other_cp.checkpoint_id)
+        bad["fork_checkpoint_document"] = CognitionSnapshot.capture(fork_cognition).to_document()
         resign_history_document(bad)
+        target = HistoryManager(mode="research")
+        target.create_root(root_b.runtime, history_id="root")
         try:
-            manager_b.restore_snapshot_dict(bad, execution_rules=[CustodyTransferRule()])
+            target.restore_snapshot_dict(bad, execution_rules=[CustodyTransferRule()])
         except HistorySnapshotError:
             pass
         else:
-            raise AssertionError("字段 fork_to_child 子历史与分叉材料不属于同一基础世界仍接受")
+            raise AssertionError("字段 fork_base 子历史与分叉材料不属于同一基础世界仍接受")
 
 
 def check_h101():
@@ -2180,6 +2201,96 @@ def check_h102():
         else:
             raise AssertionError("字段 snapshot_integrity 内存 HistorySnapshot 对象绕过完整性")
         assert set(manager._branches) == before, "字段 snapshot_integrity 失败对象修改管理器"
+
+
+def check_h103():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        child = manager.fork("root", history_id="child")
+        document = HistorySnapshot.capture(child).document()
+        partial_manager = HistoryManager.from_snapshot(document, purpose="read_only",
+            execution_rules=[CustodyTransferRule()])
+        partial = partial_manager.get("child")
+        cp = partial_manager.save_checkpoint("child")
+        try:
+            cp.restore()
+        except RuleVersionError:
+            pass
+        else:
+            raise AssertionError("字段 checkpoint_restore 直接 restore 绕过原始规则需求")
+        runtime, cognition = cp.restore(visibility_rules=participant_rules())
+        rebuilt_manager = HistoryManager(mode="research")
+        rebuilt = rebuilt_manager.create_root(cognition, history_id="rebuilt",
+                                              execution_rules=[CustodyTransferRule()])
+        assert rebuilt.validation_scope == "full-rules" and len(rebuilt.cognition._rules) == 1
+        assert rebuilt.execute_event(custody_proposal("ev-rebuilt")).status == "Committed"
+        assert rebuilt.cognition.observations_of("wangwu"), "字段 checkpoint_restore 补齐后观察未恢复"
+
+        other_manager = HistoryManager(mode="research")
+        other_root = other_manager.create_root(root.runtime, history_id="root",
+            visibility_rules=[], execution_rules=[CustodyTransferRule()])
+        other_cp = other_manager.save_checkpoint("root")
+        manager._register_checkpoint(other_cp)
+        try:
+            manager.fork("root", at_checkpoint_id=other_cp.checkpoint_id, history_id="wrong-rules")
+        except (CheckpointMismatchError, RuleVersionError):
+            pass
+        else:
+            raise AssertionError("字段 rule_provenance 不同观察规则父历史的检查点错误连接")
+
+
+def check_h104():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        message(root.cognition, "shared-message", "wangwu", deliver_at=6)
+        base_doc = HistorySnapshot.capture(root).document()
+        manager_a = HistoryManager.from_snapshot(base_doc, execution_rules=[CustodyTransferRule()])
+        manager_b = HistoryManager.from_snapshot(base_doc, execution_rules=[CustodyTransferRule()])
+        a_root = manager_a.get("root")
+        a_root.advance_clock(6)
+        manager_a.get("root").cognition.deliver_due()
+        a_root.advance_clock(7)
+        local_cp = manager_a.save_checkpoint("root")
+        b_root = manager_b.get("root")
+        b_root.advance_clock(7)
+        child_b = manager_b.fork("root", history_id="external-child")
+        imported = manager_a.restore_snapshot_dict(HistorySnapshot.capture(child_b).document(),
+                                                   execution_rules=[CustodyTransferRule()])
+        assert not manager_a.parent_present("external-child"), \
+            "字段 provenance_chain 同位置不同消息状态仍错误连接"
+        assert a_root.cognition.deliveries()[0].status == "delivered", \
+            "字段 provenance_chain 本地已送达状态被外部覆盖"
+        try:
+            manager_a.fork("root", at_checkpoint_id=child_b.fork_checkpoint_id)
+        except (CheckpointMismatchError, MissingCheckpointError):
+            pass
+        else:
+            raise AssertionError("字段 provenance_chain 非本地来源检查点重新分叉成功")
+
+
+def check_h105():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        manager.save_checkpoint("root")
+        manager.save_checkpoint("root")
+        document = HistorySnapshot.capture(root).document()
+        bad = dict(document)
+        bad["checkpoint_position_ceiling"] = 0
+        resign_history_document(bad)
+        try:
+            HistoryManager.from_snapshot(bad, execution_rules=[CustodyTransferRule()])
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 position_cross_check 当前位置与位置上界不一致仍接受")
+        snapshot = HistorySnapshot.capture(root)
+        broken = HistorySnapshot(snapshot.body_text, "0" * 64)
+        try:
+            broken.restore_verified(execution_rules=[CustodyTransferRule()])
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 direct_restore_integrity restore_verified 未校验对象完整性")
 
 
 CHECKS = [
@@ -2290,6 +2401,9 @@ CHECKS = [
     ("H100 pending 前缀归属与子历史分叉材料双向核验", check_h100),
     ("H101 快照恢复完整原子提交与冲突回滚", check_h101),
     ("H102 HistorySnapshot 对象也强制完整性", check_h102),
+    ("H103 检查点直接恢复也集中核验规则资格", check_h103),
+    ("H104 检查点来源链区分同位置不同历史状态", check_h104),
+    ("H105 位置交叉核验与直接恢复完整性", check_h105),
 ]
 
 

@@ -134,6 +134,29 @@ def _rule_requirements_valid(body):
         raise HistorySnapshotError("外层认知策略与原始策略需求不一致")
 
 
+def _validate_checkpoint_origins(body):
+    origins = body["checkpoint_origins"]
+    ceiling = body["checkpoint_position_ceiling"]
+    if not isinstance(origins, list):
+        raise HistorySnapshotError("checkpoint_origins 必须是列表")
+    previous_position = 0
+    previous_digest = ""
+    for item in origins:
+        if not isinstance(item, dict) or set(item) != {
+                "history_id", "position", "previous_position", "previous_digest", "content_digest"}:
+            raise HistorySnapshotError("检查点来源记录字段不完整")
+        position = item["position"]
+        if (isinstance(position, bool) or not isinstance(position, int) or
+                position != previous_position + 1 or item["previous_position"] != previous_position or
+                item["previous_digest"] != previous_digest or item["history_id"] != body["history_id"] or
+                not isinstance(item["content_digest"], str)):
+            raise HistorySnapshotError("检查点来源链不连续或与前序来源不一致")
+        previous_position = position
+        previous_digest = item["content_digest"]
+    if previous_position != ceiling:
+        raise HistorySnapshotError("检查点来源链末端与位置上限不一致")
+
+
 def _validate_assessment(body):
     state = body["assessment_state"]
     record = body["assessment_record"]
@@ -172,7 +195,7 @@ class HistorySnapshot:
         cognition["cognition"]["policy"] = required["policy"]
         _reseal_cognition_document(cognition)
         fork_document = branch.fork_checkpoint_document
-        if branch.fork_checkpoint is not None:
+        if fork_document is None and branch.fork_checkpoint is not None:
             fork_runtime, fork_cognition = branch.fork_checkpoint.restore()
             fork_document = CognitionSnapshot.capture(fork_cognition).to_document()
         body = {
@@ -183,6 +206,7 @@ class HistorySnapshot:
             "fork_checkpoint_document": fork_document,
             "recovery_checkpoint_id": branch.recovery_checkpoint_id,
             "checkpoint_position_ceiling": branch.checkpoint_position_ceiling,
+            "checkpoint_origins": branch.checkpoint_origins,
             "lifecycle": branch.lifecycle, "designation": branch.designation,
             "author_locked": branch.author_locked, "origin": branch.origin,
             "reason": branch.reason, "assessment_state": branch.assessment_state,
@@ -218,6 +242,7 @@ class HistorySnapshot:
             raise HistorySnapshotError("历史快照外层完整性校验失败")
         required = {"kind", "format_version", "history_id", "parent_history_id", "fork_point", "fork_checkpoint_id",
                     "fork_checkpoint_document", "recovery_checkpoint_id", "checkpoint_position_ceiling",
+                    "checkpoint_origins",
                     "lifecycle", "designation", "author_locked",
                     "origin", "reason", "assessment_state", "assessment_record", "execution_rule_versions",
                     "visibility_rule_versions", "feedback_rule_versions", "required_rule_versions", "read_only",
@@ -248,13 +273,16 @@ class HistorySnapshot:
             ceiling = body["checkpoint_position_ceiling"]
             if isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling < 0:
                 raise HistorySnapshotError("checkpoint_position_ceiling 必须是非负整数")
+            _validate_checkpoint_origins(body)
+            if body["current_point"]["checkpoint_position"] != ceiling:
+                raise HistorySnapshotError("当前检查点位置与声明的位置上限不一致")
         except Exception as e:
             raise HistorySnapshotError(f"历史快照结构校验失败：{e}") from e
         return cls(text, document["integrity"])
 
     def restore_verified(self, *, purpose="run", execution_rules=(), visibility_rules=None,
                          feedback_rules=None, policy=None):
-        body = self.body
+        body = HistorySnapshot.from_document(self.document()).body
         try:
             _validate_assessment(body)
             _rule_requirements_valid(body)
@@ -319,7 +347,8 @@ class HistorySnapshot:
                 validation_scope=("full-rules" if full_rules else "partial-rules"),
                 required_rule_versions=body["required_rule_versions"],
                 recovery_checkpoint_digest=current.fork_point.checkpoint_content_digest,
-                checkpoint_position_ceiling=body["checkpoint_position_ceiling"])
+                checkpoint_position_ceiling=body["checkpoint_position_ceiling"],
+                checkpoint_origins=body["checkpoint_origins"])
             runtime._read_only_for_history = branch.read_only
             cognition._read_only_for_history = branch.read_only
             branch._recovery_checkpoint_id = str(current.checkpoint_id)

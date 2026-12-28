@@ -128,6 +128,14 @@ class HistoryManager:
                                         execution_rules=branch.execution_rules,
                                         checkpoint_position=position,
                                         required_rule_versions=branch._required_rule_versions)
+        origins = branch._checkpoint_origins
+        previous = origins[-1] if origins else None
+        branch._checkpoint_origins = [*origins, {
+            "history_id": key, "position": position,
+            "previous_position": 0 if previous is None else previous["position"],
+            "previous_digest": "" if previous is None else previous["content_digest"],
+            "content_digest": checkpoint.fork_point.checkpoint_content_digest,
+        }]
         branch._checkpoint_position_ceiling = position
         self._checkpoint_positions[key] = position
         self._register_checkpoint(checkpoint)
@@ -328,6 +336,15 @@ class HistoryManager:
     def _checkpoint_matches_parent(self, checkpoint: Checkpoint, parent: Branch) -> bool:
         point = checkpoint.fork_point
         if point.checkpoint_position > parent.checkpoint_position_ceiling:
+            return False
+        origin = next((item for item in parent.checkpoint_origins if item["position"] == point.checkpoint_position), None)
+        if origin is None or origin["content_digest"] != point.checkpoint_content_digest:
+            return False
+        if checkpoint.required_rule_versions != parent._required_rule_versions:
+            return False
+        if (sorted([[rule.rule_id, rule.version] for rule in parent.cognition._rules.values()]) !=
+                sorted(checkpoint.required_rule_versions["visibility"]) or
+                list(parent.rule_versions) != sorted([tuple(item) for item in checkpoint.required_rule_versions["execution"]])):
             return False
         if point.source_history_id != str(parent.history_id):
             return False

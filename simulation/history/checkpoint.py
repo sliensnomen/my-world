@@ -10,7 +10,7 @@ from simulation.runtime.identity import content_fingerprint, new_runtime_id
 from simulation.runtime.runtime import RuntimeOrigin
 from simulation.runtime.serde import canonical_json
 
-from .errors import CheckpointMismatchError
+from .errors import CheckpointMismatchError, RuleVersionError
 from .identity import CheckpointId, as_history_id, new_checkpoint_id
 from .runtime_adapter import (ChainSequence, ManagedCognitionEngine, ManagedRuntime,
                               OverlayMap, _chain_from, _overlay_from)
@@ -282,6 +282,12 @@ class Checkpoint:
         chosen_visibility = self.visibility_rules if visibility_rules is None else tuple(visibility_rules)
         chosen_feedback = self.feedback_rules if feedback_rules is None else tuple(feedback_rules)
         chosen_policy = self.policy if policy is None else policy
+        required = self.required_rule_versions
+        if (sorted([[rule.rule_id, rule.version] for rule in chosen_execution]) != sorted(required["execution"]) or
+                sorted([[rule.rule_id, rule.version] for rule in chosen_visibility]) != sorted(required["visibility"]) or
+                sorted([[rule.rule_id, rule.version] for rule in chosen_feedback]) != sorted(required["feedback"]) or
+                chosen_policy.to_dict() != required["policy"]):
+            raise RuleVersionError("检查点直接恢复必须满足原始规则需求；请提供补齐后的规则")
         runtime = ManagedRuntime(
             runtime_id=new_runtime_id(), base=self.base, clock=self.clock,
             overrides={}, changes=(), origin=RuntimeOrigin("snapshot"),
