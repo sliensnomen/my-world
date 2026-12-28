@@ -207,10 +207,12 @@ class Checkpoint:
     visibility_rules: tuple
     feedback_rules: tuple
     policy: object
+    required_rule_versions: dict
 
     @classmethod
     def capture(cls, history_id, runtime: ManagedRuntime, cognition: ManagedCognitionEngine,
-                *, execution_rules=(), checkpoint_id=None, checkpoint_position=0) -> "Checkpoint":
+                *, execution_rules=(), checkpoint_id=None, checkpoint_position=0,
+                required_rule_versions=None) -> "Checkpoint":
         history_id = as_history_id(history_id).value
         ledger = _chain_from(runtime._execution_ledger)
         changes = _chain_from(runtime._changes)
@@ -243,7 +245,15 @@ class Checkpoint:
             execution_index_base=execution_index.base, execution_index_head=execution_index.head,
             cognition=material, execution_rules=tuple(execution_rules),
             visibility_rules=tuple(cognition._rules.values()),
-            feedback_rules=tuple(cognition._feedback_rules.values()), policy=cognition.policy)
+            feedback_rules=tuple(cognition._feedback_rules.values()), policy=cognition.policy,
+            required_rule_versions={})
+        required = copy.deepcopy(required_rule_versions) if required_rule_versions is not None else {
+            "execution": [[rule.rule_id, rule.version] for rule in sorted(execution_rules, key=lambda r: r.rule_id)],
+            "visibility": [[rule.rule_id, rule.version] for rule in sorted(cognition._rules.values(), key=lambda r: r.rule_id)],
+            "feedback": [[rule.rule_id, rule.version] for rule in sorted(cognition._feedback_rules.values(), key=lambda r: r.rule_id)],
+            "policy": cognition.policy.to_dict(),
+        }
+        result = replace(result, required_rule_versions=required)
         digest = result._compute_digest()
         return replace(result, fork_point=replace(point, checkpoint_content_digest=digest))
 
@@ -256,6 +266,7 @@ class Checkpoint:
             "fork_point": self.fork_point.content(), "base_fingerprint": self.base.source_fingerprint,
             "overrides": overlay_doc, "execution_index": index_doc,
             "cognition_digest": self.cognition.digest(),
+            "required_rule_versions": self.required_rule_versions,
         }
         return content_fingerprint(canonical_json(payload))
 
@@ -263,9 +274,14 @@ class Checkpoint:
         if self._compute_digest() != self.fork_point.checkpoint_content_digest:
             raise CheckpointMismatchError(f"检查点 {self.checkpoint_id} 的内容与分叉点摘要不符")
 
-    def restore(self, *, frozen=False):
+    def restore(self, *, frozen=False, execution_rules=None, visibility_rules=None,
+                feedback_rules=None, policy=None):
         self.validate()
         point = self.fork_point
+        chosen_execution = self.execution_rules if execution_rules is None else tuple(execution_rules)
+        chosen_visibility = self.visibility_rules if visibility_rules is None else tuple(visibility_rules)
+        chosen_feedback = self.feedback_rules if feedback_rules is None else tuple(feedback_rules)
+        chosen_policy = self.policy if policy is None else policy
         runtime = ManagedRuntime(
             runtime_id=new_runtime_id(), base=self.base, clock=self.clock,
             overrides={}, changes=(), origin=RuntimeOrigin("snapshot"),
@@ -276,8 +292,75 @@ class Checkpoint:
         runtime._execution_index = OverlayMap.from_parts(
             self.execution_index_base, self.execution_index_head)
         cognition = ManagedCognitionEngine(
-            runtime, visibility_rules=self.visibility_rules, policy=self.policy,
-            feedback_rules=self.feedback_rules, frozen=frozen,
+            runtime, visibility_rules=chosen_visibility, policy=chosen_policy,
+            feedback_rules=chosen_feedback, frozen=frozen,
             _known_hist_state={})
         self.cognition.restore(cognition)
         return runtime, cognition
+
+
+def _retraction_valid(mind, item) -> bool:
+    if item.retracted_by is None:
+        return False
+    for revision in mind.revisions:
+        if revision.seq == item.retracted_by:
+            return item.seq in revision.retracted_ev_seqs
+    return False
+
+
+def cognition_prefix_matches(cognition, material) -> bool:
+    """目标认知是否包含材料时刻的完整认知前缀；允许其后的合法修正。"""
+    from dataclasses import replace as _replace
+
+    if cognition.consumed_count < material.consumed_count:
+        return False
+    if tuple(cognition.consumed_event_ids[:material.consumed_count]) != material.consumed_event_ids:
+        return False
+    for expected in material.minds:
+        mind = cognition._minds.get(expected.subject_id)
+        if mind is None:
+            return False
+        if (len(mind.observations) < len(expected.observations) or
+                len(mind.revisions) < len(expected.revisions) or
+                len(mind.receipts) < len(expected.receipts)):
+            return False
+        if (tuple(mind.observations[:len(expected.observations)]) != expected.observations or
+                tuple(mind.revisions[:len(expected.revisions)]) != expected.revisions or
+                tuple(mind.receipts[:len(expected.receipts)]) != expected.receipts):
+            return False
+        for item in expected.evidence_items:
+            current = mind.evidence.get(item.seq)
+            if current is None:
+                return False
+            if item.retracted_by is not None:
+                if current != item:
+                    return False
+            elif _replace(current, retracted_by=None) != item:
+                return False
+            if current.retracted_by is not None and not _retraction_valid(mind, current):
+                return False
+    return True
+
+
+def deliveries_descend(cognition, material) -> bool:
+    """消息与投递是否从材料状态正常发展；新消息和后续投递/改期/失败允许。"""
+    current_messages = {message.message_id: message for message in cognition.messages()}
+    current_deliveries = {delivery.delivery_id: delivery for delivery in cognition.deliveries()}
+    for message in material.messages:
+        if current_messages.get(message.message_id) != message:
+            return False
+    pending_seqs = dict(material.pending_order)
+    for expected in material.deliveries:
+        current = current_deliveries.get(expected.delivery_id)
+        if current is None or current.message_id != expected.message_id or current.receiver != expected.receiver:
+            return False
+        if expected.status != "pending":
+            if current != expected:
+                return False
+            continue
+        if current.status == "pending":
+            if cognition._pending_queue.enqueue_seq_map().get(current.delivery_id) != pending_seqs.get(expected.delivery_id):
+                return False
+        elif current.status not in ("delivered", "failed"):
+            return False
+    return True

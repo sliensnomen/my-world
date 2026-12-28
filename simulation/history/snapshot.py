@@ -12,7 +12,7 @@ from simulation.runtime.store import save_snapshot
 
 from .audit import AuditLog
 from .branch import Branch
-from .checkpoint import Checkpoint, ForkPoint
+from .checkpoint import Checkpoint, ForkPoint, cognition_prefix_matches, deliveries_descend
 from .errors import HistorySnapshotError, RuleVersionError
 from .identity import HistoryId, as_checkpoint_id, as_history_id
 from .manager import ASSESSMENT_STATES
@@ -30,7 +30,8 @@ def _rules_signature(rules):
     return sorted([rule.rule_id, rule.version] for rule in rules)
 
 
-def _validate_current_point(point: ForkPoint, runtime, cognition, execution_rules) -> None:
+def _validate_current_point(point: ForkPoint, runtime, cognition, execution_rules,
+                            required_rule_versions=None) -> None:
     pending = tuple(sorted(cognition._pending_queue.enqueue_seq_map().items()))
     actual = {
         "source_history_id": point.source_history_id,
@@ -51,7 +52,8 @@ def _validate_current_point(point: ForkPoint, runtime, cognition, execution_rule
         raise HistorySnapshotError(f"当前检查点与恢复内容不一致：{mismatched}")
     current = Checkpoint.capture(point.source_history_id, runtime, cognition,
                                  execution_rules=execution_rules,
-                                 checkpoint_position=point.checkpoint_position)
+                                 checkpoint_position=point.checkpoint_position,
+                                 required_rule_versions=required_rule_versions)
     if current.fork_point.checkpoint_content_digest != point.checkpoint_content_digest:
         raise HistorySnapshotError("当前检查点完整内容摘要与实际恢复内容不一致")
 
@@ -160,7 +162,9 @@ class HistorySnapshot:
     @classmethod
     def capture(cls, branch: Branch, *, audit_records=()) -> "HistorySnapshot":
         current = Checkpoint.capture(branch.history_id, branch.runtime, branch.cognition,
-                                     execution_rules=branch.execution_rules)
+                                     execution_rules=branch.execution_rules,
+                                     checkpoint_position=branch.checkpoint_position_ceiling,
+                                     required_rule_versions=branch._required_rule_versions)
         required = branch._required_rule_versions
         cognition = CognitionSnapshot.capture(branch.cognition).to_document()
         cognition["cognition"]["registered_rules"] = [list(item) for item in required["visibility"]]
@@ -178,6 +182,7 @@ class HistorySnapshot:
             "fork_checkpoint_id": branch.fork_checkpoint_id,
             "fork_checkpoint_document": fork_document,
             "recovery_checkpoint_id": branch.recovery_checkpoint_id,
+            "checkpoint_position_ceiling": branch.checkpoint_position_ceiling,
             "lifecycle": branch.lifecycle, "designation": branch.designation,
             "author_locked": branch.author_locked, "origin": branch.origin,
             "reason": branch.reason, "assessment_state": branch.assessment_state,
@@ -212,7 +217,8 @@ class HistorySnapshot:
         if content_fingerprint(text) != document.get("integrity"):
             raise HistorySnapshotError("历史快照外层完整性校验失败")
         required = {"kind", "format_version", "history_id", "parent_history_id", "fork_point", "fork_checkpoint_id",
-                    "fork_checkpoint_document", "recovery_checkpoint_id", "lifecycle", "designation", "author_locked",
+                    "fork_checkpoint_document", "recovery_checkpoint_id", "checkpoint_position_ceiling",
+                    "lifecycle", "designation", "author_locked",
                     "origin", "reason", "assessment_state", "assessment_record", "execution_rule_versions",
                     "visibility_rule_versions", "feedback_rule_versions", "required_rule_versions", "read_only",
                     "validation_scope", "cognition_document", "current_point", "audit"}
@@ -239,6 +245,9 @@ class HistorySnapshot:
             if not isinstance(body["read_only"], bool) or body["validation_scope"] not in ("full-rules", "partial-rules"):
                 raise HistorySnapshotError("验证范围字段非法")
             _rule_requirements_valid(body)
+            ceiling = body["checkpoint_position_ceiling"]
+            if isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling < 0:
+                raise HistorySnapshotError("checkpoint_position_ceiling 必须是非负整数")
         except Exception as e:
             raise HistorySnapshotError(f"历史快照结构校验失败：{e}") from e
         return cls(text, document["integrity"])
@@ -268,7 +277,8 @@ class HistorySnapshot:
             current_point = ForkPoint.from_dict(body["current_point"])
             if current_point.source_history_id != str(history_id):
                 raise HistorySnapshotError("当前检查点来源不是该历史")
-            _validate_current_point(current_point, runtime, cognition, execution_rules)
+            _validate_current_point(current_point, runtime, cognition, execution_rules,
+                                    body["required_rule_versions"])
             fork_point = None if body["fork_point"] is None else ForkPoint.from_dict(body["fork_point"])
             _validate_fork_point(fork_point, parent_id, runtime, cognition)
             fork_checkpoint = None
@@ -278,13 +288,23 @@ class HistorySnapshot:
                         visibility_rules=visibility_rules, feedback_rules=feedback_rules, policy=policy)
                 fork_runtime = ManagedRuntime.from_runtime(fork_restored.runtime)
                 fork_cognition = clone_cognition(fork_restored, fork_runtime)
-                _validate_current_point(fork_point, fork_runtime, fork_cognition, execution_rules)
+                _validate_current_point(fork_point, fork_runtime, fork_cognition, execution_rules,
+                                        body["required_rule_versions"])
+                if fork_runtime._base.source_fingerprint != runtime._base.source_fingerprint:
+                    raise HistorySnapshotError("分叉检查点基础世界与当前子历史不一致")
                 fork_checkpoint = Checkpoint.capture(fork_point.source_history_id,
-                    fork_runtime, fork_cognition, execution_rules=execution_rules)
+                    fork_runtime, fork_cognition, execution_rules=execution_rules,
+                    checkpoint_position=fork_point.checkpoint_position,
+                    required_rule_versions=body["required_rule_versions"])
                 fork_checkpoint = replace(fork_checkpoint,
                     checkpoint_id=as_checkpoint_id(body["fork_checkpoint_id"]), fork_point=fork_point)
+                if (not cognition_prefix_matches(cognition, fork_checkpoint.cognition) or
+                        not deliveries_descend(cognition, fork_checkpoint.cognition)):
+                    raise HistorySnapshotError("子历史当前认知与消息队列未继承分叉检查点")
             current = Checkpoint.capture(history_id, runtime, cognition,
-                                         execution_rules=execution_rules)
+                                         execution_rules=execution_rules,
+                                         checkpoint_position=body["checkpoint_position_ceiling"],
+                                         required_rule_versions=body["required_rule_versions"])
             branch = Branch(
                 history_id=history_id, parent_history_id=parent_id, runtime=runtime,
                 cognition=cognition, execution_rules=execution_rules,
@@ -298,7 +318,10 @@ class HistorySnapshot:
                 read_only=(purpose == "read_only"),
                 validation_scope=("full-rules" if full_rules else "partial-rules"),
                 required_rule_versions=body["required_rule_versions"],
-                recovery_checkpoint_digest=current.fork_point.checkpoint_content_digest)
+                recovery_checkpoint_digest=current.fork_point.checkpoint_content_digest,
+                checkpoint_position_ceiling=body["checkpoint_position_ceiling"])
+            runtime._read_only_for_history = branch.read_only
+            cognition._read_only_for_history = branch.read_only
             branch._recovery_checkpoint_id = str(current.checkpoint_id)
             branch._recovery_checkpoint_digest = current.fork_point.checkpoint_content_digest
             if branch.lifecycle != "active" or branch.read_only:

@@ -9,6 +9,7 @@ import os  # noqa: E402  (used below via module global)
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2022,6 +2023,164 @@ def check_h96():
             assert restored.read_only, f"字段 read_only 恢复入口 {label} 行为不一致"
 
 
+def check_h97():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        root.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        child = manager.fork("root", history_id="A")
+        message(root.cognition, "correction-later", "wangwu")
+        root.advance_clock(6)
+        root.deliver_due()
+        assert root.cognition.revisions_of("s"), "字段 fixture 正常信念修正未产生修正记录"
+        assert manager.parent_present("A"), "字段 lineage 正常信念修正后父历史连接断裂"
+        assert manager.ancestors("A") == ("root",), "字段 ancestors 正常修正后祖先丢失"
+        again = manager.fork("root", at_checkpoint_id=child.fork_checkpoint_id, history_id="A-again")
+        assert again.history_id.value == "A-again", "字段 original_checkpoint 正常修正后原检查点无法使用"
+        mind = root.cognition._minds["s"]
+        first = mind.evidence[1]
+        mind.evidence[1] = replace(first, value="zhaoliu")
+        assert not manager.parent_present("A"), "字段 cognition_prefix 篡改初始证据内容仍被接受"
+
+
+def check_h98():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        child = manager.fork("root", history_id="child")
+        document = HistorySnapshot.capture(child).document()
+        partial = HistoryManager.from_snapshot(document, purpose="read_only",
+            execution_rules=[CustodyTransferRule()]).get("child")
+        target, _, _, _ = make_manager(Path(tmp) / "target", visibility_rules=participant_rules())
+        target.save_checkpoint("root")
+        try:
+            target.create_root(partial.cognition, history_id="root-from-cog")
+        except BranchStateError:
+            pass
+        else:
+            raise AssertionError("字段 read_only 从只读认知引擎创建根历史获得运行能力")
+        try:
+            target.create_root(partial.runtime, history_id="root-from-rt")
+        except BranchStateError:
+            pass
+        else:
+            raise AssertionError("字段 read_only 从只读运行引用创建根历史获得运行能力")
+        target.restore_snapshot_dict(document, purpose="read_only", execution_rules=[CustodyTransferRule()])
+        imported = target.get("child")
+        try:
+            target.fork("root", at_checkpoint_id=imported.fork_checkpoint_id,
+                         history_id="from-partial-cp")
+        except RuleVersionError:
+            pass
+        else:
+            raise AssertionError("字段 checkpoint_rules 只读检查点未补齐规则仍产生可运行历史")
+        completed = target.fork("root", at_checkpoint_id=imported.fork_checkpoint_id,
+            history_id="from-full-cp", visibility_rules=participant_rules())
+        assert completed.validation_scope == "full-rules" and len(completed.cognition._rules) == 1, \
+            "字段 checkpoint_rules 补齐规则后未恢复完整资格"
+        assert completed.execute_event(custody_proposal("ev-cp-rules")).status == "Committed"
+        assert completed.cognition.observations_of("wangwu"), "字段 checkpoint_rules 补齐后仍未产生观察"
+
+
+def check_h99():
+    for order in ("parent-first", "child-first"):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager, root, _, _ = make_manager(tmp)
+            root.advance_clock(5)
+            early = manager.save_checkpoint("root")
+            a = manager.fork("root", at_checkpoint_id=early, history_id="A")
+            root.advance_clock(6)
+            manager.save_checkpoint("root")
+            root.advance_clock(7)
+            root_doc = HistorySnapshot.capture(root).document()
+            child_doc = HistorySnapshot.capture(a).document()
+            target = HistoryManager(mode="research")
+            if order == "parent-first":
+                target.restore_snapshot_dict(root_doc, execution_rules=[CustodyTransferRule()])
+                target.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
+            else:
+                target.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
+                target.restore_snapshot_dict(root_doc, execution_rules=[CustodyTransferRule()])
+            assert target.parent_present("A"), f"字段 position_ceiling {order} 位置关系未保持"
+            parent = target.get("root")
+            new_cp = target.save_checkpoint("root")
+            assert new_cp.fork_point.checkpoint_position > early.fork_point.checkpoint_position, \
+                "字段 position_ceiling 跨快照后检查点位置从零重来"
+            b = target.fork("root", history_id="B")
+            point = target.divergence_checkpoint("A", "B").fork_point
+            assert point.clock_now == 5 and point.checkpoint_position == early.fork_point.checkpoint_position, \
+                f"字段 position_ceiling {order} 恢复后共同过去错误：{point.to_dict()}"
+
+
+def check_h100():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager_a, root_a, _, _ = make_manager(Path(tmp) / "a")
+        message(root_a.cognition, "pending-only-in-a", "wangwu", deliver_at=9)
+        child_a = manager_a.fork("root", history_id="child")
+        child_doc = HistorySnapshot.capture(child_a).document()
+        manager_b, _, _, _ = make_manager(Path(tmp) / "b")
+        manager_b.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
+        assert not manager_b.parent_present("child"), "字段 pending_prefix 待投递消息不同的父历史被错误连接"
+        try:
+            manager_b.fork("root", at_checkpoint_id=child_a.fork_checkpoint_id)
+        except CheckpointMismatchError:
+            pass
+        else:
+            raise AssertionError("字段 pending_prefix 凭不同 pending 检查点凭空带入消息")
+
+        root_b = manager_b.get("root")
+        bad = HistorySnapshot.capture(child_a).document()
+        other_doc = HistorySnapshot.capture(root_b).document()
+        bad["fork_checkpoint_document"] = other_doc
+        resign_history_document(bad)
+        try:
+            manager_b.restore_snapshot_dict(bad, execution_rules=[CustodyTransferRule()])
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 fork_to_child 子历史与分叉材料不属于同一基础世界仍接受")
+
+
+def check_h101():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        root.advance_clock(6)
+        existing = manager.save_checkpoint("root")
+        manager.designate_committed("root")
+        audit_before = len(manager.audit_records())
+        before_branches = set(manager._branches)
+        other_manager, _, _, _ = make_manager(Path(tmp) / "other")
+        source_child = other_manager.fork("root", history_id="source-child")
+        document = HistorySnapshot.capture(source_child).document()
+        document["fork_checkpoint_id"] = str(existing.checkpoint_id)
+        document["designation"] = "committed"
+        resign_history_document(document)
+        try:
+            manager.restore_snapshot_dict(document, purpose="run", execution_rules=[CustodyTransferRule()], switch=True)
+        except CheckpointMismatchError:
+            pass
+        else:
+            raise AssertionError("字段 checkpoint_registration 冲突检查点未在提交前拒绝")
+        assert root.designation == "committed" and manager.committed() == ("root",), \
+            "字段 atomic_restore 恢复失败替换了原正式历史"
+        assert set(manager._branches) == before_branches and len(manager.audit_records()) == audit_before, \
+            "字段 atomic_restore 恢复失败留下分支或审计半状态"
+
+
+def check_h102():
+    with tempfile.TemporaryDirectory() as tmp:
+        _, root, _, _ = make_manager(tmp)
+        snapshot = HistorySnapshot.capture(root)
+        broken = HistorySnapshot(snapshot.body_text, "0" * 64)
+        manager = HistoryManager(mode="research")
+        before = set(manager._branches)
+        try:
+            manager.restore_snapshot_dict(broken, execution_rules=[CustodyTransferRule()])
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 snapshot_integrity 内存 HistorySnapshot 对象绕过完整性")
+        assert set(manager._branches) == before, "字段 snapshot_integrity 失败对象修改管理器"
+
+
 CHECKS = [
     ("H01 历史身份显式值与同类型转换", check_h01),
     ("H02 非法历史身份拒绝", check_h02),
@@ -2124,6 +2283,12 @@ CHECKS = [
     ("H94 正式切换失败保留原正式历史与审计", check_h94),
     ("H95 恢复检查点引用保护及恢复时绑定校验", check_h95),
     ("H96 内存与文件恢复入口语义一致", check_h96),
+    ("H97 信念修正不改写过去且篡改初始证据拒绝", check_h97),
+    ("H98 检查点携带规则资格与补齐后运行", check_h98),
+    ("H99 跨快照检查点位置上限按两种顺序保持", check_h99),
+    ("H100 pending 前缀归属与子历史分叉材料双向核验", check_h100),
+    ("H101 快照恢复完整原子提交与冲突回滚", check_h101),
+    ("H102 HistorySnapshot 对象也强制完整性", check_h102),
 ]
 
 

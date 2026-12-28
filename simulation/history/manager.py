@@ -9,11 +9,11 @@ from simulation.runtime.runtime import Runtime
 
 from .audit import AuditLog
 from .branch import Branch
-from .checkpoint import Checkpoint
+from .checkpoint import Checkpoint, cognition_prefix_matches, deliveries_descend
 from .comparison import (cognition_fingerprint, compare_histories, history_content_fingerprint,
                          objective_state_fingerprint)
 from .errors import (BranchStateError, CheckpointMismatchError, DuplicateHistoryError,
-                     HistoryNotFoundError, HistorySnapshotError, MissingCheckpointError)
+                     HistoryNotFoundError, HistorySnapshotError, MissingCheckpointError, RuleVersionError)
 from .identity import as_checkpoint_id, as_history_id, new_history_id
 from .lineage import (ancestors, children_of, common_ancestor, common_prefix,
                       divergence_checkpoint)
@@ -62,6 +62,8 @@ class HistoryManager:
         identity = new_history_id() if history_id is None else as_history_id(history_id)
         self._ensure_new(identity)
         self._ensure_designation_allowed(designation, switch)
+        if isinstance(source, (CognitionEngine, Runtime)) and getattr(source, "_read_only_for_history", False):
+            raise BranchStateError("只读或部分验证来源不能直接创建可运行根历史")
         if isinstance(source, CognitionEngine):
             runtime = ManagedRuntime.from_runtime(source.runtime)
             cognition = clone_cognition(source, runtime)
@@ -121,10 +123,12 @@ class HistoryManager:
     def save_checkpoint(self, history_id, *, reason="") -> Checkpoint:
         branch = self.get(history_id)
         key = str(branch.history_id)
-        position = self._checkpoint_positions.get(key, 0) + 1
+        position = branch.checkpoint_position_ceiling + 1
         checkpoint = Checkpoint.capture(branch.history_id, branch.runtime, branch.cognition,
                                         execution_rules=branch.execution_rules,
-                                        checkpoint_position=position)
+                                        checkpoint_position=position,
+                                        required_rule_versions=branch._required_rule_versions)
+        branch._checkpoint_position_ceiling = position
         self._checkpoint_positions[key] = position
         self._register_checkpoint(checkpoint)
         if reason:
@@ -134,7 +138,8 @@ class HistoryManager:
 
     def fork(self, parent_history_id, *, at_checkpoint_id=None, history_id=None,
              designation="candidate", author_locked=False, origin="fork", reason="",
-             switch=False) -> Branch:
+             switch=False, execution_rules=None, visibility_rules=None,
+             feedback_rules=None, policy=None) -> Branch:
         parent = self.get(parent_history_id)
         if parent.read_only or parent.validation_scope != "full-rules":
             raise BranchStateError("只读或部分规则验证历史不能直接产生可运行子历史")
@@ -153,12 +158,25 @@ class HistoryManager:
                 not self._checkpoint_matches_parent(checkpoint, parent):
             raise CheckpointMismatchError("分叉检查点不属于声明的父历史或其前缀内容")
         checkpoint.validate()
-        runtime, cognition = checkpoint.restore()
+        required = checkpoint.required_rule_versions
+        effective_execution = checkpoint.execution_rules if execution_rules is None else tuple(execution_rules)
+        effective_visibility = checkpoint.visibility_rules if visibility_rules is None else tuple(visibility_rules)
+        effective_feedback = checkpoint.feedback_rules if feedback_rules is None else tuple(feedback_rules)
+        effective_policy = checkpoint.policy if policy is None else policy
+        if (sorted([[rule.rule_id, rule.version] for rule in effective_execution]) != sorted(required["execution"]) or
+                sorted([[rule.rule_id, rule.version] for rule in effective_visibility]) != sorted(required["visibility"]) or
+                sorted([[rule.rule_id, rule.version] for rule in effective_feedback]) != sorted(required["feedback"]) or
+                effective_policy.to_dict() != required["policy"]):
+            raise RuleVersionError("检查点原始规则需求未满足；请补齐原规则后重新验证")
+        runtime, cognition = checkpoint.restore(
+            execution_rules=effective_execution, visibility_rules=effective_visibility,
+            feedback_rules=effective_feedback, policy=effective_policy)
         child = Branch(history_id=identity, parent_history_id=str(parent.history_id),
                        runtime=runtime, cognition=cognition,
-                       execution_rules=checkpoint.execution_rules, fork_checkpoint=checkpoint,
+                       execution_rules=effective_execution, fork_checkpoint=checkpoint,
                        designation=designation, author_locked=author_locked,
-                       origin=origin, reason=reason)
+                       origin=origin, reason=reason,
+                       required_rule_versions=required)
         self._apply_initial_designation(designation, switch)
         self._branches[str(identity)] = child
         self._lineage_connected[str(identity)] = True
@@ -309,6 +327,8 @@ class HistoryManager:
 
     def _checkpoint_matches_parent(self, checkpoint: Checkpoint, parent: Branch) -> bool:
         point = checkpoint.fork_point
+        if point.checkpoint_position > parent.checkpoint_position_ceiling:
+            return False
         if point.source_history_id != str(parent.history_id):
             return False
         if parent.runtime._base.source_fingerprint != checkpoint.base.source_fingerprint:
@@ -323,7 +343,8 @@ class HistoryManager:
             return False
         if point.clock_now is not None and (parent.runtime.clock().now is None or point.clock_now > parent.runtime.clock().now):
             return False
-        return self._cognition_prefix_matches(parent.cognition, checkpoint.cognition)
+        return (cognition_prefix_matches(parent.cognition, checkpoint.cognition) and
+                deliveries_descend(parent.cognition, checkpoint.cognition))
 
     def _parent_link_valid(self, branch: Branch) -> bool:
         parent_id = branch.parent_history_id
@@ -341,9 +362,9 @@ class HistoryManager:
                               switch=False):
         from .snapshot import HistorySnapshot
 
-        snapshot = document if isinstance(document, HistorySnapshot) \
-            else HistorySnapshot.from_document(document)
-        body = json.loads(snapshot.body_text)
+        raw_document = document.document() if isinstance(document, HistorySnapshot) else document
+        snapshot = HistorySnapshot.from_document(raw_document)
+        body = snapshot.body
         identity = as_history_id(body["history_id"])
         self._ensure_new(identity)
         self._ensure_designation_allowed(body["designation"], switch)
@@ -353,25 +374,50 @@ class HistoryManager:
         branch, checkpoint, audit = snapshot.restore_verified(
             purpose=purpose, execution_rules=execution_rules,
             visibility_rules=visibility_rules, feedback_rules=feedback_rules, policy=policy)
-        self._apply_initial_designation(body["designation"], switch)
-        self._branches[str(identity)] = branch
-        self._lineage_connected[str(identity)] = False
-        if branch.fork_checkpoint is not None:
-            self._register_checkpoint(branch.fork_checkpoint)
-        self._register_checkpoint(checkpoint)
-        current_position = checkpoint.fork_point.checkpoint_position
-        self._checkpoint_positions[str(identity)] = max(
-            self._checkpoint_positions.get(str(identity), 0), current_position)
-        existing_ids = {record.audit_id for record in self._audit.records()}
+        self._ensure_designation_allowed(body["designation"], switch)
+
+        new_checkpoints = dict(self._checkpoints)
+        candidates = ([branch.fork_checkpoint] if branch.fork_checkpoint is not None else []) + [checkpoint]
+        for candidate in candidates:
+            candidate.validate()
+            key = str(candidate.checkpoint_id)
+            if key in new_checkpoints and new_checkpoints[key].fork_point.checkpoint_content_digest != \
+                    candidate.fork_point.checkpoint_content_digest:
+                raise CheckpointMismatchError(f"检查点身份与已有内容冲突：{key}")
+            new_checkpoints[key] = candidate
+
+        new_audit = AuditLog(self._audit.records())
+        existing_ids = {record.audit_id for record in new_audit.records()}
         for record in audit.records():
             if record.audit_id not in existing_ids:
-                self._audit._records.append(replace(record, sequence=len(self._audit.records()) + 1))
+                new_audit._records.append(replace(record, sequence=len(new_audit.records()) + 1))
                 existing_ids.add(record.audit_id)
-        self._audit.record("restore_snapshot", branch.history_id,
-                           details={"checkpoint_id": str(checkpoint.checkpoint_id), "purpose": purpose})
+        new_audit.record("restore_snapshot", branch.history_id,
+                         details={"checkpoint_id": str(checkpoint.checkpoint_id), "purpose": purpose})
+        demotions = []
+        if body["designation"] == "committed" and self.mode == "single" and switch:
+            for existing in self._branches.values():
+                if existing._designation == "committed":
+                    demotions.append(existing)
+                    new_audit.record("designate_candidate", existing.history_id,
+                                     reason="显式恢复切换，原历史保留")
+
+        new_branches = dict(self._branches)
+        new_branches[str(identity)] = branch
+        new_positions = dict(self._checkpoint_positions)
+        new_positions[str(identity)] = max(new_positions.get(str(identity), 0), branch.checkpoint_position_ceiling)
+        new_lineage = dict(self._lineage_connected)
+        new_lineage[str(identity)] = False
+
+        self._branches = new_branches
+        self._checkpoints = new_checkpoints
+        self._checkpoint_positions = new_positions
+        self._lineage_connected = new_lineage
+        self._audit = new_audit
+        for existing in demotions:
+            existing._designation = "candidate"
+        branch._designation = body["designation"]
         self._relink_all()
-        if branch.lifecycle != "active":
-            branch._recovery_checkpoint_digest = checkpoint.fork_point.checkpoint_content_digest
         return branch
 
     def parent_present(self, history_id) -> bool:

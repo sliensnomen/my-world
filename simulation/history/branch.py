@@ -16,7 +16,8 @@ class Branch:
                  origin="root", reason="", assessment_state="unassessed",
                  fork_point_record=None, fork_checkpoint_id=None,
                  fork_checkpoint_document=None, read_only=False, validation_scope="full-rules",
-                 assessment_record=None, required_rule_versions=None, recovery_checkpoint_digest=None):
+                 assessment_record=None, required_rule_versions=None, recovery_checkpoint_digest=None,
+                 checkpoint_position_ceiling=0):
         self._history_id = history_id
         self._parent_history_id = parent_history_id
         self.runtime = runtime
@@ -37,6 +38,7 @@ class Branch:
         self.validation_scope = validation_scope
         self._recovery_checkpoint_id = None if fork_checkpoint is None else str(fork_checkpoint.checkpoint_id)
         self._recovery_checkpoint_digest = recovery_checkpoint_digest
+        self._checkpoint_position_ceiling = checkpoint_position_ceiling
         self._required_rule_versions = copy.deepcopy(required_rule_versions) if required_rule_versions is not None else {
             "execution": [list(item) for item in self.rule_versions],
             "visibility": [[rule.rule_id, rule.version] for rule in sorted(
@@ -66,6 +68,10 @@ class Branch:
     @property
     def recovery_checkpoint_digest(self):
         return self._recovery_checkpoint_digest
+
+    @property
+    def checkpoint_position_ceiling(self):
+        return self._checkpoint_position_ceiling
 
     @property
     def lifecycle(self):
