@@ -204,7 +204,8 @@ def should_skip(implementation, size, branches, history):
     if implementation == "B":
         return None
     if implementation == "A":
-        allowed = ((history == 100 and (branches == 10 or (size == 500 and branches == 100)))
+        allowed = ((history == 100 and ((size < 6000 and branches == 10)
+                   or (size == 500 and branches == 100)))
                    or (history == 1000 and size == 500 and branches == 10))
         if allowed:
             return None

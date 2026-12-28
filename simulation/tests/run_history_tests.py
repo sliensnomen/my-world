@@ -840,8 +840,8 @@ def check_h51():
         version = 2
 
     with tempfile.TemporaryDirectory() as tmp:
-        _, child, _ = _snapshot_case(tmp)
-        document = HistorySnapshot.capture(child).document()
+        manager, _, _ = _snapshot_case(tmp)
+        document = HistorySnapshot.capture(manager.get("root")).document()
         try:
             HistoryManager.from_snapshot(document, execution_rules=[CustodyV2()])
         except RuleVersionError:
