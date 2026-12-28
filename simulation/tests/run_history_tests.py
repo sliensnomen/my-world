@@ -1711,7 +1711,10 @@ def check_h83():
         manager.record_external_assessment("root", "excluded_by_external_proof",
                                            reason="库存证明不含该可能性", proof_ref="proof://A/17")
         document = HistorySnapshot.capture(root).document()
-        restored = HistoryManager.from_snapshot(document, purpose="read_only").get("root")
+        try:
+            restored = HistoryManager.from_snapshot(document, purpose="read_only").get("root")
+        except HistorySnapshotError as e:
+            raise AssertionError("字段 assessment_record 排除理由或证明引用丢失") from e
         assert restored.assessment_state == "excluded_by_external_proof", "字段 assessment_state 排除状态丢失"
         assert restored.assessment_record is not None and \
             restored.assessment_record["reason"] == "库存证明不含该可能性" and \
@@ -1811,6 +1814,7 @@ def check_h87():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "partial.json"
         write_output({"rows": [{"id": 1}]}, path, complete=False)
+        assert path.exists(), "字段 benchmark_partial 未逐组合保存结果"
         partial = json.loads(path.read_text(encoding="utf-8"))
         assert partial["rows"] == [{"id": 1}] and partial["complete"] is False, \
             "字段 benchmark_partial 未逐组合保存结果"
