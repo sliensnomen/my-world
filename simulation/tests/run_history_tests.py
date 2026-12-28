@@ -2117,6 +2117,7 @@ def check_h100():
         child_a = manager_a.fork("root", history_id="child")
         child_doc = HistorySnapshot.capture(child_a).document()
         manager_b, _, _, _ = make_manager(Path(tmp) / "b")
+        manager_b.save_checkpoint("root")
         manager_b.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
         assert not manager_b.parent_present("child"), "字段 pending_prefix 待投递消息不同的父历史被错误连接"
         try:
