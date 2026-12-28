@@ -1516,12 +1516,12 @@ def record_ids(records):
 def check_h76():
     with tempfile.TemporaryDirectory() as tmp:
         manager, root, _, _ = make_manager(tmp)
-        root.execute_event(custody_proposal("ev-1", receiver="wangwu"))
+        assert root.execute_event(custody_proposal("ev-1", receiver="wangwu")).status == "Committed"
         a = manager.fork("root", history_id="A")
-        root.execute_event(custody_proposal("ev-2", actor="wangwu", receiver="licheng"))
+        assert root.execute_event(custody_proposal("ev-2", actor="wangwu", receiver="licheng")).status == "Committed"
         b = manager.fork("root", history_id="B")
-        a.execute_event(custody_proposal("ev-a1", receiver="zhangsan"))
-        b.execute_event(custody_proposal("ev-b1", receiver="zhaoliu"))
+        assert a.execute_event(custody_proposal("ev-a1", actor="wangwu", receiver="zhangsan")).status == "Committed"
+        assert b.execute_event(custody_proposal("ev-b1", actor="licheng", receiver="zhaoliu")).status == "Committed"
         a1 = manager.fork("A", history_id="A1")
         b1 = manager.fork("B", history_id="B1")
         for left, right in ((a, b), (a1, b1)):
@@ -1826,6 +1826,202 @@ def check_h87():
             "字段 cold_warm 未区分冷启动与已有缓存分叉"
 
 
+def check_h88():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        root.execute_event(custody_proposal("ev-read-only"))
+        document = HistorySnapshot.capture(root).document()
+        read_only = HistoryManager.from_snapshot(document, purpose="read_only",
+            execution_rules=[CustodyTransferRule()]).get("root")
+        try:
+            manager = HistoryManager.from_snapshot(document, purpose="read_only",
+                execution_rules=[CustodyTransferRule()])
+            read_only = manager.get("root")
+            manager.fork("root", history_id="child-from-read-only")
+        except BranchStateError:
+            pass
+        else:
+            raise AssertionError("字段 read_only 只读历史分叉重新获得运行能力")
+
+
+def check_h89():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        root.execute_event(custody_proposal("ev-rules"))
+        document = HistorySnapshot.capture(root).document()
+        read_only_manager = HistoryManager.from_snapshot(document, purpose="read_only",
+            execution_rules=[CustodyTransferRule()])
+        read_only = read_only_manager.get("root")
+        exported = HistorySnapshot.capture(read_only).document()
+        try:
+            HistoryManager.from_snapshot(exported, purpose="run", execution_rules=[CustodyTransferRule()])
+        except RuleVersionError:
+            pass
+        else:
+            raise AssertionError("字段 validation_scope 只读历史再导出后遗忘规则需求")
+        upgraded = HistoryManager.from_snapshot(exported, purpose="run",
+            execution_rules=[CustodyTransferRule()], visibility_rules=participant_rules()).get("root")
+        assert not upgraded.read_only and upgraded.validation_scope == "full-rules", \
+            "字段 validation_scope 补齐并重新验证后未恢复完整运行资格"
+        assert upgraded.execute_event(custody_proposal(
+            "ev-after-upgrade", actor="wangwu", receiver="licheng")).status == "Committed", \
+            "字段 upgrade_event 升级后事件未成功"
+        assert upgraded.cognition.observations_of("licheng"), "字段 upgrade_observation 升级后仍缺观察规则"
+        tampered = HistorySnapshot.capture(root).document()
+        tampered["visibility_rule_versions"] = []
+        resign_history_document(tampered)
+        try:
+            HistoryManager.from_snapshot(tampered, purpose="read_only")
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 registered_rules 外层规则声明与内嵌不一致仍恢复")
+        inner_bad = HistorySnapshot.capture(root).document()
+        inner_bad["cognition_document"]["cognition"]["registered_rules"] = []
+        inner_body = {key: value for key, value in inner_bad["cognition_document"].items() if key != "integrity"}
+        inner_bad["cognition_document"]["integrity"] = content_fingerprint(canonical_json(inner_body))
+        resign_history_document(inner_bad)
+        try:
+            HistoryManager.from_snapshot(inner_bad, purpose="read_only")
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 registered_rules 内嵌规则声明被篡改后仍恢复")
+
+
+def check_h90():
+    for _ in range(16):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager, root, _, _ = make_manager(tmp)
+            root.advance_clock(6)
+            a = manager.fork("root", history_id="A")
+            root.advance_clock(7)
+            b = manager.fork("root", history_id="B")
+            for left, right in ((a, b), (b, a)):
+                point = manager.divergence_checkpoint(left.history_id, right.history_id).fork_point
+                assert point.clock_now == 6 and point.checkpoint_position == a.fork_point.checkpoint_position, \
+                    f"字段 checkpoint_position 无新事件时共同过去取到较后时间：{point.to_dict()}"
+
+
+def check_h91():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        early = manager.save_checkpoint("root")
+        root.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=5)], at_time=5)
+        late = manager.save_checkpoint("root")
+        a = manager.fork("root", at_checkpoint_id=early, history_id="A")
+        b = manager.fork("root", at_checkpoint_id=late, history_id="B")
+        point = manager.divergence_checkpoint("A", "B").fork_point
+        assert point.clock_now == 5 and point.checkpoint_position == early.fork_point.checkpoint_position, \
+            "字段 checkpoint_position 同刻不同认知进度未按稳定位置确定分歧点"
+
+
+def check_h92():
+    with tempfile.TemporaryDirectory() as tmp:
+        _, child_doc = _root_and_child_documents(tmp)
+        other_files = history_files()
+        other_files["different"] = card("different")
+        other_world = make_world(Path(tmp) / "other", other_files)
+        other_source = create_runtime(load_world_state(other_world))
+        other_source.advance_clock(5)
+        manager = HistoryManager(mode="research")
+        manager.create_root(other_source, history_id="root", execution_rules=[CustodyTransferRule()])
+        imported = manager.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
+        try:
+            manager.fork("root", at_checkpoint_id=imported.fork_checkpoint_id)
+        except CheckpointMismatchError:
+            pass
+        else:
+            raise AssertionError("字段 fork_checkpoint 未连接父历史的检查点被用于跨世界分叉")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        manager_a, root_a, _, _ = make_manager(Path(tmp) / "a")
+        root_a.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "licheng", fact_time=1)], at_time=1)
+        child_a = manager_a.fork("root", history_id="child")
+        child_doc = HistorySnapshot.capture(child_a).document()
+        manager_b, root_b, _, _ = make_manager(Path(tmp) / "b")
+        root_b.grant_initial("s", [BeliefClaim("custodian", "tongdeng", "wangwu", fact_time=1)], at_time=1)
+        manager_b.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
+        assert not manager_b.parent_present("child"), "字段 lineage_connected 初始信念不同的父历史被错误连接"
+
+
+def check_h93():
+    with tempfile.TemporaryDirectory() as tmp:
+        _, child_doc = _root_and_child_documents(tmp)
+        manager = HistoryManager(mode="research")
+        manager.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
+        try:
+            manager.fork("child", history_id="root")
+        except HistorySnapshotError:
+            pass
+        else:
+            raise AssertionError("字段 lineage_cycle 普通分叉用缺失父名制造循环")
+
+
+def check_h94():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        manager.designate_committed("root")
+        audit_before = len(manager.audit_records())
+        try:
+            manager.fork("root", at_checkpoint_id="missing-checkpoint",
+                         history_id="new-official", designation="committed", switch=True)
+        except MissingCheckpointError:
+            pass
+        else:
+            raise AssertionError("字段 designation 测试缺失检查点未失败")
+        assert root.designation == "committed" and manager.committed() == ("root",), \
+            "字段 designation 正式切换失败后取消原正式历史"
+        assert len(manager.audit_records()) == audit_before and "new-official" not in manager._branches, \
+            "字段 atomic_switch 失败切换留下管理审计或半创建分支"
+
+
+def check_h95():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp)
+        manager.freeze("root")
+        other = manager.fork("root", history_id="other")
+        other.advance_clock(6)
+        other_cp = manager.save_checkpoint("other")
+        for field in ("history_id", "parent_history_id", "fork_checkpoint",
+                      "recovery_checkpoint_id", "recovery_checkpoint_digest"):
+            try:
+                setattr(root, field, str(other_cp.checkpoint_id))
+            except AttributeError:
+                pass
+            else:
+                raise AssertionError(f"字段 {field} 核心管理字段可直接修改")
+        root._recovery_checkpoint_id = str(other_cp.checkpoint_id)
+        try:
+            manager.resume("root")
+        except CheckpointMismatchError:
+            pass
+        else:
+            raise AssertionError("字段 recovery_binding 错误恢复检查点仍改变冻结历史")
+        assert root.lifecycle == "frozen" and root.runtime.clock().now == 5.0, \
+            "字段 recovery_binding 拒绝错误恢复后冻结进度改变"
+
+
+def check_h96():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager, root, _, _ = make_manager(tmp, visibility_rules=participant_rules())
+        document = HistorySnapshot.capture(root).document()
+        path = Path(tmp) / "semantics.json"
+        save_history_snapshot(HistorySnapshot.from_document(document), path)
+        for label, entry in (("memory", lambda: HistoryManager.from_snapshot(document)),
+                             ("file", lambda: HistoryManager.from_snapshot(load_history_snapshot(path).document()))):
+            try:
+                entry()
+            except RuleVersionError:
+                pass
+            else:
+                raise AssertionError(f"字段 rule_versions 恢复入口 {label} 未拒绝缺失可见性规则")
+        for label, loader in (("memory", HistorySnapshot.from_document(document)),
+                              ("file", load_history_snapshot(path))):
+            restored = HistoryManager.from_snapshot(loader.document(), purpose="read_only").get("root")
+            assert restored.read_only, f"字段 read_only 恢复入口 {label} 行为不一致"
+
+
 CHECKS = [
     ("H01 历史身份显式值与同类型转换", check_h01),
     ("H02 非法历史身份拒绝", check_h02),
@@ -1919,6 +2115,15 @@ CHECKS = [
     ("H85 持久索引查找比较次数有界", check_h85),
     ("H86 PR04 同步不重复物化完整账本", check_h86),
     ("H87 性能逐组合落盘与冷暖分叉区分", check_h87),
+    ("H88 只读历史禁止分叉恢复运行能力", check_h88),
+    ("H89 只读再导出保留规则需求且内外规则声明一致", check_h89),
+    ("H90 无新事件不同世界时钟的分歧按稳定位置", check_h90),
+    ("H91 同刻不同认知进度的分歧按稳定位置", check_h91),
+    ("H92 未连接检查点禁止跨父分叉及信念前缀核验", check_h92),
+    ("H93 普通分叉使用缺失父名同样禁止循环", check_h93),
+    ("H94 正式切换失败保留原正式历史与审计", check_h94),
+    ("H95 恢复检查点引用保护及恢复时绑定校验", check_h95),
+    ("H96 内存与文件恢复入口语义一致", check_h96),
 ]
 
 

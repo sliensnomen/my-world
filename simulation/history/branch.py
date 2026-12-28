@@ -16,13 +16,13 @@ class Branch:
                  origin="root", reason="", assessment_state="unassessed",
                  fork_point_record=None, fork_checkpoint_id=None,
                  fork_checkpoint_document=None, read_only=False, validation_scope="full-rules",
-                 assessment_record=None):
-        self.history_id = history_id
-        self.parent_history_id = parent_history_id
+                 assessment_record=None, required_rule_versions=None, recovery_checkpoint_digest=None):
+        self._history_id = history_id
+        self._parent_history_id = parent_history_id
         self.runtime = runtime
         self.cognition = cognition
         self.execution_rules = tuple(execution_rules)
-        self.fork_checkpoint = fork_checkpoint
+        self._fork_checkpoint = fork_checkpoint
         self._fork_point_record = fork_point_record
         self._fork_checkpoint_id = fork_checkpoint_id
         self.fork_checkpoint_document = fork_checkpoint_document
@@ -35,8 +35,37 @@ class Branch:
         self._assessment_record = copy.deepcopy(assessment_record)
         self._read_only = bool(read_only)
         self.validation_scope = validation_scope
-        self.recovery_checkpoint_id = None if fork_checkpoint is None else str(fork_checkpoint.checkpoint_id)
+        self._recovery_checkpoint_id = None if fork_checkpoint is None else str(fork_checkpoint.checkpoint_id)
+        self._recovery_checkpoint_digest = recovery_checkpoint_digest
+        self._required_rule_versions = copy.deepcopy(required_rule_versions) if required_rule_versions is not None else {
+            "execution": [list(item) for item in self.rule_versions],
+            "visibility": [[rule.rule_id, rule.version] for rule in sorted(
+                cognition._rules.values(), key=lambda r: r.rule_id)],
+            "feedback": [[rule.rule_id, rule.version] for rule in sorted(
+                cognition._feedback_rules.values(), key=lambda r: r.rule_id)],
+            "policy": cognition.policy.to_dict(),
+        }
         self._execution_engine = None
+
+    @property
+    def history_id(self):
+        return self._history_id
+
+    @property
+    def parent_history_id(self):
+        return self._parent_history_id
+
+    @property
+    def fork_checkpoint(self):
+        return self._fork_checkpoint
+
+    @property
+    def recovery_checkpoint_id(self):
+        return self._recovery_checkpoint_id
+
+    @property
+    def recovery_checkpoint_digest(self):
+        return self._recovery_checkpoint_digest
 
     @property
     def lifecycle(self):
@@ -64,11 +93,11 @@ class Branch:
 
     @property
     def fork_point(self):
-        return self._fork_point_record if self.fork_checkpoint is None else self.fork_checkpoint.fork_point
+        return self._fork_point_record if self._fork_checkpoint is None else self._fork_checkpoint.fork_point
 
     @property
     def fork_checkpoint_id(self):
-        return self._fork_checkpoint_id if self.fork_checkpoint is None else str(self.fork_checkpoint.checkpoint_id)
+        return self._fork_checkpoint_id if self._fork_checkpoint is None else str(self._fork_checkpoint.checkpoint_id)
 
     @property
     def rule_versions(self):

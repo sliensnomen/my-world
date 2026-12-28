@@ -86,8 +86,8 @@ def _prefix_bounds(manager, left, right):
     candidates = [cp for cp in (left_checkpoint, right_checkpoint) if cp is not None]
     if not candidates:
         return None, ()
-    chosen = min(candidates, key=lambda cp: (cp.fork_point.event_prefix_length,
-                 cp.fork_point.event_prefix_digest, str(cp.checkpoint_id)))
+    chosen = min(candidates, key=lambda cp: (cp.fork_point.checkpoint_position,
+                 cp.fork_point.checkpoint_content_digest))
     return chosen, length
 
 

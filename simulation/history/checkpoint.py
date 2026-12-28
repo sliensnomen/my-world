@@ -143,6 +143,7 @@ class ForkPoint:
     event_prefix_digest: str
     change_prefix_digest: str
     checkpoint_content_digest: str
+    checkpoint_position: int = 0
 
     def content(self) -> dict:
         return {
@@ -156,6 +157,7 @@ class ForkPoint:
             "pending_order_digest": self.pending_order_digest,
             "event_prefix_digest": self.event_prefix_digest,
             "change_prefix_digest": self.change_prefix_digest,
+            "checkpoint_position": self.checkpoint_position,
         }
 
     def to_dict(self) -> dict:
@@ -176,11 +178,12 @@ class ForkPoint:
                 pending_order_digest=data["pending_order_digest"],
                 event_prefix_digest=data["event_prefix_digest"],
                 change_prefix_digest=data["change_prefix_digest"],
-                checkpoint_content_digest=data["checkpoint_content_digest"])
+                checkpoint_content_digest=data["checkpoint_content_digest"],
+                checkpoint_position=data.get("checkpoint_position", 0))
         except Exception as e:
             raise CheckpointMismatchError(f"ForkPoint 字段缺失或非法：{e}") from e
         for field in ("event_prefix_length", "change_prefix_length", "state_version",
-                      "cognition_consumed_count", "pending_delivery_count"):
+                      "cognition_consumed_count", "pending_delivery_count", "checkpoint_position"):
             value = getattr(point, field)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise CheckpointMismatchError(f"ForkPoint.{field} 必须是非负整数")
@@ -207,7 +210,7 @@ class Checkpoint:
 
     @classmethod
     def capture(cls, history_id, runtime: ManagedRuntime, cognition: ManagedCognitionEngine,
-                *, execution_rules=(), checkpoint_id=None) -> "Checkpoint":
+                *, execution_rules=(), checkpoint_id=None, checkpoint_position=0) -> "Checkpoint":
         history_id = as_history_id(history_id).value
         ledger = _chain_from(runtime._execution_ledger)
         changes = _chain_from(runtime._changes)
@@ -230,7 +233,8 @@ class Checkpoint:
             cognition_consumed_count=cognition.consumed_count,
             pending_delivery_count=len(material.pending_order),
             pending_order_digest=pending_digest, event_prefix_digest=ledger.digest,
-            change_prefix_digest=changes.digest, checkpoint_content_digest="")
+            change_prefix_digest=changes.digest, checkpoint_content_digest="",
+            checkpoint_position=checkpoint_position)
         result = cls(
             checkpoint_id=new_checkpoint_id() if checkpoint_id is None else checkpoint_id,
             fork_point=point, base=runtime._base, clock=runtime.clock(),

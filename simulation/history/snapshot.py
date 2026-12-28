@@ -43,13 +43,15 @@ def _validate_current_point(point: ForkPoint, runtime, cognition, execution_rule
         "pending_order_digest": content_fingerprint(canonical_json([list(item) for item in pending])),
         "event_prefix_digest": runtime._execution_ledger.digest,
         "change_prefix_digest": runtime._changes.digest,
+        "checkpoint_position": point.checkpoint_position,
     }
     expected = point.content()
     if actual != expected:
         mismatched = sorted(key for key in actual if actual[key] != expected[key])
         raise HistorySnapshotError(f"当前检查点与恢复内容不一致：{mismatched}")
     current = Checkpoint.capture(point.source_history_id, runtime, cognition,
-                                 execution_rules=execution_rules)
+                                 execution_rules=execution_rules,
+                                 checkpoint_position=point.checkpoint_position)
     if current.fork_point.checkpoint_content_digest != point.checkpoint_content_digest:
         raise HistorySnapshotError("当前检查点完整内容摘要与实际恢复内容不一致")
 
@@ -106,6 +108,30 @@ def _check_rule_compatibility(body, purpose, execution_rules, visibility_rules, 
     return full_rules
 
 
+def _reseal_cognition_document(document):
+    body = {key: value for key, value in document.items() if key != "integrity"}
+    document["integrity"] = content_fingerprint(canonical_json(body))
+    return document
+
+
+def _rule_requirements_valid(body):
+    required = body["required_rule_versions"]
+    if not isinstance(required, dict) or set(required) != {"execution", "visibility", "feedback", "policy"}:
+        raise HistorySnapshotError("required_rule_versions 字段不完整")
+    for key in ("execution", "visibility", "feedback"):
+        if (body[f"{key}_rule_versions"] != required[key] or
+                not isinstance(required[key], list)):
+            raise HistorySnapshotError("外层规则声明与原始规则需求不一致")
+        if not all(isinstance(item, list) and len(item) == 2 for item in required[key]):
+            raise HistorySnapshotError("规则版本声明格式非法")
+    cognition = body["cognition_document"]["cognition"]
+    if (sorted(cognition["registered_rules"]) != sorted(required["visibility"]) or
+            sorted(cognition["registered_feedback_rules"]) != sorted(required["feedback"])):
+        raise HistorySnapshotError("外层可见性/反馈规则声明与内嵌认知快照不一致")
+    if cognition["policy"] != required["policy"]:
+        raise HistorySnapshotError("外层认知策略与原始策略需求不一致")
+
+
 def _validate_assessment(body):
     state = body["assessment_state"]
     record = body["assessment_record"]
@@ -135,7 +161,12 @@ class HistorySnapshot:
     def capture(cls, branch: Branch, *, audit_records=()) -> "HistorySnapshot":
         current = Checkpoint.capture(branch.history_id, branch.runtime, branch.cognition,
                                      execution_rules=branch.execution_rules)
+        required = branch._required_rule_versions
         cognition = CognitionSnapshot.capture(branch.cognition).to_document()
+        cognition["cognition"]["registered_rules"] = [list(item) for item in required["visibility"]]
+        cognition["cognition"]["registered_feedback_rules"] = [list(item) for item in required["feedback"]]
+        cognition["cognition"]["policy"] = required["policy"]
+        _reseal_cognition_document(cognition)
         fork_document = branch.fork_checkpoint_document
         if branch.fork_checkpoint is not None:
             fork_runtime, fork_cognition = branch.fork_checkpoint.restore()
@@ -151,9 +182,12 @@ class HistorySnapshot:
             "author_locked": branch.author_locked, "origin": branch.origin,
             "reason": branch.reason, "assessment_state": branch.assessment_state,
             "assessment_record": branch.assessment_record,
-            "execution_rule_versions": list(branch.rule_versions),
-            "visibility_rule_versions": _rules_signature(branch.cognition._rules.values()),
-            "feedback_rule_versions": _rules_signature(branch.cognition._feedback_rules.values()),
+            "execution_rule_versions": [list(item) for item in required["execution"]],
+            "visibility_rule_versions": [list(item) for item in required["visibility"]],
+            "feedback_rule_versions": [list(item) for item in required["feedback"]],
+            "required_rule_versions": required,
+            "read_only": branch.read_only,
+            "validation_scope": branch.validation_scope,
             "cognition_document": cognition,
             "current_point": current.fork_point.to_dict(),
             "audit": [record.to_dict() for record in audit_records],
@@ -180,8 +214,8 @@ class HistorySnapshot:
         required = {"kind", "format_version", "history_id", "parent_history_id", "fork_point", "fork_checkpoint_id",
                     "fork_checkpoint_document", "recovery_checkpoint_id", "lifecycle", "designation", "author_locked",
                     "origin", "reason", "assessment_state", "assessment_record", "execution_rule_versions",
-                    "visibility_rule_versions", "feedback_rule_versions", "cognition_document",
-                    "current_point", "audit"}
+                    "visibility_rule_versions", "feedback_rule_versions", "required_rule_versions", "read_only",
+                    "validation_scope", "cognition_document", "current_point", "audit"}
         if set(body) != required:
             raise HistorySnapshotError(f"历史快照字段不符：缺 {sorted(required - set(body))}，"
                                        f"多 {sorted(set(body) - required)}")
@@ -202,6 +236,9 @@ class HistorySnapshot:
             CognitionSnapshot.from_document(body["cognition_document"])
             AuditLog.from_list(body["audit"])
             _validate_assessment(body)
+            if not isinstance(body["read_only"], bool) or body["validation_scope"] not in ("full-rules", "partial-rules"):
+                raise HistorySnapshotError("验证范围字段非法")
+            _rule_requirements_valid(body)
         except Exception as e:
             raise HistorySnapshotError(f"历史快照结构校验失败：{e}") from e
         return cls(text, document["integrity"])
@@ -211,6 +248,7 @@ class HistorySnapshot:
         body = self.body
         try:
             _validate_assessment(body)
+            _rule_requirements_valid(body)
             full_rules = _check_rule_compatibility(body, purpose, execution_rules,
                                                    visibility_rules, feedback_rules, policy)
             history_id = as_history_id(body["history_id"])
@@ -258,8 +296,11 @@ class HistorySnapshot:
                 fork_point_record=fork_point, fork_checkpoint_id=body["fork_checkpoint_id"],
                 fork_checkpoint_document=body["fork_checkpoint_document"],
                 read_only=(purpose == "read_only"),
-                validation_scope=("full-rules" if full_rules else "partial-rules"))
-            branch.recovery_checkpoint_id = str(current.checkpoint_id)
+                validation_scope=("full-rules" if full_rules else "partial-rules"),
+                required_rule_versions=body["required_rule_versions"],
+                recovery_checkpoint_digest=current.fork_point.checkpoint_content_digest)
+            branch._recovery_checkpoint_id = str(current.checkpoint_id)
+            branch._recovery_checkpoint_digest = current.fork_point.checkpoint_content_digest
             if branch.lifecycle != "active" or branch.read_only:
                 runtime.lock_frozen()
                 cognition.lock_frozen()
