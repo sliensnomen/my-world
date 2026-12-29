@@ -731,6 +731,56 @@ def check_experiment_k():
             f"字段 pr03_parity PR03 与 PR06 对具体世界合法性不同：{expected} vs {matches}"
 
 
+def check_d26():
+    from simulation.dependency import EvidenceMerger, ValueState as VS
+    ctx = base_experiment_context()
+    assert isinstance(ctx.merger, EvidenceMerger), "字段 merger 上下文未暴露统一证据合并器"
+    calls = []
+    original = ctx.merger.merge
+    def traced(spec, assignment=None):
+        calls.append(spec.address)
+        return original(spec, assignment)
+    ctx.merger.merge = traced
+    n0 = len(calls)
+    ctx.resolve(CUST)
+    assert len(calls) > n0, "字段 unified_merge 单属性解析绕过合并层"
+    n1 = len(calls)
+    event = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    assert len(calls) > n1, "字段 unified_merge 事件合法性绕过合并层"
+    n2 = len(calls)
+    ctx.evaluate_observation(visibility_rule(), CustodyTransferRule(), proposal(), ("zhao",),
+                             event_dependency=custody_dep())
+    assert len(calls) > n2, "字段 unified_merge 观察分析绕过合并层"
+    n3 = len(calls)
+    full = {CUST: "li", WL: "dock", ZL: "dock", UL: "dock"}
+    matched = next(record for record in event.records if ctx.matches(record, full))
+    assert matched is not None and len(calls) > n3 and CUST in calls, \
+        "字段 unified_merge 相容世界匹配绕过合并层"
+    negative_ctx = AnalysisContext("negative-merge", runtime=micro_runtime())
+    negative_ctx.add_variable(CUST, Domain.enumeration(("li", "zhang")), negative_values=("zhang",))
+    merged = negative_ctx.merger.merge(negative_ctx._specs[CUST], assignment={CUST: "zhang"})
+    assert merged.evidence_status is Status.BOTH and merged.value is None, \
+        "字段 evidence_merge 候选赋值与明确否定冲突时未产生 Both"
+    hard_ctx = AnalysisContext("hard-merge", runtime=micro_runtime())
+    hard_address = AttributeAddress("lamp", "location")
+    hard_ctx.add_variable(hard_address, Domain.enumeration(("dock", "warehouse")), base_value="dock")
+    hard_merged = hard_ctx.merger.merge(hard_ctx._specs[hard_address], assignment={hard_address: "warehouse"})
+    assert hard_merged.evidence_status is Status.BOTH and hard_merged.value is None, \
+        "字段 evidence_merge 候选赋值直接覆盖了硬证据"
+    from simulation.dependency.context import _ContextWorld
+    hard_world = _ContextWorld(hard_ctx, {hard_address: "warehouse"}, [])
+    assert hard_world.effective("location", "lamp").base_status is Status.BOTH, \
+        "字段 unified_merge 事件 world 未使用统一合并结果"
+
+    base = base_experiment_context()
+    base.add_variable(CUST, Domain.enumeration(("li", "zhang")), negative_values=("zhang",))
+    result = base.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    compatible = {CUST: "li", WL: "dock", ZL: "dock", UL: "dock"}
+    assert any(base.matches(r, compatible) for r in result.records), "字段 merge_match 正向相容世界未匹配"
+    bad = {CUST: "zhang", WL: "dock", ZL: "dock", UL: "dock"}
+    assert not any(base.matches(r, bad) for r in result.records), "字段 merge_match 违反明确否定的世界仍匹配"
+
+
 CHECKS = [
     ("D01 属性地址稳定与阶段来源区分", check_d01),
     ("D02 属性身份与变量值及历史身份区分", check_d02),
@@ -768,6 +818,7 @@ CHECKS = [
     ("实验 I 假设范围与非平凡约束覆盖", check_experiment_i),
     ("实验 J 来源阶段与规则身份和自循环", check_experiment_j),
     ("实验 K PR03 权威验证与四值优先级一致", check_experiment_k),
+    ("D26 统一证据合并层驱动事件观察与匹配", check_d26),
 ]
 
 
