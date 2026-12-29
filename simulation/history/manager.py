@@ -194,7 +194,10 @@ class HistoryManager:
         self._branches[str(identity)] = child
         self._lineage_connected[str(identity)] = True
         self._checkpoint_positions[str(identity)] = 0
-        self._relink_all()
+        if parent.lifecycle == "active":
+            self._relink_after_fork(child)
+        else:
+            self._relink_all()
         self._audit.record("fork", parent.history_id, reason=reason,
                            details={"child": str(identity), "checkpoint_id": str(checkpoint.checkpoint_id)})
         return child
@@ -378,6 +381,25 @@ class HistoryManager:
         for branch in self._branches.values():
             self._lineage_connected[str(branch.history_id)] = (
                 branch.parent_history_id is not None and self._parent_link_valid(branch))
+
+    def _relink_after_fork(self, child: Branch) -> None:
+        """活跃父历史普通分叉的增量重连；复用分叉前段对新关系的完整核验，仅轻量扫描父名。
+
+        新增兄弟不改变既有父内容、检查点前缀或兄弟自身材料，因此仍处连接状态且父名
+        不是本次新身份的既有关系保持有效；未连接关系或父名恰好等于本次新身份的关系
+        重新经 `_parent_link_valid` 核验。`parent_present` 查询时仍实时复核内容。
+        """
+        child_key = str(child.history_id)
+        self._lineage_connected[child_key] = True
+        present = set(self._branches)
+        for key, branch in self._branches.items():
+            if key == child_key:
+                continue
+            parent_id = branch.parent_history_id
+            if parent_id is None or parent_id not in present:
+                self._lineage_connected[key] = False
+            elif parent_id == child_key or not self._lineage_connected.get(key, False):
+                self._lineage_connected[key] = self._parent_link_valid(branch)
 
     def restore_snapshot_dict(self, document, *, purpose="run", execution_rules=(),
                               visibility_rules=None, feedback_rules=None, policy=None,
