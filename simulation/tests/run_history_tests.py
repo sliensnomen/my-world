@@ -3006,10 +3006,39 @@ CHECKS = [
 ]
 
 
+def _case_id_of_name(name: str) -> str:
+    import re as _re
+    m = _re.match(r"^(H\d+|实验 [A-Z])(?:\s|$)", name)
+    return m.group(1) if m else name
+
+
 def main() -> int:
-    failed = 0
     only = os.environ.get("HISTORY_FILTER")
-    selected = [item for item in CHECKS if only in item[0]] if only else CHECKS
+    exact_id = os.environ.get("HISTORY_CASE_ID")
+    active_filters = [k for k, v in (("HISTORY_FILTER", only), ("HISTORY_CASE_ID", exact_id)) if v]
+    if os.environ.get("GITHUB_ACTIONS") == "true" and active_filters:
+        print(f"字段 ci_filter_forbidden CI 环境禁止筛选变量缩小回归：{active_filters}")
+        return 1
+    if only and exact_id:
+        print("字段 ambiguous_filter 不能同时设置 HISTORY_FILTER 与 HISTORY_CASE_ID")
+        return 1
+    if exact_id:
+        selected = [item for item in CHECKS if _case_id_of_name(item[0]) == exact_id or item[0] == exact_id]
+        if not selected:
+            print(f"字段 case_zero_match HISTORY_CASE_ID={exact_id!r} 零匹配：未命中任何用例")
+            return 1
+        if len(selected) > 1:
+            print(f"字段 case_ambiguous HISTORY_CASE_ID={exact_id!r} 命中多项用例：{[n for n, _ in selected]}")
+            return 1
+        print(f"定向实际命中用例: {[n for n, _ in selected]}")
+    elif only:
+        selected = [item for item in CHECKS if only in item[0]]
+        if not selected:
+            print(f"字段 filter_zero_match HISTORY_FILTER={only!r} 零匹配：未命中任何用例")
+            return 1
+    else:
+        selected = CHECKS
+    failed = 0
     for name, fn in selected:
         try:
             fn()

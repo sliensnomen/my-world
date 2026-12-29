@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""tools/check.py 分级测试入口与原生筛选守卫测试（不引 pytest）。"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+import yaml  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("check_tiers", ROOT / "tools" / "check.py")
+tc = importlib.util.module_from_spec(spec)
+sys.modules["check_tiers"] = tc
+spec.loader.exec_module(tc)
+
+
+def _base_child_env(**overrides):
+    env = dict(os.environ)
+    for key in tc.STRIP_ENV_FOR_REGRESSION + ("GITHUB_ACTIONS",):
+        env.pop(key, None)
+    env.update(overrides)
+    return env
+
+
+def _run_native(script, extra_env):
+    env = _base_child_env(**extra_env)
+    proc = subprocess.run([sys.executable, script], cwd=str(ROOT), env=env,
+                          capture_output=True, text=True, timeout=60)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _make_fake_repo(tmp: Path) -> Path:
+    root = tmp / "repo"
+    for script in tc.FULL_SCRIPTS:
+        path = root / script
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# stub\n", encoding="utf-8")
+    canon_scripts = [s for s in tc.FULL_SCRIPTS if s != "classlint/tests/run_tests.py"]
+    class_scripts = ["classlint/tests/run_tests.py"]
+    (root / ".github/workflows").mkdir(parents=True, exist_ok=True)
+    workflow = {"jobs": {
+        "canonlint": {"steps": [{"run": f"python3 {s}"} for s in canon_scripts]},
+        "classlint": {"steps": [{"run": f"python3 {s}"} for s in class_scripts]},
+    }}
+    (root / ".github/workflows/canonlint.yml").write_text(yaml.safe_dump(workflow), encoding="utf-8")
+    lines = [
+        "# Contributing stub", "",
+        "| `canonlint (3.12)` / `canonlint (3.14)` | " + " → ".join(f"`{s}`" for s in canon_scripts) + " |",
+        "| `classlint (3.12)` / `classlint (3.14)` | " + " → ".join(f"`{s}`" for s in class_scripts) + " |",
+        "", "## 4. 验证命令", "", "```bash",
+        *[f"python3 {s}" for s in tc.FULL_SCRIPTS],
+        "```", "",
+    ]
+    (root / "CONTRIBUTING.md").write_text("\n".join(lines), encoding="utf-8")
+    return root
+
+
+def check_t09_exact_case_unit():
+    names = ["H7 alpha", "H70 beta", "H71 gamma", "H07 zero", "实验 A 示例"]
+    assert tc.match_exact_cases(names, "H7") == ["H7 alpha"], "字段 t09_exact_h7 H7 误命中 H70"
+    assert tc.match_exact_cases(names, "H70") == ["H70 beta"]
+    assert tc.match_exact_cases(names, "H71") == ["H71 gamma"]
+    assert tc.match_exact_cases(names, "H9") == [], "字段 t09_exact_zero 不存在编号未返回空集"
+    assert tc.case_id_of("实验 A 示例") == "实验 A"
+
+    for bad_call in (
+            lambda: tc.build_plan("case", suite="unknown", case_id="H71"),
+            lambda: tc.build_plan("module", suite="unknown"),
+            lambda: tc.build_plan("case", suite="history", case_id=""),
+            lambda: tc.build_plan("fast", suite="history")):
+        try:
+            bad_call()
+        except tc.PlanError:
+            pass
+        else:
+            raise AssertionError("字段 t09_bad_plan 未知套件或不支持参数未抛 PlanError")
+    with contextlib.redirect_stderr(io.StringIO()):
+        unknown_rc = tc.main(["case", "unknown", "H71"])
+        try:
+            tc.main(["fast", "--unsupported-option"])
+        except SystemExit as e:
+            option_code = e.code
+        else:
+            option_code = 0
+    assert unknown_rc != 0, "字段 t09_cli_unknown_suite 未知套件退出码非零失败"
+    assert option_code != 0, "字段 t09_cli_bad_option 不支持选项未非零退出"
+
+
+def check_t09_case_guards_fake_runner():
+    for label, stdout, rc, expected_field in (
+            ("zero", "0 项检查 | 全部通过\n", 0, "case_zero_match"),
+            ("wrong-id", "PASS H70 十项\n\n1 项检查 | 全部通过\n", 0, "case_id_mismatch"),
+            ("extra-case", "PASS H71 目标\nPASS H70 邻近\n2 项检查 | 全部通过\n", 0, "case_scope_leak"),
+            ("subprocess-fail", "FAIL H71 目标: boom\n\n1 项检查 | 1 项失败\n", 1, "subprocess_failed")):
+        rec = tc.evaluate_suite_result("simulation/tests/run_history_tests.py", rc=rc,
+                                       stdout=stdout, stderr="", seconds=0.01,
+                                       mode="case", case_id="H71")
+        fields = {p["field"] for p in rec["problems"]}
+        assert expected_field in fields, f"字段 t09_fake_case_{label} 未命中 {expected_field}：{rec['problems']}"
+
+    def fake_runner_ok(cmd, **kwargs):
+        script = cmd[1]
+        return SimpleNamespace(returncode=0, stderr="",
+                               stdout="PASS H71 百事件百分支结构共享不变量\n\n1 项检查 | 全部通过\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        # 残留 HISTORY_FILTER=H70 与 HISTORY_CASE_ID 环境不得影响定向 H71
+        report = tc.execute_plan(tc.build_plan("case", "history", "H71"), out_dir=tmp,
+                                 runner=fake_runner_ok,
+                                 base_env={"HISTORY_FILTER": "H70", "HISTORY_CASE_ID": "H70"})
+        assert report["exit_code"] == 0 and report["case_names"] == ["H71 百事件百分支结构共享不变量"], \
+            f"字段 t09_case_env_clean 定向环境残留未被清除：{report}"
+
+
+def check_t09_native_filter_guards():
+    rc, out, _ = _run_native("simulation/tests/run_history_tests.py", {"HISTORY_FILTER": "NO-SUCH-XYZ"})
+    assert rc != 0 and "零匹配" in out and "全部通过" not in out, \
+        f"字段 t09_native_zero_filter 原生子串零匹配仍报全绿：rc={rc} out={out}"
+
+    rc, out, _ = _run_native("simulation/tests/run_history_tests.py", {"HISTORY_CASE_ID": "H7"})
+    assert rc != 0 and "零匹配" in out, "字段 t09_native_exact_h7 原生精确 H7 未零匹配失败"
+
+    rc, out, _ = _run_native("simulation/tests/run_history_tests.py",
+                             {"HISTORY_FILTER": "H71", "HISTORY_CASE_ID": "H71"})
+    assert rc != 0 and "不能同时设置" in out, "字段 t09_native_ambiguous_env 两个筛选变量同时设置未拒绝"
+
+    dup_code = (
+        "import os, sys\n"
+        "sys.path.insert(0, 'simulation/tests')\n"
+        "import run_history_tests as h\n"
+        "h.CHECKS.append(('H71 重复编号测试副本', h.check_h108))\n"
+        "os.environ['HISTORY_CASE_ID'] = 'H71'\n"
+        "sys.exit(h.main())\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", dup_code], cwd=str(ROOT), env=_base_child_env(),
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode != 0 and "命中多项" in proc.stdout, \
+        f"字段 t09_native_duplicate_id 重复编号未判歧义失败：rc={proc.returncode} out={proc.stdout}"
+
+    rc, out, _ = _run_native("simulation/tests/run_history_tests.py",
+                             {"GITHUB_ACTIONS": "true", "HISTORY_FILTER": "H71"})
+    assert rc != 0 and "CI" in out and "筛选" in out and "PASS H71" not in out, \
+        f"字段 t09_ci_filter_forbidden CI 环境 HISTORY_FILTER 未拒绝：rc={rc} out={out}"
+
+    rc, out, _ = _run_native("simulation/tests/run_dependency_tests.py",
+                             {"GITHUB_ACTIONS": "true", "DEPENDENCY_CASE_ID": "D26"})
+    assert rc != 0 and "ci_filter_forbidden" in out and "PASS D26" not in out, \
+        "字段 t09_ci_dependency_filter CI 环境 DEPENDENCY_CASE_ID 未拒绝"
+
+    rc, out, _ = _run_native("simulation/tests/run_dependency_tests.py", {"DEPENDENCY_FILTER": "NO-SUCH-XYZ"})
+    assert rc != 0 and "零匹配" in out, "字段 t09_dep_zero_filter 依赖套件原生零匹配未失败"
+
+
+def check_t09_real_case_subprocess():
+    with tempfile.TemporaryDirectory() as tmp:
+        rc = tc.main(["case", "history", "H70", "--out-dir", tmp])
+        assert rc == 0, f"字段 t09_real_h70 case H70 应成功退出：rc={rc}"
+        report = json.loads(next(Path(tmp).glob("run-*/report.json")).read_text(encoding="utf-8"))
+        assert report["executed_scripts"] == ["simulation/tests/run_history_tests.py"] and \
+            len(report["case_names"]) == 1 and report["case_names"][0].startswith("H70 "), \
+            f"字段 t09_real_h70_scope H70 实际执行范围错误：{report['case_names']}"
+
+        rc_bad = tc.main(["case", "history", "H7", "--out-dir", tmp])
+        assert rc_bad != 0, "字段 t09_real_h7_zero case H7 应非零退出（不能跑 H70–H79）"
+        reports = sorted(Path(tmp).glob("run-*/report.json"))
+        bad_report = json.loads(reports[-1].read_text(encoding="utf-8"))
+        assert bad_report["case_names"] == [] and bad_report["exit_code"] != 0 and \
+            "case_zero_match" in json.dumps(bad_report["problems"], ensure_ascii=False), \
+            f"字段 t09_real_h7_no_h70 H7 不得命中 H70：{bad_report}"
+
+
+def check_t10_manifest_synthetic_repo():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _make_fake_repo(Path(tmp))
+        ok_errors = tc.validate_manifest(root)
+        assert ok_errors == [], f"字段 fixture 合成清单本应收尾一致：{ok_errors}"
+
+        omitted_full = [s for s in tc.FULL_SCRIPTS if s != "tests/test_store.py"]
+        errs = tc.validate_manifest(root, full_scripts=omitted_full)
+        assert any("manifest_full_vs_ci" in e and "tests/test_store.py" in e for e in errs), \
+            f"字段 t10_missing_suite L3 故意漏一套未被清单守卫指出：{errs}"
+
+        omitted_fast = [s for s in tc.FAST_SCRIPTS if s != "simulation/tests/run_history_tests.py"]
+        errs = tc.validate_manifest(root, fast_scripts=omitted_fast)
+        assert any("manifest_fast_vs_disk_sim" in e and "run_history_tests.py" in e for e in errs), \
+            f"字段 t10_missing_sim_fast L2 故意漏仿真套件未指出：{errs}"
+
+        # 从 CI 工作流里删掉一条仿真脚本：磁盘入口仍在，三方核对必须报错
+        wf_path = root / ".github/workflows/canonlint.yml"
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        wf["jobs"]["canonlint"]["steps"] = [
+            step for step in wf["jobs"]["canonlint"]["steps"]
+            if "simulation/tests/run_cognition_tests.py" not in step["run"]]
+        wf_path.write_text(yaml.safe_dump(wf), encoding="utf-8")
+        errs = tc.validate_manifest(root)
+        assert errs and any("simulation/tests/run_cognition_tests.py" in e for e in errs), \
+            f"字段 t10_disk_ci_crosscheck CI 漏跑仿真入口未报具体脚本：{errs}"
+
+        # CONTRIBUTING 本地命令块漏一条脚本
+        root2 = _make_fake_repo(Path(tmp) / "second")
+        text = (root2 / "CONTRIBUTING.md").read_text(encoding="utf-8").replace(
+            "python3 tests/test_schema.py\n", "")
+        (root2 / "CONTRIBUTING.md").write_text(text, encoding="utf-8")
+        errs = tc.validate_manifest(root2)
+        assert any("manifest_local_block_vs_full" in e and "tests/test_schema.py" in e for e in errs), \
+            f"字段 t10_local_block_guard 本地命令块漏脚本未报错：{errs}"
+
+
+def _synthetic_full_report():
+    scripts = [{"script": s, "rc": 0, "problems": []} for s in tc.FULL_SCRIPTS]
+    return {
+        "mode": "full", "coverage": "full-regression", "executed_scripts": list(tc.FULL_SCRIPTS),
+        "scripts": scripts, "replaced": [], "skipped": [], "exit_code": 0,
+    }
+
+
+def check_t10_report_and_subprocess_guards():
+    assert tc.full_report_errors(_synthetic_full_report()) == []
+
+    fast_like = _synthetic_full_report()
+    fast_like["mode"] = "fast"
+    fast_like["coverage"] = "fast-pr01-pr06"
+    errs = tc.full_report_errors(fast_like)
+    assert any("report_mode_not_full" in e for e in errs), f"字段 t10_fast_in_full 快速报告混入完整模式未抓住：{errs}"
+
+    missing_one = _synthetic_full_report()
+    missing_one["executed_scripts"].remove("tests/test_serve.py")
+    errs = tc.full_report_errors(missing_one)
+    assert any("report_missing_suites" in e and "tests/test_serve.py" in e for e in errs), \
+        f"字段 t10_report_missing 漏一套未报具体脚本：{errs}"
+
+    replaced = _synthetic_full_report()
+    replaced["replaced"] = ["H71-small"]
+    errs = tc.full_report_errors(replaced)
+    assert any("report_substitution_or_skip" in e for e in errs), "字段 t10_report_replaced 替代项混入完整报告未抓住"
+
+    # 子进程失败通过真实调度路径传播为非零退出，首轮原始输出保留且不被后续运行覆盖
+    calls = []
+    seen_envs = []
+    fail_first = {"flag": True}
+
+    def fake_runner(cmd, **kwargs):
+        calls.append(cmd[1])
+        seen_envs.append(dict(kwargs["env"]))
+        if fail_first["flag"] and cmd[1] == "simulation/tests/run_cognition_tests.py":
+            fail_first["flag"] = False
+            return SimpleNamespace(returncode=1, stdout="FAIL X: original-failure-marker\n", stderr="trace")
+        return SimpleNamespace(returncode=0, stdout="PASS Y\n\n1 项检查 | 全部通过\n", stderr="")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r1 = tc.execute_plan(tc.build_plan("full"), out_dir=tmp, runner=fake_runner, manifest_errors=[],
+                             base_env={"HISTORY_FILTER": "H71", "CANONLINT_ALLOW_SKIP": "1"})
+        assert r1["exit_code"] == 1 and full_failed_by_field(r1, "subprocess_failed"), \
+            f"字段 t10_subprocess_rc 子进程失败未传至总退出码：{r1['problems']}"
+        assert any("report_failed_script" in e for e in tc.full_report_errors(r1)), \
+            "字段 t10_subprocess_report_guard full_report_errors 未指出失败脚本"
+        assert all("HISTORY_FILTER" not in env and "CANONLINT_ALLOW_SKIP" not in env for env in seen_envs), \
+            "字段 t10_full_env_clean 完整回归子进程继承了外部筛选或跳过环境"
+        first_fail_log = next(Path(r1["run_dir"]).glob("*run_cognition_tests.py.log")).read_text(encoding="utf-8")
+        assert "original-failure-marker" in first_fail_log
+
+        r2 = tc.execute_plan(tc.build_plan("full"), out_dir=tmp, runner=fake_runner, manifest_errors=[])
+        assert r2["exit_code"] == 0 and tc.full_report_errors(r2) == [], \
+            f"字段 fixture 第二次干净运行应全绿：{r2['problems']}"
+        assert Path(r1["run_dir"]) != Path(r2["run_dir"])
+        still = next(Path(r1["run_dir"]).glob("*run_cognition_tests.py.log")).read_text(encoding="utf-8")
+        assert still == first_fail_log, "字段 t10_first_output_preserved 第二次运行覆盖了首轮失败原始日志"
+
+
+def full_failed_by_field(report, field):
+    return any(field in item for item in report["problems"])
+
+
+def check_t10_l3_l2_env_and_script_lists():
+    seen_envs = []
+
+    def fake_runner(cmd, **kwargs):
+        seen_envs.append(dict(kwargs["env"]))
+        return SimpleNamespace(returncode=0, stdout="PASS Z\n\n1 项检查 | 全部通过\n", stderr="")
+
+    dirty_env = {"HISTORY_FILTER": "H71", "DEPENDENCY_FILTER": "D26", "HISTORY_CASE_ID": "H70",
+                 "DEPENDENCY_CASE_ID": "D20", "CANONLINT_ALLOW_SKIP": "1", "H71_SMALL": "1",
+                 "HISTORY_QUICK": "1"}
+    with tempfile.TemporaryDirectory() as tmp:
+        seen_envs.clear()
+        full_rep = tc.execute_plan(tc.build_plan("full"), out_dir=tmp, runner=fake_runner,
+                                   manifest_errors=[], base_env=dirty_env)
+        assert full_rep["exit_code"] == 0 and full_rep["executed_scripts"] == list(tc.FULL_SCRIPTS), \
+            f"字段 t10_l3_script_list L3 脚本清单不符：{full_rep}"
+        for env in seen_envs:
+            assert not any(k in env for k in tc.STRIP_ENV_FOR_REGRESSION), \
+                f"字段 t10_l3_env_clean L3 子进程继承了筛选或跳过变量：{env.keys()}"
+
+        seen_envs.clear()
+        fast_rep = tc.execute_plan(tc.build_plan("fast"), out_dir=tmp, runner=fake_runner,
+                                   manifest_errors=[], base_env=dirty_env)
+        assert fast_rep["exit_code"] == 0 and fast_rep["executed_scripts"] == list(tc.FAST_SCRIPTS) and \
+            fast_rep["h71_scale"] == "full-100x100" and fast_rep["coverage"] != "full-regression", \
+            f"字段 t10_l2_scale L2 未按完整 H71 规模与快速覆盖标记执行：{fast_rep}"
+
+
+CHECKS = [
+    ("T09 精确编号匹配与非法参数拒绝", check_t09_exact_case_unit),
+    ("T09 定向调度防串号与防环境残留", check_t09_case_guards_fake_runner),
+    ("T09 原生脚本零匹配歧义与 CI 禁筛选守卫", check_t09_native_filter_guards),
+    ("T09 真实子进程 case H70 成功与 H7 零匹配", check_t09_real_case_subprocess),
+    ("T10 清单三方核对与故意漏套报错", check_t10_manifest_synthetic_repo),
+    ("T10 快速混入完整与子进程失败及首轮日志保留", check_t10_report_and_subprocess_guards),
+    ("T10 L3 L2 环境清洗与完整 H71 标记", check_t10_l3_l2_env_and_script_lists),
+]
+
+
+def main() -> int:
+    failed = 0
+    for name, fn in CHECKS:
+        try:
+            fn()
+        except AssertionError as e:
+            print(f"FAIL {name}: {e}")
+            failed += 1
+        except Exception as e:  # noqa: BLE001
+            print(f"FAIL {name}: {type(e).__name__}: {e}")
+            failed += 1
+        else:
+            print(f"PASS {name}")
+    total = len(CHECKS)
+    print(f"\n{total} 项检查 | {failed} 项失败" if failed else f"\n{total} 项检查 | 全部通过")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
