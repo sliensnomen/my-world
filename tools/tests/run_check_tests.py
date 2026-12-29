@@ -559,10 +559,20 @@ def _p2_must_fail_cases():
 
 
 def _p2_guard_self_case():
-    self_opt = subprocess.run([sys.executable, "-O", "tools/tests/run_check_tests.py"], cwd=str(ROOT),
-                              env=_base_child_env(), capture_output=True, text=True, timeout=90)
-    assert self_opt.returncode != 0 and "字段 assertions_disabled_guard_self" in self_opt.stdout, \
-        f"字段 p2_guard_script_O 守卫测试自身在 -O 下未拒绝：rc={self_opt.returncode}"
+    # 隔离 CHECKS 为单个轻量项：守卫缺失时 -O 会在 0.1s 内打印假 PASS 并退出 0，绝不递归启动子进程
+    code = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('guard_self_probe', 'tools/tests/run_check_tests.py')\n"
+        "mod = importlib.util.module_from_spec(spec); sys.modules['guard_self_probe'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "mod.CHECKS[:] = [('dummy 空断言检查', lambda: None)]\n"
+        "sys.exit(mod.main())\n"
+    )
+    self_opt = subprocess.run([sys.executable, "-O", "-B", "-c", code], cwd=str(ROOT),
+                              env=_base_child_env(), capture_output=True, text=True, timeout=20)
+    assert self_opt.returncode != 0 and "字段 assertions_disabled_guard_self" in self_opt.stdout and \
+        "PASS dummy" not in self_opt.stdout, \
+        f"字段 p2_guard_script_O 守卫测试自身在 -O 下未拒绝：rc={self_opt.returncode} out={self_opt.stdout}"
 
 
 def _p2_scheduler_main_case():
