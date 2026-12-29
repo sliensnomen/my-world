@@ -162,9 +162,10 @@ def check_t09_native_filter_guards():
 
 def check_t09_real_case_subprocess():
     with tempfile.TemporaryDirectory() as tmp:
-        rc = tc.main(["case", "history", "H70", "--out-dir", tmp])
-        assert rc == 0, f"字段 t09_real_h70 case H70 应成功退出：rc={rc}"
-        report = json.loads(next(Path(tmp).glob("run-*/report.json")).read_text(encoding="utf-8"))
+        # 模拟在 GITHUB_ACTIONS=true 的父环境下显式调用 L0 case：应运行目标单项而非被禁筛选误拦
+        report = tc.execute_plan(tc.build_plan("case", "history", "H70"), out_dir=tmp,
+                                 base_env=dict(os.environ, GITHUB_ACTIONS="true", HISTORY_FILTER="H71"))
+        assert report["exit_code"] == 0, f"字段 t09_real_h70 case H70 应成功退出：{report['problems']}"
         assert report["executed_scripts"] == ["simulation/tests/run_history_tests.py"] and \
             len(report["case_names"]) == 1 and report["case_names"][0].startswith("H70 "), \
             f"字段 t09_real_h70_scope H70 实际执行范围错误：{report['case_names']}"

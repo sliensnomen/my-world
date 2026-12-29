@@ -148,6 +148,9 @@ def clean_child_env(mode: str, *, base_env=None, extra=None) -> dict:
     env = dict(os.environ if base_env is None else base_env)
     for key in STRIP_ENV_FOR_REGRESSION if mode in ("fast", "full", "module") else FILTER_ENV_KEYS:
         env.pop(key, None)
+    if mode == "case":
+        # L0 case 是显式只跑一项的开发工具，不应继承 CI 完整回归标记触发原生的 CI 禁筛选守卫
+        env.pop("GITHUB_ACTIONS", None)
     if extra:
         env.update(extra)
     env["PYTHONIOENCODING"] = "utf-8"
