@@ -2373,6 +2373,516 @@ def check_h107():
                 raise AssertionError(f"字段 copy_qualification {label} 公开复制后丢失只读规则资格")
 
 
+
+def _replace_runtime_str(value, runtime_id):
+    text_rt = "" if runtime_id is None else str(runtime_id)
+    if not text_rt:
+        return value
+    if isinstance(value, str):
+        return value.replace(text_rt, "<runtime_id>")
+    if isinstance(value, dict):
+        return {k: _replace_runtime_str(v, runtime_id) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_runtime_str(v, runtime_id) for v in value]
+    return value
+
+
+def _canonicalize_tokens(value, mapping):
+    if isinstance(value, dict):
+        out = {}
+        for key in sorted(value):
+            item = value[key]
+            if key in ("checkpoint_id", "fork_checkpoint_id", "recovery_checkpoint_id") and item is not None:
+                text = str(item)
+                if text not in mapping:
+                    mapping[text] = f"ref-{len(mapping)}"
+                out[key] = mapping[text]
+            else:
+                out[key] = _canonicalize_tokens(item, mapping)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_tokens(item, mapping) for item in value]
+    if isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value):
+        if value not in mapping:
+            mapping[value] = f"ref-{len(mapping)}"
+        return mapping[value]
+    return value
+
+
+def _manager_snapshot(manager):
+    """确定性管理器状态快照：随机 checkpoint/audit/runtime ID 与含 runtime_id 的摘要经保等式单射换名。"""
+    from simulation.history.comparison import objective_state_fingerprint, event_chain_fingerprint
+    for cp in manager._checkpoints.values():
+        cp.validate()
+    branches = {}
+    for key in sorted(manager._branches):
+        b = manager._branches[key]
+        events = b.runtime.execution_records()
+        try:
+            anc = list(manager.ancestors(key))
+        except ValueError as e:
+            anc = f"error:{type(e).__name__}:{e}"
+        branches[key] = {
+            "parent_history_id": b.parent_history_id,
+            "lineage_flag": bool(manager._lineage_connected.get(key, False)),
+            "parent_present": manager.parent_present(key),
+            "ancestors": anc,
+            "lifecycle": b.lifecycle, "designation": b.designation,
+            "author_locked": b.author_locked, "read_only": b.read_only,
+            "validation_scope": b.validation_scope, "rule_versions": list(b.rule_versions),
+            "fork_checkpoint_id": b.fork_checkpoint_id,
+            "recovery_checkpoint_id": b.recovery_checkpoint_id,
+            "recovery_checkpoint_digest": b.recovery_checkpoint_digest,
+            "checkpoint_position_ceiling": b.checkpoint_position_ceiling,
+            "checkpoint_origins": b.checkpoint_origins,
+            "clock": b.runtime.clock().to_dict(), "state_version": b.runtime.state_version,
+            "objective_fp": objective_state_fingerprint(b.runtime),
+            "event_chain_fp": event_chain_fingerprint(events),
+            "event_ids": [str(r.event_id) for r in events],
+            "cognition_fp": manager.cognition_fingerprint(key),
+            "messages": _replace_runtime_str([m.to_dict() for m in b.cognition.messages()], b.runtime.runtime_id),
+            "deliveries": _replace_runtime_str([d.to_dict() for d in b.cognition.deliveries()], b.runtime.runtime_id),
+            "pending_order": sorted((str(k), int(v)) for k, v in b.cognition._pending_queue.enqueue_seq_map().items()),
+        }
+    children_map = {key: sorted(str(x) for x in manager.children_of(key)) for key in branches}
+    common_ancestor_map = {}
+    common_prefix_map = {}
+    divergence_map = {}
+    keys = sorted(branches)
+    for i, left in enumerate(keys):
+        for right in keys[i + 1:]:
+            pair = f"{left}|{right}"
+            common_ancestor_map[pair] = manager.common_ancestor(left, right)
+            common_prefix_map[pair] = [str(r.event_id) for r in manager.common_prefix(left, right)]
+            div = manager.divergence_checkpoint(left, right)
+            divergence_map[pair] = None if div is None else {
+                "checkpoint_id": str(div.checkpoint_id),
+                "event_prefix_length": div.fork_point.event_prefix_length,
+                "checkpoint_position": div.fork_point.checkpoint_position}
+    audit = []
+    for record in manager.audit_records():
+        details = _replace_runtime_str(record.details, None)
+        audit.append({"seq": record.sequence, "op": record.operation, "history_id": record.history_id,
+                      "origin": record.origin, "reason": record.reason, "details": details})
+    assert len({r.audit_id for r in manager.audit_records()}) == len(audit), "审计 ID 唯一性被破坏"
+
+    cp_entries = []
+    for cp in sorted(manager._checkpoints.values(),
+                     key=lambda c: (c.fork_point.source_history_id, c.fork_point.checkpoint_position,
+                                    c.fork_point.event_prefix_length, c.fork_point.state_version,
+                                    str(c.fork_point.clock_now))):
+        cp_entries.append({"checkpoint_id": str(cp.checkpoint_id), "fork_point": cp.fork_point.to_dict(),
+                           "required_rule_versions": cp.required_rule_versions})
+    raw = {"branches": branches, "children_of": children_map, "common_ancestor": common_ancestor_map,
+           "common_prefix": common_prefix_map, "divergence": divergence_map,
+           "checkpoints": cp_entries, "committed": sorted(manager.committed()), "audit": audit}
+    tokenized = _canonicalize_tokens(raw, {})
+    return json.loads(canonical_json(tokenized))
+
+
+def _first_diff(left, right, path="$"):
+    if type(left) is not type(right):
+        return path, left, right
+    if isinstance(left, dict):
+        if set(left) != set(right):
+            return f"{path}.keys", sorted(set(left) - set(right)), sorted(set(right) - set(left))
+        for key in sorted(left):
+            found = _first_diff(left[key], right[key], f"{path}[{key!r}]")
+            if found is not None:
+                return found
+        return None
+    if isinstance(left, (list, tuple)):
+        if len(left) != len(right):
+            return f"{path}.len", len(left), len(right)
+        for index, (a, b) in enumerate(zip(left, right)):
+            found = _first_diff(a, b, f"{path}[{index}]")
+            if found is not None:
+                return found
+        return None
+    return None if left == right else (path, left, right)
+
+
+def _assert_matches_reference(subject, reference, label):
+    subject_state = _manager_snapshot(subject)
+    reference._relink_all()
+    reference_state = _manager_snapshot(reference)
+    diff = _first_diff(subject_state, reference_state)
+    assert diff is None, f"{label} 字段 incremental_vs_full path={diff[0]} subject={diff[1]!r} reference={diff[2]!r}"
+
+
+def _expect_error(exc_type, fn, field):
+    try:
+        fn()
+    except exc_type:
+        return True
+    except Exception as e:  # noqa: BLE001
+        raise AssertionError(f"{field} 抛出非预期异常 {type(e).__name__}: {e}") from e
+    raise AssertionError(f"{field} 应拒绝但未抛 {exc_type.__name__}")
+
+
+def _valid_transfer(branch, event_id):
+    from simulation.execution.effective import EffectiveWorld
+    current = EffectiveWorld(branch.runtime).effective("custodian", "tongdeng").value
+    receiver = next((r for r in ("wangwu", "licheng", "zhangsan") if r != current), None)
+    result = branch.execute_event(custody_proposal(event_id, actor=current, receiver=receiver,
+                                                    at=branch.runtime.clock().now))
+    assert result.status == "Committed", f"字段 fixture 事件 {event_id} 未提交：{result.status}/{result.reasons}"
+    return result
+
+
+def check_h108():
+    for n in (1, 8, 32, 100):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager, root, _, _ = make_manager(Path(tmp), mode="research")
+            for index in range(100):
+                res = root.execute_event(custody_proposal(
+                    f"common-{index}", actor="licheng" if index % 2 == 0 else "wangwu",
+                    receiver="wangwu" if index % 2 == 0 else "licheng"))
+                assert res.status == "Committed", "字段 fixture 共同事件未提交"
+            shared_base = root.runtime._base
+            shared_tail = root.runtime._execution_ledger.tail_node
+
+            per_fork_local = []
+            original = manager._checkpoint_matches_parent
+
+            def probe(checkpoint, parent):
+                per_fork_local[-1].append(str(checkpoint.checkpoint_id))
+                return original(checkpoint, parent)
+
+            manager._checkpoint_matches_parent = probe
+            old_cp_ids = set()
+            total_checks = 0
+            total_sibling_repeats = 0
+            new_child_checks = []
+            children = []
+            for i in range(n):
+                per_fork_local.append([])
+                child = manager.fork("root", history_id=f"child-{i}")
+                children.append(child)
+                local = per_fork_local[-1]
+                total_checks += len(local)
+                total_sibling_repeats += sum(1 for cid in local if cid in old_cp_ids)
+                cp_id = str(child.fork_checkpoint.checkpoint_id)
+                new_child_checks.append(sum(1 for cid in local if cid == cp_id))
+                old_cp_ids.add(cp_id)
+            manager._checkpoint_matches_parent = original
+
+            assert total_sibling_repeats == 0, \
+                f"字段 relink_sibling_repeat n={n} 旧兄弟被重复内容核验 {total_sibling_repeats} 次"
+            assert all(count >= 1 for count in new_child_checks), \
+                f"字段 relink_new_verified n={n} 新增父子关系缺少实质核验：{new_child_checks}"
+            assert total_checks <= 2 * n, \
+                f"字段 relink_count_total n={n} 父子核验累计 {total_checks} 超过 2n={2 * n}"
+            assert all(c.runtime._base is shared_base and
+                       c.runtime._execution_ledger.tail_node is shared_tail for c in children), \
+                "字段 structural_sharing 增量分叉破坏共享前缀"
+            for i, child in enumerate(children):
+                _valid_transfer(child, f"branch-ev-{i}")
+                assert child.runtime._execution_ledger.tail_node.prev is shared_tail
+                assert manager.parent_present(str(child.history_id))
+            assert len(root.runtime.execution_records()) == 100, "字段 structural_sharing 子写入污染父历史"
+
+
+
+def _checkpoint_id_at(manager, source_history_id, position):
+    matches = [str(cp.checkpoint_id) for cp in manager._checkpoints.values()
+               if cp.fork_point.source_history_id == source_history_id and
+               cp.fork_point.checkpoint_position == position]
+    assert len(matches) == 1, f"字段 fixture 检查点位置 {position} 未唯一解析：{matches}"
+    return matches[0]
+
+
+class _TwinRun:
+    def __init__(self, tmp, *, mode="research", visibility_rules=(), empty=False):
+        if empty:
+            self.subject, self.s_root = HistoryManager(mode=mode), None
+            self.reference, self.r_root = HistoryManager(mode=mode), None
+        else:
+            self.subject, self.s_root, _, _ = make_manager(
+                Path(tmp) / "subject", mode=mode, visibility_rules=visibility_rules)
+            self.reference, self.r_root, _, _ = make_manager(
+                Path(tmp) / "reference", mode=mode, visibility_rules=visibility_rules)
+
+    def both(self, label, op):
+        s_result = op(self.subject)
+        op(self.reference)
+        _assert_matches_reference(self.subject, self.reference, label)
+        return s_result
+
+    def expect_error(self, label, exc_type, op):
+        for m in (self.subject, self.reference):
+            _expect_error(exc_type, lambda m=m: op(m), f"{label} 字段 expected_rejection")
+        _assert_matches_reference(self.subject, self.reference, label)
+
+
+def check_h109():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _TwinRun(tmp, visibility_rules=participant_rules())
+        t.both("H109-initial", lambda m: [_valid_transfer(m.get("root"), f"init-{i}") for i in range(3)])
+        t.both("H109-root-clock-6", lambda m: m.get("root").advance_clock(6))
+        t.both("H109-fork-b1", lambda m: m.fork("root", history_id="b1").history_id)
+        t.both("H109-root-ev4", lambda m: _valid_transfer(m.get("root"), "root-ev-4").event_id)
+        t.both("H109-fork-b2", lambda m: m.fork("root", history_id="b2").history_id)
+        t.both("H109-b1-ev", lambda m: _valid_transfer(m.get("b1"), "b1-own").event_id)
+
+        early_holder = []
+        t.both("H109-save-early", lambda m: early_holder.append(m.save_checkpoint("root")) or True)
+        early_cp_id = str(early_holder[0].checkpoint_id)
+        early_pos = early_holder[0].fork_point.checkpoint_position
+        early_len = early_holder[0].fork_point.event_prefix_length
+        early_clock = early_holder[0].fork_point.clock_now
+
+        def advance_root(m):
+            m.get("root").advance_clock(7)
+            _valid_transfer(m.get("root"), "root-ev-after-early")
+            message(m.get("root").cognition, "root-msg-late", "wangwu", deliver_at=9)
+            return True
+        t.both("H109-root-advance", advance_root)
+        t.both("H109-fork-from-old-cp",
+               lambda m: m.fork("root", at_checkpoint_id=_checkpoint_id_at(m, "root", early_pos), history_id="old-cp-child").history_id)
+        for m in (t.subject, t.reference):
+            child = m.get("old-cp-child")
+            point = child.fork_checkpoint.fork_point
+            assert point.checkpoint_position == early_pos and point.event_prefix_length == early_len, \
+                "字段 T02 旧检查点位置或前缀长度未精确继承"
+            assert "root-ev-after-early" not in [str(r.event_id) for r in child.runtime.execution_records()]
+            assert point.clock_now == early_clock != m.get("root").runtime.clock().now, \
+                "字段 T02 父后续时钟泄漏进旧检查点子历史"
+            assert all(msg.message_id != "root-msg-late" for msg in child.cognition.messages()), \
+                "字段 T02 父后续消息泄漏进旧检查点子历史"
+            assert m.parent_present("old-cp-child")
+        t.both("H109-after-old-fork-tip", lambda m: m.fork("root", history_id="tip-after-old").history_id)
+        t.both("H109-child-own-ev", lambda m: _valid_transfer(m.get("b2"), "b2-own-ev").event_id)
+
+
+def _three_level_documents(tmp):
+    manager, root, _, _ = make_manager(Path(tmp) / "src", mode="research")
+    _valid_transfer(root, "src-ev-1")
+    mid = manager.fork("root", history_id="mid")
+    manager.fork("mid", history_id="leaf")
+    root_doc = HistorySnapshot.capture(manager.get("root")).document()
+    mid_doc = HistorySnapshot.capture(mid).document()
+    leaf_doc = HistorySnapshot.capture(manager.get("leaf")).document()
+    return root_doc, mid_doc, leaf_doc, mid
+
+
+def check_h110():
+    with tempfile.TemporaryDirectory() as tmp:
+        root_doc, mid_doc, leaf_doc, mid_branch = _three_level_documents(tmp)
+        for order_name, order in (("child-first", (leaf_doc, mid_doc, root_doc)),
+                                  ("grandchild-first", (leaf_doc, root_doc, mid_doc)),
+                                  ("parent-first", (root_doc, mid_doc, leaf_doc))):
+            t = _TwinRun(Path(tmp) / order_name, mode="research", empty=True)
+            for step, doc in enumerate(order):
+                t.both(f"H110-import-{order_name}-{step}",
+                       lambda m, _doc=doc: m.restore_snapshot_dict(
+                           _doc, execution_rules=[CustodyTransferRule()]).history_id)
+            for m in (t.subject, t.reference):
+                assert m.parent_present("mid") and m.parent_present("leaf"), \
+                    f"字段 T03 晚到父历史未合法连接：{order_name}"
+                assert m.ancestors("leaf") == ("mid", "root"), f"字段 T03 祖先链错误：{m.ancestors('leaf')}"
+
+        src3 = HistoryManager(mode="research")
+        s3_root, _ = make_rt(Path(tmp) / "late-src")
+        src3.create_root(s3_root, history_id="brand-new", execution_rules=[CustodyTransferRule()])
+        late_child = src3.fork("brand-new", history_id="orphan")
+        orphan_doc = HistorySnapshot.capture(late_child).document()
+        t2 = _TwinRun(Path(tmp) / "fork-late-name", mode="research", empty=True)
+        t2.both("H110-t2-root", lambda m: m.restore_snapshot_dict(root_doc, execution_rules=[CustodyTransferRule()]).history_id)
+        t2.both("H110-orphan", lambda m: m.restore_snapshot_dict(orphan_doc, execution_rules=[CustodyTransferRule()]).history_id)
+        for m in (t2.subject, t2.reference):
+            assert not m.parent_present("orphan"), "字段 fixture 父名缺失时孤儿不应已连接"
+        t2.both("H110-fork-new-id", lambda m: m.fork("root", history_id="brand-new").history_id)
+        for m in (t2.subject, t2.reference):
+            assert "brand-new" in m._branches and "orphan" in m._branches
+
+        _, child_doc, _, _ = _three_level_documents(Path(tmp) / "cycle-src")
+        t3 = _TwinRun(Path(tmp) / "fork-cycle", mode="research", empty=True)
+        for m in (t3.subject, t3.reference):
+            m.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()])
+        _assert_matches_reference(t3.subject, t3.reference, "H110-pre-cycle")
+        t3.expect_error("H110-fork-cycle", HistorySnapshotError, lambda m: m.fork("mid", history_id="root"))
+        for m in (t3.subject, t3.reference):
+            assert "root" not in m._branches and not m.parent_present("mid"), \
+                "字段 T05 循环拒绝后残留新分支或错误连接"
+
+        t4 = _TwinRun(Path(tmp) / "import-cycle", mode="research", empty=True)
+        src_manager, src, _, _ = make_manager(Path(tmp) / "import-cycle-src", mode="research")
+        src_child_fork = src_manager.fork("root", history_id="src-cp-child")
+        doc_first = HistorySnapshot.capture(Branch(
+            history_id="P", parent_history_id="root", runtime=src.runtime,
+            cognition=src.cognition, execution_rules=src.execution_rules,
+            fork_checkpoint=src_child_fork.fork_checkpoint)).document()
+        doc_second = HistorySnapshot.capture(Branch(
+            history_id="root", parent_history_id="P", runtime=src.runtime,
+            cognition=src.cognition, execution_rules=src.execution_rules,
+            fork_checkpoint=src_child_fork.fork_checkpoint)).document()
+        t4.both("H110-import-P", lambda m: m.restore_snapshot_dict(doc_first, execution_rules=[CustodyTransferRule()]).history_id)
+        t4.expect_error("H110-import-cycle-reject", HistorySnapshotError,
+                        lambda m: m.restore_snapshot_dict(doc_second, execution_rules=[CustodyTransferRule()]))
+        for m in (t4.subject, t4.reference):
+            assert "root" not in m._branches and "P" in m._branches and not m.parent_present("P"), \
+                "字段 T05 导入补齐循环被拒后原谱系被污染"
+
+
+def check_h111():
+    with tempfile.TemporaryDirectory() as tmp:
+        _, child_doc = _root_and_child_documents(tmp)
+        other_files = history_files()
+        other_files["different"] = card("different")
+        other_world = make_world(Path(tmp) / "other-world", other_files)
+        other_source = create_runtime(load_world_state(other_world))
+        other_source.advance_clock(5)
+
+        t = _TwinRun(Path(tmp) / "diff-origin", mode="research", empty=True)
+        t.both("H111-create-other-root",
+               lambda m: m.create_root(other_source, history_id="root", execution_rules=[CustodyTransferRule()]).history_id)
+        t.both("H111-import-child", lambda m: m.restore_snapshot_dict(child_doc, execution_rules=[CustodyTransferRule()]).history_id)
+        for m in (t.subject, t.reference):
+            assert not m.parent_present("child") and m.ancestors("child") == () and m.children_of("root") == (), \
+                "字段 T04 同名异源父历史被错误连接"
+        t.both("H111-add-sibling", lambda m: m.fork("root", history_id="sibling").history_id)
+        t.expect_error("H111-cross-parent-cp", CheckpointMismatchError,
+                       lambda m: m.fork("sibling", at_checkpoint_id=m.get("child").fork_checkpoint_id,
+                                        history_id="cross-x"))
+        # 位置越界：kid 的检查点位置为 2，导入上限仅 1 的同名父历史时不得连接
+        src, sroot, _, _ = make_manager(Path(tmp) / "pos-src", mode="research")
+        src.save_checkpoint("root")
+        root_early_doc = HistorySnapshot.capture(sroot).document()
+        kid = src.fork("root", history_id="kid")
+        assert kid.fork_checkpoint.fork_point.checkpoint_position == 2
+        kid_doc = HistorySnapshot.capture(kid).document()
+        t3 = _TwinRun(Path(tmp) / "pos-overflow", mode="research", empty=True)
+        t3.both("H111-pos-kid-first", lambda m: m.restore_snapshot_dict(kid_doc, execution_rules=[CustodyTransferRule()]).history_id)
+        t3.both("H111-pos-root-later", lambda m: m.restore_snapshot_dict(root_early_doc, execution_rules=[CustodyTransferRule()]).history_id)
+        for m in (t3.subject, t3.reference):
+            assert not m.parent_present("kid") and m.get("root").checkpoint_position_ceiling == 1, \
+                "字段 T04 超出父位置上限的检查点被误连"
+
+        # 认知与消息材料冲突：A 根发消息后分叉子，B 根同位置检查点内容不同
+        ma, ra, _, _ = make_manager(Path(tmp) / "msg-a", mode="research")
+        message(ra.cognition, "only-in-a", "wangwu", deliver_at=9)
+        ka = ma.fork("root", history_id="ka")
+        ka_doc = HistorySnapshot.capture(ka).document()
+        mb, rb, _, _ = make_manager(Path(tmp) / "msg-b", mode="research")
+        mb.save_checkpoint("root")
+        rb_doc = HistorySnapshot.capture(rb).document()
+        t4 = _TwinRun(Path(tmp) / "msg-conflict", mode="research", empty=True)
+        t4.both("H111-msg-kid", lambda m: m.restore_snapshot_dict(ka_doc, execution_rules=[CustodyTransferRule()]).history_id)
+        t4.both("H111-msg-root", lambda m: m.restore_snapshot_dict(rb_doc, execution_rules=[CustodyTransferRule()]).history_id)
+        for m in (t4.subject, t4.reference):
+            assert not m.parent_present("ka"), "字段 T04 认知/消息前缀不符仍连接父子关系"
+
+
+def check_h112():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _TwinRun(tmp, visibility_rules=participant_rules())
+        t.both("H112-root-ev", lambda m: _valid_transfer(m.get("root"), "h112-ev").event_id)
+        t.both("H112-fork-child", lambda m: m.fork("root", history_id="child").history_id)
+        t.both("H112-freeze-child", lambda m: m.freeze("child").lifecycle)
+        t.both("H112-fork-from-frozen", lambda m: m.fork("child", history_id="from-frozen").history_id)
+        t.both("H112-resume-child", lambda m: m.resume("child").lifecycle)
+        t.both("H112-archive-child", lambda m: m.archive("child").lifecycle)
+        t.expect_error("H112-archived-write", BranchFrozenError,
+                       lambda m: m.get("child").execute_event(custody_proposal("arch-ev")))
+        t.both("H112-resume-archived", lambda m: m.resume("child").lifecycle)
+
+        # 规则补齐资格（与 H98 同构：源根与目标根同为初始状态与位置 1 检查点）
+        source, sroot, _, _ = make_manager(Path(tmp) / "qual-src", visibility_rules=participant_rules())
+        s_child = source.fork("root", history_id="qual-child")
+        q_doc = HistorySnapshot.capture(s_child).document()
+        t2 = _TwinRun(Path(tmp) / "qual-twin", visibility_rules=participant_rules())
+        t2.both("H112-t2-save-root-cp", lambda m: m.save_checkpoint("root").fork_point.checkpoint_position)
+        t2.both("H112-t2-import-partial", lambda m: m.restore_snapshot_dict(
+            q_doc, purpose="read_only", execution_rules=[CustodyTransferRule()]).history_id)
+        t2.expect_error("H112-t2-readonly-fork", BranchStateError,
+                        lambda m: m.fork("qual-child", history_id="ro-from-qual"))
+        t2.expect_error("H112-rule-qual-fork", RuleVersionError,
+                        lambda m: m.fork("root", at_checkpoint_id=m.get("qual-child").fork_checkpoint_id,
+                                         history_id="rq-x"))
+        t2.both("H112-complete-rules-fork",
+                lambda m: m.fork("root", at_checkpoint_id=m.get("qual-child").fork_checkpoint_id,
+                                 history_id="rq-full", visibility_rules=participant_rules()).history_id)
+        t2.both("H112-completed-event",
+                lambda m: _valid_transfer(m.get("rq-full"), "rq-full-ev").event_id)
+        for m in (t2.subject, t2.reference):
+            assert m.get("rq-full").validation_scope == "full-rules" and m.get("qual-child").read_only
+
+
+def check_h113():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _TwinRun(tmp, mode="single")
+        t.both("H113-designate", lambda m: (m.designate_committed("root"), tuple(m.committed()))[1])
+        before_s = _manager_snapshot(t.subject)
+        t.expect_error("H113-failed-switch-fork", MissingCheckpointError,
+                       lambda m: m.fork("root", at_checkpoint_id="missing-checkpoint",
+                                        history_id="new-official", designation="committed", switch=True))
+        assert _manager_snapshot(t.subject) == before_s, "字段 T07 失败分叉切换改变了原管理器状态"
+
+        # 各管理器推进时钟后保存检查点，使其内容摘要不同于模板子分支的分叉检查点
+        for m in (t.subject, t.reference):
+            m.get("root").advance_clock(6)
+        pos_list = []
+        for m in (t.subject, t.reference):
+            cp = m.save_checkpoint("root")
+            pos_list.append(cp.fork_point.checkpoint_position)
+        assert pos_list[0] == pos_list[1]
+        _assert_matches_reference(t.subject, t.reference, "H113-after-save-cp")
+        audit_before = [len(m.audit_records()) for m in (t.subject, t.reference)]
+        template, _, _, _ = make_manager(Path(tmp) / "other", mode="research")
+        source_child = template.fork("root", history_id="source-child")
+        base_document = HistorySnapshot.capture(source_child).document()
+
+        def bad_restore(m):
+            doc = copy.deepcopy(base_document)
+            own_cp_id = next(iter(m._checkpoints.keys()))
+            doc["fork_checkpoint_id"] = str(own_cp_id)
+            doc["designation"] = "committed"
+            resign_history_document(doc)
+            return m.restore_snapshot_dict(doc, purpose="run",
+                execution_rules=[CustodyTransferRule()], switch=True)
+        t.expect_error("H113-failed-restore-switch", CheckpointMismatchError, bad_restore)
+        for m, before_count in zip((t.subject, t.reference), audit_before):
+            assert m.committed() == ("root",) and "source-child" not in m._branches and \
+                len(m.audit_records()) == before_count, "字段 T07 失败恢复后正式身份/分支/审计被污染"
+
+
+def check_h114():
+    code = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[2]); sys.path.insert(0, sys.argv[2] + '/simulation/tests')\n"
+        "import run_history_tests as t\n"
+        "from simulation.history import HistoryManager\n"
+        "from simulation.execution.custody import CustodyTransferRule\n"
+        "m = HistoryManager.from_snapshot(json.load(open(sys.argv[1], encoding='utf-8')), mode='research', execution_rules=[CustodyTransferRule()])\n"
+        "b = m.fork('child', history_id='sub-grand')\n"
+        "r = t._valid_transfer(b, 'sub-ev-1')\n"
+        "assert r.status == 'Committed', r.status\n"
+        "print(json.dumps(t._manager_snapshot(m), ensure_ascii=False))\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        t_twin = _TwinRun(Path(tmp) / "twin", visibility_rules=())
+        t_twin.both("H114-fork-child", lambda m: m.fork("root", history_id="child").history_id)
+        t_twin.both("H114-child-ev", lambda m: _valid_transfer(m.get("child"), "live-ev-1").event_id)
+        doc = HistorySnapshot.capture(t_twin.subject.get("child")).document()
+        path = Path(tmp) / "child-snapshot.json"
+        path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        env = dict(os.environ, PYTHONPATH=str(ROOT))
+        for key in ("HISTORY_FILTER", "HISTORY_CASE_ID"):
+            env.pop(key, None)
+        proc = subprocess.run([sys.executable, "-c", code, str(path), str(ROOT)],
+                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, f"字段 T08 跨进程恢复子进程失败：{proc.stderr}"
+
+        ref_sub = HistoryManager.from_snapshot(doc, mode="research", execution_rules=[CustodyTransferRule()])
+        b_ref = ref_sub.fork("child", history_id="sub-grand")
+        _valid_transfer(b_ref, "sub-ev-1")
+        ref_sub._relink_all()
+        sub_snapshot = json.loads(proc.stdout)
+        diff = _first_diff(sub_snapshot, _manager_snapshot(ref_sub))
+        assert diff is None, f"字段 T08 跨进程恢复后与内存全量参照不一致 path={diff and diff[0]} subject={diff and diff[1]} ref={diff and diff[2]}"
+
+
 CHECKS = [
     ("H01 历史身份显式值与同类型转换", check_h01),
     ("H02 非法历史身份拒绝", check_h02),
@@ -2486,6 +2996,13 @@ CHECKS = [
     ("H105 位置交叉核验与直接恢复完整性", check_h105),
     ("H106 补齐规则后导出冻结恢复与再导入", check_h106),
     ("H107 公开复制接口继承只读规则资格", check_h107),
+    ("H108 同父分叉核验计数与旧兄弟零重核", check_h108),
+    ("H109 父推进与旧检查点分叉差分", check_h109),
+    ("H110 乱序导入晚到父名与循环差分", check_h110),
+    ("H111 异源越界与材料冲突不误连差分", check_h111),
+    ("H112 冻结恢复与规则资格差分", check_h112),
+    ("H113 切换与恢复失败回滚差分", check_h113),
+    ("H114 跨进程恢复后分叉对照", check_h114),
 ]
 
 
