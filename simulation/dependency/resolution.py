@@ -1,10 +1,31 @@
 """未决取值状态、解析结果与条件记录；与 PR01 四值证据状态分开。"""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
 from simulation import Status
+
+
+def _freeze(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze(item) for item in value)
+    return value
+
+
+def _thaw(value):
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(item) for item in value]
+    if isinstance(value, frozenset):
+        return sorted((_thaw(item) for item in value), key=repr)
+    return value
 
 VALUE_STATES = (
     "Unknown", "Both", "Deferred", "Resolved", "Unsatisfiable",
@@ -124,14 +145,19 @@ class ConditionRecord:
     history_ref: str
     context_id: str = ""
     assumptions: tuple = ()
+    runtime_token: tuple = ()
+    context_version: int = 0
+    dependency_version: int = 0
 
     def __post_init__(self):
-        object.__setattr__(self, "fixed", MappingProxyType(dict(self.fixed)))
-        object.__setattr__(self, "outcome", MappingProxyType(dict(self.outcome)))
-        object.__setattr__(self, "assumptions", tuple(self.assumptions))
+        object.__setattr__(self, "fixed", _freeze(dict(self.fixed)))
+        object.__setattr__(self, "outcome", _freeze(dict(self.outcome)))
+        object.__setattr__(self, "assumptions", tuple(
+            (address, _freeze(value)) for address, value in self.assumptions))
+        object.__setattr__(self, "runtime_token", tuple(self.runtime_token))
 
     def to_dict(self):
-        return {"fixed": {a.key(): value for a, value in self.fixed.items()},
-                "outcome": dict(self.outcome), "rule_version": self.rule_version,
+        return {"fixed": {a.key(): _thaw(value) for a, value in self.fixed.items()},
+                "outcome": _thaw(self.outcome), "rule_version": self.rule_version,
                 "history_ref": self.history_ref, "context_id": self.context_id,
-                "assumptions": [[a.key(), value] for a, value in self.assumptions]}
+                "assumptions": [[a.key(), _thaw(value)] for a, value in self.assumptions]}

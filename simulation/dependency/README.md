@@ -21,10 +21,12 @@
 
 PR01 基础证据、PR03 正式事件当前值和 PR06 候选/假设先经 `ctx.merger`（`merge.py`）合并成 `MergedEvidence`，再进入下游，不各自实现优先级：
 
-- PR03 正式事件覆盖和 PR01 硬值优先于候选赋值；PR06 假设只作用于真正未决变量。
+- PR03 正式事件覆盖和 PR01 硬值优先于候选赋值；PR06 假设只作用于真正未决变量，且只在本运行时/时钟位置有效。
 - 候选或假设与硬值/明确否定冲突时合并为 `Both`，不静默改成假设值或否定值。
-- `resolve` 直接使用合并结果；`_ContextWorld`（供 PR03 `validate` 和可见性规则使用）由 `MergedEvidence.to_effective_value()` 生成。
-- `matches` 复用合并结果检查硬值、明确否定、封闭域范围和约束，并核对条件记录作用域。因此不会把违反硬证据的完整世界算成相容补全。
+- `resolve`、`_ContextWorld`（供 PR03 `validate` 和可见性规则使用）、观察者位置读取和 `matches` 都经过同一 `EvidenceMerger.merge`。
+- 存在性（`attribute="existence"` 且 `stage="current"`）直接继承 `EffectiveWorld.existence_of` 的四值：已销毁（`False`）是硬 False，变量注册、`base_value=True`、`assume(True)` 或候选赋值都不能复活；`Both` 保留 `Both`；未注册存在变量时也直接返回 `EffectiveWorld.existence_of` 的原始四值，不把 `Both` 降级成 `Unknown`。
+- 观察者位置的 `Unknown` 和 `Both` 独立保留在 `outcome["observation_status"]`（取值 `"Unknown"` / `"Both"`），对应 `observations` 为 `None`（不等于不可观察的 `False`）；四值优先级沿用 PR03 `Both > False > Unknown > True`。
+- `matches` 复用合并结果检查硬值、明确否定和上下文约束，并拒绝跨版本记录（`runtime_token`、`context_version`、`dependency_version`、`context_id`、`history_ref` 任一不符即 `False`）。普通封闭值域只是注册时点的候选生成集合，不是永久类型约束：正式事件产生域外新值（如保管人变成王五）后，硬值优先，`matches` 不按旧值域拒绝该硬值；永久类型约束应由 PR03 规则在执行器提交前检查。
 
 L0–L2 是属性建立层次，不是未来的六级模拟精度。历史身份由上下文 `history_ref` 单独记录，与属性地址、变量身份 `VariableId` 和取值都不混用。
 
@@ -62,11 +64,11 @@ binding = RuleDependency.from_event_rule(CustodyTransferRule(), complete=True)
 result = ctx.evaluate_event(CustodyTransferRule(), proposal, dependency=binding)
 ```
 
-`result.records` 是条件记录；每条 `ConditionRecord` 含部分固定赋值 `fixed`（包含适用的 `assume` 假设）、`assumptions`、结构化结果 `outcome`、规则版本和历史引用。候选世界匹配必须调用 `ctx.matches(record, full_assignment)`（也会检查上下文归属和完整赋值上的约束），不能只对部分 `fixed` 做手工拼接。`ctx.is_current(result)` 在规则、约束、假设、依赖图或运行时状态/时钟变化后返回 `False`。
+`result.records` 是条件记录；每条 `ConditionRecord` 含部分固定赋值 `fixed`（包含当前时点仍有效的 `assume` 假设，不含已过期假设）、`assumptions`、结构化结果 `outcome`、规则版本和历史引用。`fixed`、`outcome`（含嵌套的 `conditions` / `effects` / `observations`）和 `assumptions` 都深层冻结，外部修改会抛 `TypeError`；`to_dict()` 返回独立的普通字典/列表副本，改副本不影响原记录。候选世界匹配必须调用 `ctx.matches(record, full_assignment)`，不能只对部分 `fixed` 做手工拼接；属性元组键只解析到本上下文 `origin_id`（无歧义的 `current` 阶段），不做跨来源排序回退。`ctx.is_current(result)` 在规则、约束、假设、依赖图或运行时状态/时钟变化后返回 `False`；推进后的旧 `ConditionRecord` 同样不能跨版本匹配。
 
 ## 正式支持的范围
 
-- **地址与值域**：布尔、有限枚举、有限实体引用、单值、开放未知和空值域；跨阶段 `stage` 隔离。
+- **地址与值域**：布尔、有限枚举、有限实体引用、单值、开放未知和空值域；跨阶段 `stage` 与跨来源 `origin_id` 严格隔离。`_ContextWorld` 只按当前上下文的精确 `origin_id` 和查询 `stage` 取变量，来源缺失时直接读该来源的运行时/基础状态，不排序挑选其他来源的变量；事件和观察初始变量也只收本来源地址。候选域记录注册时的运行时令牌（`domain_token`）标明时间适用范围。
 - **约束**：`Equals`、`NotEquals`、`CandidateRestriction`、`AllowedCombinations` 和 `MutuallyExclusive`（布尔互斥，任意两个至多一个为真）。
 - **依赖**：显式约束闭包、依赖图间接依赖闭包、PR03 `read_axes`/`write_axes`、PR04 观察者的位置与规则版本依赖。
 - **保守规则**：`RuleDependency.complete` 默认是 `False`。调用方必须确认读取范围完整（包括存在性、实体类型和规则隐含条件）后才显式传 `complete=True`。默认直接返回 `Unsupported`，不宣称其他变量可安全忽略。PR03 `EffectiveWorld.reads` 只代表一次实际读取，不作为路径无关证明。
@@ -88,7 +90,7 @@ result = ctx.evaluate_event(CustodyTransferRule(), proposal, dependency=binding)
 python3 simulation/tests/run_dependency_tests.py
 ```
 
-测试共 37 项，覆盖 D01–D26、六个补充边界和实验 A–K；D26 验证单属性解析、事件验证、观察分析和 `matches` 都分别调用同一个 `EvidenceMerger`。独立穷举参照在测试文件里自行构造完整世界与 world 接口，不调用延迟展开实现；合法性参照与正式验证共用 PR03 权威语义。实验 E 现在只放行 4 种二值组合中的 2 种，并验证其余组合被条件记录覆盖 0 次。
+测试共 44 项，覆盖 D01–D26 和实验 A–R。D26 做定向断言：对指定地址、指定读取路径和指定结果字段同时核对「经过统一合并层」与「合并结果决定了输出字段」——单独让赵六位置读取绕过合并层改读运行时会使 D26 直接变红。独立穷举参照在测试文件里自行构造完整世界与 world 接口，不调用延迟展开实现；合法性参照与正式验证共用 PR03 权威语义。实验 E 只放行 4 种二值组合中的 2 种，并验证其余组合被条件记录覆盖 0 次。
 
 | 实验 | 实际结果 | 关键确定性计数 |
 |---|---|---|
@@ -103,11 +105,18 @@ python3 simulation/tests/run_dependency_tests.py
 | I 假设与非平凡覆盖 | 假设李成后 2 条记录代表 8 个相容世界，8 个世界各被 `ctx.matches` 匹配一次、违反假设的 8 个世界匹配 0 次；无关约束矛盾为 `Unsatisfiable` 且 `global_consistency=no-global-compatible` | 局部覆盖、全局相容与全局未验证分开 |
 | J 来源与阶段 | `origin_id="world-A"` 观察变量进入展开；t5 查询不含 t6；错误规则 ID/版本返回 `Unsupported`；单节点自循环检出 | 地址四元组与规则身份核对 |
 | K 执行器一致 | 过去时间 T4 在 PR03 与 PR06 都为 rejected；`Both+False` 都为 `conflict`；16 个具体世界逐一用 PR03 对真实 Runtime 验证与 PR06 一致 | 全部使用 `ExecutionEngine.validate` |
+| L 存在性继承 | 已销毁铜灯不能被注册单值 True、`base_value=True`、假设 True 或事件候选恢复；未注册变量时继承 `EffectiveWorld.existence_of` 的 `False` 与 `Both` | 交接结果与 PR03 一致为 `rejected`，`item_exists=False` |
+| M 假设与值域时间范围 | 正式交接提交后旧假设失效，新记录不再携带 `CUST=li`，可匹配王五、拒绝李成；旧记录跨 `runtime_token` / `context_version` 拒绝匹配；域外硬值王五不被旧候选域拦截 | 旧假设保留在上下文历史中但不进入 `_active_assumptions()` |
+| N 空域与全排除 | 无关空值域、候选被否定全部排除、相关空值域和无关矛盾约束的 `complete_worlds` 都为 0，不宣称完整覆盖 | `global_consistency=no-global-compatible`、`coverage_complete=False`、`records=()` |
+| O 观察者位置四值 | 赵六位置 `Both` 与 `Unknown` 分别输出 `observation_status="Both"` / `"Unknown"` 且 `observations=None`；确定不在现场为 `False` | 复用 PR03 四值优先级 |
+| P 多来源隔离 | `world-A` 只展开 `world-A` 变量；`world-C` 来源缺失时不按排序回退到 `world-A`；`matches` 元组键不跨来源映射 | 精确四元组地址匹配 |
+| Q 真实求值计数 | 全局未验证（预算不够证明约束闭包）时不做事件求值，报告计数与包装统计的实际调用数一致；覆盖预算 0、规则声明不完整、正常事件/观察路径 | `event_evaluations == evaluation_calls == 实际调用次数`，`condition_records == len(records)` |
+| R 深层只读 | 修改 `outcome` 嵌套效果/条件/观察字典、固定赋值或 `assumptions` 均抛 `TypeError`；`to_dict()` 副本被改后原记录不变 | 递归 `MappingProxyType` + `tuple` 冻结 |
 
 ### 覆盖与全局相容性字段
 
-- `local_coverage_complete`：当前预算内相关组合是否已全部枚举；`coverage_complete` 还要求 `global_consistency == "global-compatible"`。
-- `global_consistency`：`global-compatible`（其他约束也存在相容赋值）、`no-global-compatible`（约束变量闭包无可行赋值，不返回虚假世界记录）或 `unverified`（开放域、Both 或预算不足以证明）。全局检查只在约束变量闭包上求值，不调用事件求值，也不枚举无关非约束变量。
+- `local_coverage_complete`：当前预算内相关组合是否已全部枚举；`coverage_complete` 还要求 `global_consistency == "global-compatible"`、有可行相关组合，并且每条产出记录都通过绑定原计算赋值与当前合并层的 `matches` 完整世界验证。
+- `global_consistency`：`global-compatible`（其他约束也存在相容赋值）、`no-global-compatible`（空值域、全候选被排除或约束闭包无可行赋值，此时 `complete_worlds == 0`、不返回记录且不宣称完整覆盖）或 `unverified`（开放域、约束闭包含 Both 或预算不足以证明，此时也不做会被丢弃的事件求值）。全局检查只在约束变量闭包上求值，不调用事件求值，也不枚举无关非约束变量。
 
 确定性计数通过 `QueryResult.metrics` 提供：`original_variables`、`expanded_variables`、`complete_worlds`（考虑假设与硬值后的相容世界域乘积）、`condition_records`、`combination_enumerations`（实际组合枚举数）、`excluded`（约束排除数）、`event_evaluations` / `evaluation_calls`（实际事件验证次数）、`variable_reads`、`unresolved`、`unresolved_combinations`、`global_constraint_checks` 和 `dedup_baseline`。默认查询的 `dedup_baseline` 恒为 `None`，不隐式全量枚举；需要基线时显式调用 `ctx.full_expansion_baseline(...)`，返回 `BaselineReport(complete_worlds, compatible_worlds, dedup_count, evaluation_calls)`。
 
