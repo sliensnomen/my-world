@@ -6,9 +6,21 @@ from .model import ActionRef, Window
 from .scope import AnalysisScope
 from .records import ConditionItem, OpportunityRecord
 from .engine import BudgetLedger, OpportunityContext, OpportunityEngine
+from .perspectives import (ConsiderationRecord, PerspectiveBundle, PerspectiveResult, SubjectiveRule,
+                           considered_perspective, four_perspectives, objective_perspective,
+                           perspective_integrity_error, perspective_is_current, social_perspective,
+                           subjective_perspective)
+from .subject import (KnownMethod, SubjectDecisionInput, SubjectMenuItem, build_subject_input,
+                      compare_beliefs_and_behavior, compare_subject_inputs, experience_field_diff,
+                      select_by_label, select_first)
 
 __all__ = [
     "ActionRef", "AnalysisScope", "BudgetLedger", "ComparisonError", "ConditionItem",
-    "OpportunityContext", "OpportunityEngine", "OpportunityError", "OpportunityRecord",
-    "PerspectiveError", "ScopeError", "StaleOpportunityError", "Window",
+    "ConsiderationRecord", "KnownMethod", "OpportunityContext", "OpportunityEngine", "OpportunityError",
+    "OpportunityRecord", "PerspectiveBundle", "PerspectiveError", "PerspectiveResult", "ScopeError",
+    "StaleOpportunityError", "SubjectDecisionInput", "SubjectMenuItem", "SubjectiveRule", "Window",
+    "build_subject_input", "compare_beliefs_and_behavior", "compare_subject_inputs",
+    "considered_perspective", "experience_field_diff", "four_perspectives", "objective_perspective",
+    "perspective_integrity_error", "perspective_is_current", "select_by_label", "select_first",
+    "social_perspective", "subjective_perspective",
 ]

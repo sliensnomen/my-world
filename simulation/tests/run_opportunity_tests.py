@@ -24,7 +24,11 @@ from simulation.dependency import (  # noqa: E402
 
 from simulation.opportunity import (  # noqa: E402
     ActionRef, OpportunityContext, AnalysisScope, BudgetLedger, OpportunityEngine, OpportunityError,
-    StaleOpportunityError, Window,
+    StaleOpportunityError, Window, PerspectiveResult, PerspectiveBundle, ConsiderationRecord,
+    SubjectiveRule, KnownMethod, SubjectDecisionInput, build_subject_input, subjective_perspective,
+    social_perspective, considered_perspective, objective_perspective, four_perspectives,
+    perspective_integrity_error, perspective_is_current, compare_subject_inputs,
+    experience_field_diff, compare_beliefs_and_behavior, select_first, select_by_label,
 )
 
 CUST = AttributeAddress("lamp", "custodian")
@@ -343,7 +347,241 @@ def check_o25_validity_binding_across_scope_rule_dep_clock():
     assert not eng_ob.is_current(r), "字段 origin_binding 跨来源结果被当成当前"
 
 
+def _pr04_engine(rt=None, rules=()):
+    from simulation.cognition import CognitionEngine
+    return CognitionEngine(rt if rt is not None else custody_runtime(custodian=None), visibility_rules=rules)
+
+
+def check_o03_menu_inventory_tamper():
+    from dataclasses import replace
+    # 两个隐藏库存不同、角色经历相同的真实 SubjectView：基线主体输入必须一致
+    c1 = _pr04_engine(custody_runtime(custodian="li"))
+    c2 = _pr04_engine(custody_runtime(custodian="wang"))
+    c1.grant_initial("li", [__import__("simulation.cognition", fromlist=["BeliefClaim"]).BeliefClaim("note", "lamp", "present", fact_time=1)], at_time=1)
+    c2.grant_initial("li", [__import__("simulation.cognition", fromlist=["BeliefClaim"]).BeliefClaim("note", "lamp", "present", fact_time=1)], at_time=1)
+    w = Window(1, 5)
+    methods = (
+        KnownMethod("inspect", "申请核查", w, params_template=(("target", "known_referents", ()),)),
+        KnownMethod("wait", "等待", w),
+    )
+    assert c1.view_for("li").to_json() == c2.view_for("li").to_json(), "字段 O03_fixture 两隐藏世界可见经历应一致"
+    in1 = build_subject_input(c1.view_for("li"), methods)
+    in2 = build_subject_input(c2.view_for("li"), methods)
+    base_cmp = compare_subject_inputs(in1, in2)
+    assert base_cmp.identical and base_cmp.changed_fields == (), "字段 O03_clean_base 同经历基线菜单不一致"
+
+    # 错误注入 1：菜单按隐藏库存增减动作 → 先证明菜单集合确实变了，再核对比较器报 menu_set
+    extra_action = ActionRef("li", "hidden-bonus", (), "current", w)
+    from simulation.opportunity import SubjectMenuItem
+    corrupted_set = replace(in1, menu=tuple(in1.menu) + (
+        SubjectMenuItem(extra_action, "隐藏库存奖励动作", Status.TRUE, "subjective-rule", "subject-view:subjective-rule:r"),))
+    assert len(corrupted_set.menu) != len(in1.menu), "字段 O03_inject_set 注入未改变菜单集合"
+    cmp_set = compare_subject_inputs(in1, corrupted_set)
+    assert not cmp_set.menu_set_equal and "menu_set" in cmp_set.changed_fields, \
+        f"字段 O03_menu_set 隐藏库存导致动作集合变化未报 menu_set：{cmp_set}"
+
+    # 错误注入 2：仅因隐藏库存不同重排菜单 → 集合不变，顺序变化报 menu_order
+    reversed_menu = tuple(reversed(in1.menu))
+    assert len(reversed_menu) >= 2
+    corrupted_order = replace(in1, menu=reversed_menu)
+    cmp_ord = compare_subject_inputs(in1, corrupted_order)
+    assert cmp_ord.menu_set_equal and not cmp_ord.menu_order_equal and cmp_ord.changed_fields == ("menu_order",), \
+        f"字段 O03_menu_order 仅顺序变化未精确报 menu_order：{cmp_ord}"
+
+
+def check_o04_menu_order_policy_effects():
+    w = Window(0, 5)
+    methods = (
+        KnownMethod("alpha-act", "动作甲", w),
+        KnownMethod("beta-act", "动作乙", w),
+    )
+    eng = _pr04_engine()
+    inp = build_subject_input(eng.view_for("li"), methods)
+    from dataclasses import replace
+    swapped = replace(inp, menu=tuple(reversed(inp.menu)))
+    cmp = compare_subject_inputs(inp, swapped)
+    assert cmp.menu_set_equal and not cmp.menu_order_equal and cmp.changed_fields == ("menu_order",), \
+        f"字段 O04_order_fields 顺序交换比较字段错误：{cmp}"
+    first_a = select_first(inp)
+    first_b = select_first(swapped)
+    assert first_a is not None and first_b is not None and first_a.action.key() != first_b.action.key(), \
+        "字段 O04_first_policy 选第一项策略未随顺序变化"
+    target_label = first_a.label
+    by_a = select_by_label(inp, target_label)
+    by_b = select_by_label(swapped, target_label)
+    assert by_a is not None and by_b is not None and by_a.action.key() == by_b.action.key(), \
+        "字段 O04_by_name_policy 按名称选择策略不应受顺序影响"
+
+
+def check_o08_belief_delivery_vs_fault_spread():
+    from simulation.cognition import BeliefClaim
+    # 正常：真实 PR04 消息只发给甲并投递，乙信念不变、甲旧主观视角失效
+    rt = custody_runtime(custodian="li", clock=5)
+    eng_c = _pr04_engine(rt)
+    before_a = eng_c.view_for("li")
+    before_b = eng_c.view_for("wang")
+    w = Window(1, 10)
+    methods = (KnownMethod("act", "申请", w),)
+    subj_rules = (SubjectiveRule("r-auth", 1, "act", (("letter", "notice", "yes"),), Status.TRUE),)
+    pa_before = subjective_perspective(before_a, handoff_ref(action_type="act", window=w), subj_rules)
+    pb_before = subjective_perspective(before_b, handoff_ref(action_type="act", window=w), subj_rules)
+    eng_c.send_message(message_id="m-a-only", sender="wang", receiver="li",
+                       claims=[BeliefClaim("letter", "notice", "yes", fact_time=5)], deliver_at=5, text="通知")
+    delivered = eng_c.deliver_due()
+    assert delivered == 1, f"字段 fixture 消息应投递 1 条：{delivered}"
+    after_a = eng_c.view_for("li")
+    after_b = eng_c.view_for("wang")
+    assert after_a.beliefs != before_a.beliefs or after_a.messages != before_a.messages
+    assert after_b.to_json() == before_b.to_json(), "字段 O08_clean_delivery 只发甲的消息改变了乙视图"
+    assert not perspective_is_current(pa_before, after_a), "字段 O08_a_stale 甲收到消息后旧主观视角仍当前"
+    assert perspective_is_current(pb_before, after_b), "字段 O08_b_still_current 乙未收到消息主观视角却失效"
+
+    # 注入 O08：甲收到消息同时乙也收到信念（未新增后续决策）→ 先证明乙信念变了，再核比较字段与行为不变
+    eng_fault = _pr04_engine(custody_runtime(custodian="li", clock=5))
+    eng_fault.send_message(message_id="m-a2", sender="wang", receiver="li",
+                           claims=[BeliefClaim("letter", "notice", "yes", fact_time=5)], deliver_at=5, text="通知")
+    eng_fault.deliver_due()
+    in_b_clean = build_subject_input(eng_fault.view_for("wang"), methods)
+    eng_fault.grant_initial("wang", [BeliefClaim("letter", "notice", "yes", fact_time=5)], at_time=5)
+    b_after_fault = eng_fault.view_for("wang")
+    in_b_fault = build_subject_input(b_after_fault, methods)
+    # 记录污染前视图（注入后另存干净副本对照）：重新构造只含干净乙信念的视图
+    clean_helper = _pr04_engine()
+    b_view_clean = clean_helper.view_for("wang")
+    assert b_after_fault.beliefs != b_view_clean.beliefs, "字段 O08_inject_reached 注入未改变乙的信念字段"
+    comp = compare_beliefs_and_behavior(b_view_clean, b_after_fault, in_b_clean, in_b_fault)
+    assert comp.belief_changed and "beliefs" in comp.belief_fields, \
+        f"字段 O08_belief_field 乙信念变化未被指出 beliefs 字段：{comp}"
+    assert comp.behavior_changed is False, "字段 O08_no_behavior_claim 未新增后续决策却报告行为变化"
+
+
+def check_o10_truth_substitution_and_unrecorded():
+    w = Window(0, 5)
+    action = handoff_ref(action_type="apply", window=w)
+    rules = (SubjectiveRule("r1", 1, "apply", (("seal", "doc", "stamped"),), Status.TRUE),)
+    eng = _pr04_engine()
+    view = eng.view_for("li")
+    sp = subjective_perspective(view, action, rules)
+    assert sp.status is Status.UNKNOWN and perspective_integrity_error(sp) is None, \
+        f"字段 O10_clean_subjective 未信盖章时主观应为 Unknown：{sp}"
+
+    # 错误注入 a：用客观真值替代主体主观判断（source 与 view_fingerprint 暴露）→ 命中来源字段
+    from dataclasses import replace
+    bad_subj = replace(sp, status=Status.TRUE, premise_verdict="valid", detail_code="subjective-rule",
+                       source="objective-runtime-truth", view_fingerprint=None)
+    err_field = perspective_integrity_error(bad_subj)
+    assert err_field in ("source", "view_fingerprint"), \
+        f"字段 O10_subjective_source 客观冒充主观未命中 source/view_fingerprint 字段：{err_field}"
+
+    # 错误注入 b：把“未记录”写成“未考虑（明确否认）”→ 命中 detail_code/source 字段
+    cp_clean = considered_perspective((), action, subject="li", version=1)
+    assert cp_clean.detail_code == "unrecorded" and cp_clean.status is Status.UNKNOWN and perspective_integrity_error(cp_clean) is None
+    bad_cons = replace(cp_clean, detail_code="explicitly_denied", status=Status.FALSE)
+    err_c = perspective_integrity_error(bad_cons)
+    assert err_c in ("detail_code", "source", "status"), \
+        f"字段 O10_considered_source 未记录被改成明确未考虑未命中来源字段：{err_c}"
+
+    # 正常明确否认记录才允许报未考虑，并保留记录来源
+    neg_rec = ConsiderationRecord("li", action, time=1, source="log:choice-deny-1", version=1, negated=True)
+    cp_neg = considered_perspective((neg_rec,), action, subject="li", version=1)
+    assert cp_neg.detail_code == "explicitly_denied" and cp_neg.source == "log:choice-deny-1" and perspective_integrity_error(cp_neg) is None
+    pos_rec = ConsiderationRecord("li", action, time=1, source="log:consider-1", version=1, negated=False)
+    assert considered_perspective((pos_rec,), action, subject="li", version=1).detail_code == "recorded"
+    # 版本不符的记录不当作当前版本记录
+    assert considered_perspective((pos_rec,), action, subject="li", version=2).detail_code == "unrecorded"
+
+
+def check_o28_four_perspectives_independent():
+    from simulation.cognition import BeliefClaim
+    w = Window(0, 5)
+    action = handoff_ref(action_type="apply", window=w)
+    rt = custody_runtime(custodian="wang", clock=5)  # 客观保管人是 wang 而非 li：li 交接客观 rejected
+    engine = make_engine(rt, handoff_scope(declared_actions=("apply", "custody_transfer")), variables=[])
+    obj_rec = engine.query_action(handoff_ref(window=w), CustodyTransferRule(), prop())
+    # 甲自己的视图：无 seal 信念 → 主观不确定；乙的视图：被告知甲有授权/盖章即可获赔错误规则
+    c = _pr04_engine(custody_runtime(custodian="wang", clock=5))
+    c.grant_initial("zhang", [BeliefClaim("has_authority", "li", "yes", fact_time=5)], at_time=5)
+    jia_view = c.view_for("li")
+    yi_view = c.view_for("zhang")
+    subj_rules = (SubjectiveRule("r-seal", 1, "apply", (("seal", "doc", "stamped"),), Status.TRUE),)
+    social_rules = (SubjectiveRule("r-believe-auth", 1, "apply", (("has_authority", "li", "yes"),), Status.TRUE),)
+    bundle = four_perspectives(objective_record=obj_rec, subject_view=jia_view, observer_view=yi_view,
+                               action=action, rules=subj_rules, social_rules=social_rules,
+                               consideration_records=(), version=1)
+    assert bundle.objective.premise_verdict == "rejected", f"字段 O28_obj 客观交接前提应 rejected：{bundle.objective}"
+    assert bundle.subjective.status is Status.UNKNOWN and bundle.subjective.premise_verdict == "unresolved", \
+        f"字段 O28_subj 甲自己不确定应标未知：{bundle.subjective}"
+    assert bundle.social.status is Status.TRUE and bundle.social.observer == "zhang", \
+        f"字段 O28_soc 乙误以为甲有权未在 social 独立表达：{bundle.social}"
+    assert bundle.considered.detail_code == "unrecorded" and bundle.considered.status is Status.UNKNOWN, \
+        f"字段 O28_cons 无记录被补成其他状态：{bundle.considered}"
+    assert all(perspective_integrity_error(p) is None for p in (bundle.objective, bundle.subjective, bundle.social, bundle.considered)), \
+        "字段 O28_integrity 四视角完整性校验失败"
+    # 主观未知并不使甲菜单删除尝试入口
+    km = KnownMethod("apply", "提交申请", w)
+    inp = build_subject_input(jia_view, (km,), subj_rules)
+    assert any(item.action.action_type == "apply" for item in inp.menu), "字段 O28_menu_keeps_try 主观未知删除了合理尝试入口"
+
+
+def check_o29_hidden_world_menu_and_delivery_isolation():
+    from simulation.cognition import BeliefClaim
+    # 两个世界隐藏保管人不同（li vs wang），但角色经历完全相同
+    rt_a = custody_runtime(custodian="li", clock=5)
+    rt_b = custody_runtime(custodian="wang", clock=5)
+    ca, cb = _pr04_engine(rt_a), _pr04_engine(rt_b)
+    for c in (ca, cb):
+        c.grant_initial("wang", [BeliefClaim("color", "lamp", "blue", fact_time=1)], at_time=5)
+    va, vb = ca.view_for("wang"), cb.view_for("wang")
+    assert va.to_json() == vb.to_json(), "字段 fixture 两个隐藏世界角色 SubjectView 应当一致"
+    w = Window(1, 8)
+    # 菜单含已知对象（wang 已知 lamp，因 belief 涉及 lamp；li 未给 wang 可见则未知名不得进菜单）
+    methods = (
+        KnownMethod("handover", "交接", w, params_template=(("item", "known_referents", ("lamp", "hidden-item")),)),
+        KnownMethod("ask-unknown", "申请核查未知对象", w, params_template=(("target", "literal", ("unknown-slot",)),)),
+    )
+    ia, ib = build_subject_input(va, methods), build_subject_input(vb, methods)
+    cmp = compare_subject_inputs(ia, ib)
+    assert cmp.identical and ia.to_json() == ib.to_json(), "字段 D_menu_hidden_same 隐藏世界不同导致主体输入不一致"
+    # 参数引用只含已知对象（hidden-item 不在 referents 不得被筛进 known_referents 参数；literal 参数为显式公开声明）
+    assert any(item.action.action_type == "handover" and item.action.param("item") == "lamp" for item in ia.menu), \
+        "字段 fixture 已知对象 lamp 应出现在菜单中"
+    assert not any(item.action.param("item") == "hidden-item" for item in ia.menu), \
+        "字段 menu_unknown_leak 未知对象 hidden-item 混入菜单"
+    for item in ia.menu:
+        target = item.action.param("item")
+        if target is not None:
+            assert target in va.known_referent_ids(), f"字段 menu_known_ref 菜单泄露未知指称 {target}"
+
+    # 研究侧有效性在隐藏保管人不同下可以不同（li 是保管人时可交接，wang 保管时若提案 actor=wang 也合法——用 actor=li 对比）
+    rule = CustodyTransferRule()
+    p_li = prop(actor="li", receiver="wang")
+    o_a = make_engine(rt_a, handoff_scope(declared_actions=("custody_transfer",)), variables=[])
+    o_b = make_engine(rt_b, handoff_scope(declared_actions=("custody_transfer",)), variables=[])
+    # 注意引擎绑定 runtime：各自 query 自己的 runtime 世界
+    ra = o_a.query_action(handoff_ref(window=w), rule, p_li)
+    rb = o_b.query_action(handoff_ref(window=w), rule, p_li)
+    assert ra.premise_verdict != rb.premise_verdict, f"字段 fixture 研究侧两隐藏世界有效性预期不同：{ra.premise_verdict} vs {rb.premise_verdict}"
+
+    # 真实投递消息给 wang：只改变 wang 输入；未收到消息的其他角色输入不变
+    before_w = build_subject_input(ca.view_for("wang"), methods)
+    before_li = build_subject_input(ca.view_for("li"), methods)
+    sp_w = subjective_perspective(ca.view_for("wang"), handoff_ref(action_type="apply", window=w), ())
+    ca.send_message(message_id="m-to-w", sender="li", receiver="wang", text="已送达通知", deliver_at=6, sent_time=5)
+    ca.runtime.advance_clock(6)
+    ca.deliver_due()
+    after_w_view = ca.view_for("wang")
+    after_w = build_subject_input(after_w_view, methods)
+    after_li = build_subject_input(ca.view_for("li"), methods)
+    assert after_w.to_json() != before_w.to_json(), "字段 D_menu_msg_arrival 正式送达后接收人输入未变化"
+    assert compare_subject_inputs(before_li, after_li).identical, "字段 D_menu_msg_other 未收信角色输入被改变"
+    assert not perspective_is_current(sp_w, after_w_view), "字段 D_subj_stale 消息投递后接收人旧主观结果未失效"
+
+
 CHECKS = [
+    ("O03 隐藏库存篡改菜单集合或顺序检出", check_o03_menu_inventory_tamper),
+    ("O04 菜单顺序交换与两种选择策略", check_o04_menu_order_policy_effects),
+    ("O08 投递只达目标与跨人信念错误扩散", check_o08_belief_delivery_vs_fault_spread),
+    ("O10 真值冒充主观与未记录误写未考虑", check_o10_truth_substitution_and_unrecorded),
     ("O11 假设证据与过期及跨分支绑定守卫", check_o11_evidence_and_version_bindings),
     ("O20 行动标识与声明范围字段", check_o20_action_identity_and_scope),
     ("O21 窗口端点持续时长与期限类型", check_o21_window_boundaries_and_deadlines),
@@ -351,6 +589,8 @@ CHECKS = [
     ("O23 三栏结论与 PR06 各状态映射", check_o23_three_columns_and_pr06_states),
     ("O24 共享预算账本与零预算零求值", check_o24_shared_budget_and_zero_budget),
     ("O25 结果版本与历史来源阶段绑定", check_o25_validity_binding_across_scope_rule_dep_clock),
+    ("O28 四视角独立与错误主观规则", check_o28_four_perspectives_independent),
+    ("O29 隐藏世界菜单一致与投递隔离", check_o29_hidden_world_menu_and_delivery_isolation),
 ]
 
 
