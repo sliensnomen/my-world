@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -1144,35 +1145,122 @@ def check_o32_prefix_budget_and_unproven():
     assert cmp.status == "unproven" and cmp.reason, "字段 O32_unproven_status 未算完的一侧未报告未证"
 
 
+def check_o33_tiered_runner_integration():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("tc_opportunity_check", ROOT / "tools/check.py")
+    tc = importlib.util.module_from_spec(spec)
+    sys.modules["tc_opportunity_check"] = tc
+    spec.loader.exec_module(tc)
+
+    assert "opportunity" in tc.CASE_SUITES, "字段 O33_case_registered case 套件未注册 opportunity"
+    mod_plan = tc.build_plan("module", "opportunity")
+    assert set(mod_plan.scripts) == {
+        "simulation/tests/run_opportunity_tests.py",
+        "simulation/tests/run_dependency_tests.py",
+        "simulation/tests/run_cognition_tests.py",
+        "simulation/tests/run_execution_tests.py",
+    }, f"字段 O33_module_plan module opportunity 必须覆盖机会/依赖/认知/执行四套：{mod_plan.scripts}"
+    assert len(tc.FAST_SCRIPTS) == 7 and "simulation/tests/run_opportunity_tests.py" in tc.FAST_SCRIPTS, \
+        "字段 O33_fast_7 fast 清单应扩为 7 套并含机会套件"
+    assert len(tc.FULL_SCRIPTS) == 17 and "simulation/tests/run_opportunity_tests.py" in tc.FULL_SCRIPTS, \
+        "字段 O33_full_17 full 清单应扩为 17 套并含机会套件"
+    errs = tc.validate_manifest()
+    assert errs == [], f"字段 O33_manifest_consistent 工作流/贡献文档/调度器/磁盘清单三方核对失败：{errs}"
+    exp = tc.expected_cases_for_script("simulation/tests/run_opportunity_tests.py")
+    assert exp and len(exp) == len(CHECKS) and len(set(exp)) == len(CHECKS), \
+        f"字段 O33_expected_cases_detected 分级入口未完整识别全部唯一预期用例：{None if exp is None else len(exp)}"
+
+    def fake_runner(cmd, **kwargs):
+        names = tc.expected_cases_for_script(cmd[1])
+        out = ("\n".join(f"PASS {n}" for n in names) + f"\n\n{len(names)} 项检查 | 全部通过\n") if names else "1 项检查 | 全部通过\n"
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as tmp:
+        mrep = tc.execute_plan(tc.build_plan("module", "opportunity"), out_dir=tmp, runner=fake_runner)
+        assert mrep["exit_code"] == 0 and mrep["executed_scripts"] == list(mod_plan.scripts), \
+            f"字段 O33_module_fake_run 模块入口调度失败：{mrep['problems']}"
+
+    # 真实子进程跑 case opportunity O01 与零匹配 O99
+    base_env = dict(os.environ)
+    for k in ("OPPORTUNITY_FILTER", "OPPORTUNITY_CASE_ID", "GITHUB_ACTIONS", "PYTHONOPTIMIZE"):
+        base_env.pop(k, None)
+    with tempfile.TemporaryDirectory() as tmp:
+        p1 = subprocess.run([sys.executable, "tools/check.py", "case", "opportunity", "O01", "--out-dir", tmp],
+                            cwd=str(ROOT), env=base_env, capture_output=True, text=True, timeout=60)
+        assert p1.returncode == 0, f"字段 O33_case_o01_cli CLI case opportunity O01 失败：{p1.stdout[-500:]}"
+        report_path = next(Path(tmp).glob("run-*/report.json"))
+        rep = json.loads(report_path.read_text(encoding="utf-8"))
+        assert rep["executed_scripts"] == ["simulation/tests/run_opportunity_tests.py"] and \
+            len(rep["case_names"]) == 1 and rep["case_names"][0].startswith("O01 "), \
+            f"字段 O33_case_o01_scope case 实际命中范围错误：{rep['case_names']}"
+        p2 = subprocess.run([sys.executable, "tools/check.py", "case", "opportunity", "O99", "--out-dir", tmp],
+                            cwd=str(ROOT), env=base_env, capture_output=True, text=True, timeout=60)
+        assert p2.returncode != 0, "字段 O33_case_o99_zero case O99 零匹配必须非零退出"
+
+
+def check_o34_native_guards_and_demo():
+    base_env = dict(os.environ)
+    for k in ("OPPORTUNITY_FILTER", "OPPORTUNITY_CASE_ID", "GITHUB_ACTIONS", "PYTHONOPTIMIZE"):
+        base_env.pop(k, None)
+    script = "simulation/tests/run_opportunity_tests.py"
+    p_zero = subprocess.run([sys.executable, script], cwd=str(ROOT), env=dict(base_env, OPPORTUNITY_FILTER="NO-SUCH"),
+                            capture_output=True, text=True, timeout=30)
+    assert p_zero.returncode != 0 and "零匹配" in p_zero.stdout, "字段 O34_native_zero 原生零子串筛选未失败"
+    p_o1 = subprocess.run([sys.executable, script], cwd=str(ROOT), env=dict(base_env, OPPORTUNITY_CASE_ID="O1"),
+                          capture_output=True, text=True, timeout=30)
+    assert p_o1.returncode != 0 and "零匹配" in p_o1.stdout, "字段 O34_native_exact O1 未精确匹配 O01"
+    p_both = subprocess.run([sys.executable, script], cwd=str(ROOT),
+                            env=dict(base_env, OPPORTUNITY_FILTER="O01", OPPORTUNITY_CASE_ID="O01"),
+                            capture_output=True, text=True, timeout=30)
+    assert p_both.returncode != 0 and "不能同时设置" in p_both.stdout, "字段 O34_native_ambiguous 双筛选变量未拒绝"
+    p_ci = subprocess.run([sys.executable, script], cwd=str(ROOT),
+                          env=dict(base_env, GITHUB_ACTIONS="true", OPPORTUNITY_CASE_ID="O01"),
+                          capture_output=True, text=True, timeout=30)
+    assert p_ci.returncode != 0 and "PASS O01" not in p_ci.stdout, "字段 O34_native_ci_guard CI 原生筛选未拒绝"
+    p_opt = subprocess.run([sys.executable, "-O", script], cwd=str(ROOT), env=base_env,
+                           capture_output=True, text=True, timeout=30)
+    assert p_opt.returncode != 0 and "assertions_disabled" in p_opt.stdout and "PASS " not in p_opt.stdout, \
+        "字段 O34_native_optimize 原生 -O 未拒绝"
+
+    demo = subprocess.run([sys.executable, "examples/opportunity_demo.py"], cwd=str(ROOT), env=base_env,
+                          capture_output=True, text=True, timeout=30)
+    assert demo.returncode == 0, f"字段 O34_demo_runs 最小示例未运行成功：{demo.stderr}"
+    out = json.loads(demo.stdout.strip())
+    assert out["quantifier"] == "partial_feasible" and out["pr06_expanded_variables"] == 1 and out["branch_events_after_query"] == 0 and \
+        isinstance(out["subject_menu_actions"], list), f"字段 O34_demo_output 示例输出结构不符：{out}"
+
+
 CHECKS = [
-("O01 删除 T1 申请变异检出路径", check_o01_delete_t1_apply_mutation),
-("O02 T4 回信提前最早 T2 消息差异", check_o02_early_reply_mutation),
-("O03 隐藏库存篡改菜单集合或顺序检出", check_o03_menu_inventory_tamper),
-("O04 菜单顺序交换与两种选择策略", check_o04_menu_order_policy_effects),
-("O05 T3 窗口误过期不影响 T2", check_o05_t3_window_expiry_mutation),
-("O06 审批控制权偷移命中控制者字段", check_o06_approval_control_mutation),
-("O07 未查簿泄露观察与纯档案负对照", check_o07_registration_leak_and_archive_control),
-("O08 投递只达目标与跨人信念错误扩散", check_o08_belief_delivery_vs_fault_spread),
-("O09 运输复用命中资源账错误", check_o09_transport_reuse_mutation),
-("O10 真值冒充主观与未记录误写未考虑", check_o10_truth_substitution_and_unrecorded),
-("O11 假设证据与过期及跨分支绑定守卫", check_o11_evidence_and_version_bindings),
-("O12 事后最优拼凑冒充统一策略", check_o12_uniform_policy_vs_oracle),
-("O13 零预算与无解量化结论守卫", check_o13_zero_budget_and_unsat_mutation),
-("O14 条件记录覆盖漏重多等长错配", check_o14_condition_coverage_mutation),
-("O20 行动标识与声明范围字段", check_o20_action_identity_and_scope),
-("O21 窗口端点持续时长与期限类型", check_o21_window_boundaries_and_deadlines),
-("O22 真实交接机会追溯到 PR03 结论", check_o22_real_handoff_traceable_to_pr03),
-("O23 三栏结论与 PR06 各状态映射", check_o23_three_columns_and_pr06_states),
-("O24 共享预算账本与零预算零求值", check_o24_shared_budget_and_zero_budget),
-("O25 结果版本与历史来源阶段绑定", check_o25_validity_binding_across_scope_rule_dep_clock),
-("O28 四视角独立与错误主观规则", check_o28_four_perspectives_independent),
-("O29 隐藏世界菜单一致与投递隔离", check_o29_hidden_world_menu_and_delivery_isolation),
-("O31 唯一资源顺序占用验证", check_o31_unique_resource_sequential),
-("O32 前缀预算零扩展与未证报告", check_o32_prefix_budget_and_unproven),
-("实验 A 双村粮车三对照与成本表", check_experiment_a_full),
-("实验 B 港口行会拒绝权与真实 T4 投递", check_experiment_b_full),
-("实验 C 接线表统一策略与换名对应", check_experiment_c_full),
-("实验 D 真实 PR03 至 PR06 贯通", check_experiment_d_integration),
+    ("O01 删除 T1 申请变异检出路径", check_o01_delete_t1_apply_mutation),
+    ("O02 T4 回信提前最早 T2 消息差异", check_o02_early_reply_mutation),
+    ("O03 隐藏库存篡改菜单集合或顺序检出", check_o03_menu_inventory_tamper),
+    ("O04 菜单顺序交换与两种选择策略", check_o04_menu_order_policy_effects),
+    ("O05 T3 窗口误过期不影响 T2", check_o05_t3_window_expiry_mutation),
+    ("O06 审批控制权偷移命中控制者字段", check_o06_approval_control_mutation),
+    ("O07 未查簿泄露观察与纯档案负对照", check_o07_registration_leak_and_archive_control),
+    ("O08 投递只达目标与跨人信念错误扩散", check_o08_belief_delivery_vs_fault_spread),
+    ("O09 运输复用命中资源账错误", check_o09_transport_reuse_mutation),
+    ("O10 真值冒充主观与未记录误写未考虑", check_o10_truth_substitution_and_unrecorded),
+    ("O11 假设证据与过期及跨分支绑定守卫", check_o11_evidence_and_version_bindings),
+    ("O12 事后最优拼凑冒充统一策略", check_o12_uniform_policy_vs_oracle),
+    ("O13 零预算与无解量化结论守卫", check_o13_zero_budget_and_unsat_mutation),
+    ("O14 条件记录覆盖漏重多等长错配", check_o14_condition_coverage_mutation),
+    ("O20 行动标识与声明范围字段", check_o20_action_identity_and_scope),
+    ("O21 窗口端点持续时长与期限类型", check_o21_window_boundaries_and_deadlines),
+    ("O22 真实交接机会追溯到 PR03 结论", check_o22_real_handoff_traceable_to_pr03),
+    ("O23 三栏结论与 PR06 各状态映射", check_o23_three_columns_and_pr06_states),
+    ("O24 共享预算账本与零预算零求值", check_o24_shared_budget_and_zero_budget),
+    ("O25 结果版本与历史来源阶段绑定", check_o25_validity_binding_across_scope_rule_dep_clock),
+    ("O28 四视角独立与错误主观规则", check_o28_four_perspectives_independent),
+    ("O29 隐藏世界菜单一致与投递隔离", check_o29_hidden_world_menu_and_delivery_isolation),
+    ("O31 唯一资源顺序占用验证", check_o31_unique_resource_sequential),
+    ("O32 前缀预算零扩展与未证报告", check_o32_prefix_budget_and_unproven),
+    ("O33 分级入口注册与 case opportunity 真实调用", check_o33_tiered_runner_integration),
+    ("O34 原生筛选与优化守卫及最小示例", check_o34_native_guards_and_demo),
+    ("实验 A 双村粮车三对照与成本表", check_experiment_a_full),
+    ("实验 B 港口行会拒绝权与真实 T4 投递", check_experiment_b_full),
+    ("实验 C 接线表统一策略与换名对应", check_experiment_c_full),
+    ("实验 D 真实 PR03 至 PR06 贯通", check_experiment_d_integration),
 ]
 
 
