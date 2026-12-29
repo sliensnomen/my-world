@@ -17,6 +17,15 @@
 | L1 因果机制 | PR03 规则 `read_axes` / `write_axes`、显式额外依赖、PR04 `VisibilityRule`、约束和依赖图 | 查询前声明；未完整声明时保守拒绝剪枝 |
 | L2 具体取值 | 候选值、联合合法组合和条件记录 | 只在分析上下文里按需展开，不写回正式世界 |
 
+### 统一有效证据合并（`EvidenceMerger`）
+
+PR01 基础证据、PR03 正式事件当前值和 PR06 候选/假设先经 `ctx.merger`（`merge.py`）合并成 `MergedEvidence`，再进入下游，不各自实现优先级：
+
+- PR03 正式事件覆盖和 PR01 硬值优先于候选赋值；PR06 假设只作用于真正未决变量。
+- 候选或假设与硬值/明确否定冲突时合并为 `Both`，不静默改成假设值或否定值。
+- `resolve` 直接使用合并结果；`_ContextWorld`（供 PR03 `validate` 和可见性规则使用）由 `MergedEvidence.to_effective_value()` 生成。
+- `matches` 复用合并结果检查硬值、明确否定、封闭域范围和约束，并核对条件记录作用域。因此不会把违反硬证据的完整世界算成相容补全。
+
 L0–L2 是属性建立层次，不是未来的六级模拟精度。历史身份由上下文 `history_ref` 单独记录，与属性地址、变量身份 `VariableId` 和取值都不混用。
 
 PR01 四值 `Status`（`True` / `False` / `Unknown` / `Both`）继续表达证据；`ValueState`（取值状态）另外表达：
@@ -79,7 +88,7 @@ result = ctx.evaluate_event(CustodyTransferRule(), proposal, dependency=binding)
 python3 simulation/tests/run_dependency_tests.py
 ```
 
-测试共 36 项，覆盖 D01–D25、六个补充边界和实验 A–K。独立穷举参照在测试文件里自行构造完整世界与 world 接口，不调用延迟展开实现；合法性参照与正式验证共用 PR03 权威语义。实验 E 现在只放行 4 种二值组合中的 2 种，并验证其余组合被条件记录覆盖 0 次。
+测试共 37 项，覆盖 D01–D26、六个补充边界和实验 A–K；D26 验证单属性解析、事件验证、观察分析和 `matches` 都分别调用同一个 `EvidenceMerger`。独立穷举参照在测试文件里自行构造完整世界与 world 接口，不调用延迟展开实现；合法性参照与正式验证共用 PR03 权威语义。实验 E 现在只放行 4 种二值组合中的 2 种，并验证其余组合被条件记录覆盖 0 次。
 
 | 实验 | 实际结果 | 关键确定性计数 |
 |---|---|---|

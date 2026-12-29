@@ -15,6 +15,7 @@ from .dependencies import DependencyGraph, RuleDependency
 from .domains import Domain
 from .errors import ConstraintError, DomainError, EvidenceConflictError
 from .identity import AttributeAddress
+from .merge import EvidenceMerger
 from .resolution import ConditionRecord, JointResolution, QueryResult, ValueState, VariableResolution
 
 _UNSET = object()
@@ -67,14 +68,8 @@ class _ContextWorld:
         address = self._address(axis, subject)
         spec = self._context._specs.get(address)
         if spec is not None:
-            hard, _, status = self._context._evidence_for(spec)
-            if status is Status.BOTH:
-                return EffectiveValue(axis, subject, None, "analysis", None, (), Status.BOTH, "conflict", (), True)
-            value = self._assignment[address] if address in self._assignment else (
-                hard if hard is not _UNSET else None)
-            return EffectiveValue(axis, subject, value, "base" if value is not None else "analysis", None, (),
-                                  status if value is None else Status.TRUE,
-                                  "no-evidence" if value is None else "determined", (), value is None)
+            merged = self._context.merger.merge(spec, self._assignment)
+            return merged.to_effective_value(axis, subject)
         if self._context._runtime is not None:
             return EffectiveWorld(self._context._runtime).effective(axis, subject)
         value = self._context._runtime_value(axis, subject)
@@ -119,8 +114,13 @@ class AnalysisContext:
         self._rule_dependencies = {rule.rule_id: rule for rule in rule_dependencies}
         self._visibility_dependencies = {item.rule_id: item for item in visibility_dependencies}
         self._audit = AuditTrail()
+        self._merger = EvidenceMerger(self, _UNSET)
         self._engines = {}
         self._version = 0
+
+    @property
+    def merger(self):
+        return self._merger
 
     @property
     def context_version(self):
@@ -144,27 +144,8 @@ class AnalysisContext:
         return True if self._world_state is not None and entity_id in self._world_state.entities else None
 
     def _evidence_for(self, spec):
-        evidence = spec.evidence_status
-        negative = list(spec.negative_values)
-        hard = spec.explicit_hard
-        if self._world_state is not None:
-            attribute = self._world_state.attributes.get((spec.address.attribute, spec.address.entity_id))
-            if attribute is not None:
-                if attribute.status is Status.BOTH:
-                    evidence = Status.BOTH
-                elif evidence is not Status.BOTH and evidence is Status.UNKNOWN:
-                    evidence = attribute.status
-                negative.extend(c.value for c in attribute.candidates if c.negation and not c.support)
-                if attribute.resolution in ("determined", "assertion-only") and attribute.value is not None and hard is _UNSET:
-                    hard = attribute.value
-        if self._runtime is not None and spec.address.stage == "current" and spec.address.attribute != "existence":
-            current = EffectiveWorld(self._runtime).effective(spec.address.attribute, spec.address.entity_id)
-            if current.base_status is Status.BOTH:
-                evidence = Status.BOTH
-            if current.value is not None and current.source in ("event", "base", "base-assertion"):
-                hard = current.value
-        unique_negative = tuple(dict.fromkeys(negative))
-        return hard, unique_negative, evidence
+        hard, negative, status, _ = self._merger.base_facts(spec)
+        return hard, negative, status
 
     def add_variable(self, address, domain: Domain, *, base_value=_UNSET, negative_values=None,
                      evidence_status=None):
@@ -248,16 +229,12 @@ class AnalysisContext:
         return child
 
     def _values_for(self, spec):
-        hard, negative, status = self._evidence_for(spec)
-        if status is Status.BOTH:
+        merged = self._merger.merge(spec)
+        if merged.value_state == ValueState.BOTH or (merged.value_state == ValueState.DEFERRED and not merged.domain_complete):
             return None
-        if hard is not _UNSET:
-            return (hard,)
-        if spec.address in self._assumptions:
-            return (self._assumptions[spec.address],)
-        if not spec.domain.complete:
-            return None
-        return tuple(value for value in spec.domain.values if value not in negative)
+        if merged.value_state == ValueState.UNSATISFIABLE:
+            return ()
+        return merged.candidates
 
     def _relevant(self, initial) -> set[AttributeAddress]:
         relevant = set(initial)
@@ -560,6 +537,17 @@ class AnalysisContext:
             if address not in normalized or normalized[address] != expected:
                 return False
         constraint_vars = set().union(*(set(c.variables) for c in self._constraints)) if self._constraints else set()
+        for address, spec in self._specs.items():
+            merged = self._merger.merge(spec)
+            if merged.evidence_status is Status.BOTH:
+                return False
+            if address not in normalized:
+                return False
+            value = normalized[address]
+            if value in merged.negative_values or (spec.domain.complete and value not in spec.domain.values):
+                return False
+            if merged.hard and value != merged.value:
+                return False
         if constraint_vars <= set(normalized) and not self.constraints_satisfied(normalized):
             return False
         return True
