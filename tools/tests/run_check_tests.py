@@ -589,6 +589,24 @@ def _p2_scheduler_plan_case():
         f"字段 p2_scheduler_plan_O execute_plan 未在 -O 下报 assertions_disabled_plan：{proc.stdout}"
 
 
+
+def _p2_target_interpreter_opt_probe_case():
+    calls = []
+    def track_runner(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=_full_pass_stdout(cmd[1]), stderr="")
+    with tempfile.TemporaryDirectory() as tmp:
+        wrapper = Path(tmp) / "py-force-o"
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -O "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        rep = tc.execute_plan(tc.build_plan("case", "history", "H70"), out_dir=tmp,
+                              python=str(wrapper), runner=track_runner, manifest_errors=[])
+        assert rep["exit_code"] != 0 and rep.get("test_python_optimize") == 1 and \
+            "assertions_disabled" in json.dumps(rep["problems"], ensure_ascii=False), \
+            f"字段 p2_target_interpreter_opt 包装器强制 -O 未被探测拦截：{rep['problems']}"
+        assert calls == [], f"字段 p2_target_interpreter_opt_no_run 探测到 optimize=1 后仍跑了测试：{calls}"
+
+
 def _p2_child_env_strip_case():
     cleaned_env = tc.clean_child_env("case", base_env={"PYTHONOPTIMIZE": "2", "PATH": os.environ["PATH"]})
     child_probe = subprocess.run([sys.executable, "-c", "import sys, os; print('OPT', sys.flags.optimize, os.environ.get('PYTHONOPTIMIZE'))"],
@@ -622,8 +640,8 @@ def check_p2_assertion_optimize_guards():
     assert kept.returncode != 0 and "AssertionError" in kept.stderr and "SHOULD_NOT_PRINT" not in kept.stdout, \
         "字段 p2_assert_premise 非优化模式 assert False 未抛 AssertionError"
     for fn in (_p2_native_guard_case, _p2_must_fail_cases, _p2_guard_self_case,
-               _p2_scheduler_main_case, _p2_scheduler_plan_case, _p2_child_env_strip_case,
-               _p2_execute_plan_strip_case, _p2_report_optimize_case):
+               _p2_scheduler_main_case, _p2_scheduler_plan_case, _p2_target_interpreter_opt_probe_case,
+               _p2_child_env_strip_case, _p2_execute_plan_strip_case, _p2_report_optimize_case):
         fn()
 
 
