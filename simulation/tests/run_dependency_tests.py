@@ -506,7 +506,13 @@ def check_d20():
 
 
 def check_d21():
-    ctx = AnalysisContext("existence", runtime=micro_runtime(), rule_dependencies=[custody_dep()])
+    w = micro_world()
+    w.entities["other"] = Entity("other", "item", "other", "unconfirmed")
+    rt = create_runtime(w)
+    rt.advance_clock(5)
+    assert __import__("simulation.execution.effective", fromlist=["EffectiveWorld"]).EffectiveWorld(rt).existence_of("other")[0] is Status.UNKNOWN, \
+        "字段 fixture D21 实体 other 存在性应为 Unknown 才允许候选展开"
+    ctx = AnalysisContext("existence", runtime=rt, rule_dependencies=[custody_dep()])
     other_cust = AttributeAddress("other", "custodian")
     item_loc = AttributeAddress("other", "location")
     exist = AttributeAddress("other", "existence")
@@ -519,6 +525,10 @@ def check_d21():
     result = ctx.evaluate_event(CustodyTransferRule(), prop, dependency=custody_dep())
     assert item_loc in result.expanded_addresses and exist in result.expanded_addresses, \
         "字段 existence_dependency 物品位置或存在性依赖遗漏"
+    for r in result.records:
+        item_status = dict(r.outcome["conditions"])["item_exists"]
+        expected = "True" if r.fixed[exist] is True else "False"
+        assert item_status == expected, f"字段 existence_candidate 候选存在值未决定 item_exists：{item_status} != {expected}"
 
 
 def check_d22():
@@ -1216,6 +1226,282 @@ def check_experiment_r():
     else:
         raise AssertionError("字段 frozen_result QueryResult 字段可被整体替换")
 
+def check_p14():
+    extra = AttributeAddress("unrelated-item", "location")
+    snapshots = []
+    for values in (("dock", "warehouse"), ("warehouse", "dock")):
+        ctx = base_experiment_context()
+        ctx.add_variable(extra, Domain.enumeration(values))
+        ctx.add_constraint(CandidateRestriction(extra, ("warehouse",)))
+        res = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+        assert res.value_state == ValueState.RESOLVED and res.coverage_complete is True and \
+            res.complete_worlds == 16 and res.condition_records > 0, \
+            f"字段 perm14_independent 无关受约束变量排列改变覆盖结论：{values} -> {res.value_state}/{res.coverage_complete}/{res.complete_worlds}"
+        for r in res.records:
+            full = {CUST: r.fixed[CUST], WL: r.fixed[WL], extra: "warehouse"}
+            assert ctx.matches(r, {**full, ZL: "dock", UL: "dock"}) is True
+        snapshots.append([(dict(r.fixed), r.to_dict()["outcome"]) for r in res.records])
+    assert snapshots[0] == snapshots[1], "字段 perm14_independent 调换候选顺序改变了条件记录集合"
+
+    # 多跳约束链回溯后的补全同样不能退化成候选首值
+    u1 = AttributeAddress("chain-1", "v")
+    u2 = AttributeAddress("chain-2", "v")
+    for v1, v2 in ((("a", "b"), ("x", "y")), (("b", "a"), ("y", "x"))):
+        ctx2 = base_experiment_context()
+        ctx2.add_variable(u1, Domain.enumeration(v1))
+        ctx2.add_variable(u2, Domain.enumeration(v2))
+        ctx2.add_constraint(AllowedCombinations(({u1: "b", u2: "y"}, {u1: "a", u2: "y"})))
+        # 再加一条只允许 (a, y) 的收缩，迫使回溯跳过前两组候选
+        ctx2.add_constraint(AllowedCombinations(({u1: "a", u2: "y"},)))
+        r2 = ctx2.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+        assert r2.value_state == ValueState.RESOLVED and r2.coverage_complete is True, \
+            f"字段 perm14_chain 链式约束回溯赋值未保留用于验证：{r2.value_state}"
+
+
+def check_p15():
+    q = AttributeAddress("q-empty", "flag")
+    b = AttributeAddress("b-normal", "flag")
+    ctx = AnalysisContext("p15-empty", runtime=micro_runtime())
+    ctx.add_variable(q, Domain.empty())
+    ctx.add_variable(b, Domain.boolean())
+    assert ctx.resolve(q).value_state == ValueState.UNSATISFIABLE, "字段 p15_single 空值域单查应 Unsatisfiable"
+    joint = ctx.resolve_joint((q, b))
+    assert joint.value_state == ValueState.UNSATISFIABLE and joint.combinations == (), \
+        f"字段 p15_joint 含空值域的联合查询返回了空赋值或可行组合：{joint.value_state}/{joint.combinations}"
+    joint_single = ctx.resolve_joint((q,))
+    assert joint_single.value_state == ValueState.UNSATISFIABLE and joint_single.combinations == (), \
+        "字段 p15_joint 单空域联合查询未返回零组合"
+
+    baseline = ctx.full_expansion_baseline(CustodyTransferRule(), proposal())
+    assert baseline.complete_worlds == 0 and baseline.compatible_worlds == 0 and baseline.evaluation_calls == 0, \
+        f"字段 p15_baseline 空值域完整基线三项计数未全为 0：{baseline}"
+
+    # 原始四变量实验加一件空值域无关物品：完整基线不得出现 complete=0 而 compatible=8
+    four = base_experiment_context()
+    empty_extra = AttributeAddress("empty-extra", "location")
+    four.add_variable(empty_extra, Domain.empty())
+    b4 = four.full_expansion_baseline(CustodyTransferRule(), proposal())
+    assert b4.complete_worlds == 0 and b4.compatible_worlds == 0 and b4.evaluation_calls == 0, \
+        f"字段 p15_baseline 四变量加空域基线计数不一致：{b4}"
+
+    # 全部候选被明确否定排除也等价于零候选
+    all_neg = AnalysisContext("p15-neg", runtime=micro_runtime())
+    all_neg.add_variable(q, Domain.enumeration(("a", "b")), negative_values=("a", "b"))
+    jn = all_neg.resolve_joint((q,))
+    assert jn.value_state == ValueState.UNSATISFIABLE and jn.combinations == (), \
+        "字段 p15_neg_all 候选全否定后联合查询仍返回组合"
+    bn = all_neg.full_expansion_baseline(CustodyTransferRule(), proposal())
+    assert bn.complete_worlds == 0 and bn.compatible_worlds == 0 and bn.evaluation_calls == 0, \
+        "字段 p15_neg_all 候选全否定基线计数未归零"
+
+    # 数学单位元区分：没有任何需要展开的变量时恰有一个空赋值
+    unit_ctx = AnalysisContext("p15-unit", runtime=micro_runtime())
+    unit = unit_ctx.resolve_joint(())
+    assert unit.value_state == ValueState.RESOLVED and unit.combinations == ({},), \
+        f"字段 p15_unit 零变量联合查询未返回唯一空赋值：{unit}"
+
+
+def _obs_world(zloc):
+    world = handover_world(destroy=False)
+    base_ev = world.attributes[("location", "lamp")].candidates[0].support
+    if zloc == "dock" or zloc == "warehouse":
+        world.attributes[("location", "zhao")] = Attribute(
+            "location", "zhao", (Candidate(zloc, support=base_ev),))
+    elif zloc == "both":
+        alt_ev = (_support_evidence("ev-zloc-alt", when_sort=1.0),)
+        world.attributes[("location", "zhao")] = Attribute(
+            "location", "zhao", (Candidate("dock", support=base_ev), Candidate("warehouse", support=alt_ev)))
+    return world
+
+
+def _pr04_received_for_zhao(world, vis_rule, observer="zhao"):
+    from simulation.cognition import CognitionEngine
+    rt = create_runtime(world)
+    rt.advance_clock(5)
+    eng = CognitionEngine(rt, visibility_rules=[vis_rule])
+    res = ExecutionEngine(rt, rules=[CustodyTransferRule()]).execute(proposal(), rt)
+    assert res.status == "Committed", f"字段 fixture PR04 交接未提交：{res.reasons}"
+    eng.sync()
+    return len(eng.view_for(observer).observations) > 0
+
+
+def check_p16():
+    sight = visibility_rule()
+    notice = VisibilityRule(rule_id="notice-zhao", event_type="custody_transfer",
+        observation_type="public_notice", receiver_mode="audience", audience=("zhao",),
+        require_same_location=False, visible_fields=("custodian",), label="公开公告")
+    roles_no_loc = VisibilityRule(rule_id="roles-notify", event_type="custody_transfer",
+        observation_type="notification", receiver_mode="roles", match_roles=("receiver",),
+        require_same_location=False, visible_fields=("custodian",), label="角色通知")
+    roles_loc = VisibilityRule(rule_id="roles-same-loc", event_type="custody_transfer",
+        observation_type="witness", receiver_mode="roles", match_roles=("receiver",),
+        require_same_location=True, visible_fields=("custodian",), label="同地角色观察")
+
+    # PR04 实际执行 vs PR06 候选观察差分（对同一具体世界的未提交前状态求候选观察）
+    for zloc in ("dock", "warehouse", None, "both"):
+        w = _obs_world(zloc)
+        for vis in (sight, notice, roles_no_loc, roles_loc):
+            observer = "wang" if vis.receiver_mode == "roles" else "zhao"
+            pr04_got = _pr04_received_for_zhao(w, vis, observer=observer)
+            rt_lazy = create_runtime(w)
+            rt_lazy.advance_clock(5)
+            ctx = AnalysisContext("p16-diff", runtime=rt_lazy, rule_dependencies=[custody_dep()])
+            obs = ctx.evaluate_observation(vis, CustodyTransferRule(), proposal(), (observer,),
+                                           event_dependency=custody_dep())
+            assert obs.records and obs.coverage_complete is True, \
+                f"字段 p16_pr04_parity 具体世界 {zloc} 规则 {vis.rule_id} 候选观察未完整求值：{obs.value_state}"
+            pr06_got = all(r.outcome["observations"][observer] is True for r in obs.records) or \
+                any(r.outcome["observations"][observer] is True for r in obs.records)
+            # 具体世界无候选未决时所有记录一致，取首条核对并确认全部一致
+            flags = {r.outcome["observations"][observer] for r in obs.records}
+            assert len(flags) == 1, "字段 p16_diff_deterministic 具体世界观察结果不应因无关分支变化"
+            pr06_bool = obs.records[0].outcome["observations"][observer] is True
+            assert pr06_bool == pr04_got, \
+                f"字段 p16_pr04_parity zloc={zloc} 规则={vis.rule_id} PR04={pr04_got} PR06={pr06_bool} (status={obs.records[0].outcome['observation_status']})"
+            del pr06_got
+
+    # 非位置公告面对 Unknown / 开放未决 / Both 观察者位置仍应观察成功，且不展开、不合并 ZL
+    for label, domain, extra_kw in (
+            ("unknown-runtime", None, {}),
+            ("open-domain", Domain.open_unknown(), {}),
+            ("both-spec", Domain.enumeration(("dock", "warehouse")), {"evidence_status": Status.BOTH})):
+        ctx = base_experiment_context()
+        ctx.add_variable(CUST, Domain.single("li"), base_value="li")
+        ctx.add_variable(WL, Domain.single("dock"), base_value="dock")
+        if domain is not None:
+            ctx.add_variable(ZL, domain, **extra_kw)
+        obs_merges = []
+        orig_merge = ctx.merger.merge
+        ctx.merger.merge = lambda spec, assignment=None: (obs_merges.append(spec.address) or orig_merge(spec, assignment))
+        orig_outcome = ctx._event_outcome
+        in_outcome = []
+        def scoped_outcome(*args, **kwargs):
+            start = len(obs_merges)
+            out = orig_outcome(*args, **kwargs)
+            in_outcome.extend(obs_merges[start:])
+            return out
+        ctx._event_outcome = scoped_outcome
+        res = ctx.evaluate_observation(notice, CustodyTransferRule(), proposal(), ("zhao",),
+                                       event_dependency=custody_dep())
+        assert res.value_state == ValueState.RESOLVED and res.coverage_complete is True and res.records and \
+            all(r.outcome["observations"]["zhao"] is True and r.outcome["observation_status"]["zhao"] == "True"
+                for r in res.records), \
+            f"字段 p16_notice_{label} 不要求同地的公告被观察者位置拖成非 True：{res.value_state}/{[r.outcome['observation_status'] for r in res.records]}"
+        assert ZL not in res.expanded_addresses and ZL not in in_outcome and \
+            all(ZL not in r.fixed for r in res.records), \
+            f"字段 p16_notice_no_dep_{label} 非位置公告仍展开或在观察求值中合并了观察者位置变量"
+
+    # 不限制位置的角色通知：用不读接收者位置的事件规则隔离观察依赖，接收者位置开放也不展开
+    from simulation.execution.rules import value_condition, EffectSpec
+    class CustOnlyRule(EventRule):
+        rule_id = "cust-only"
+        version = 1
+        event_type = "custody_transfer"
+        read_axes = ("custodian",)
+        write_axes = ("custodian",)
+        input_spec = "cust-only test"
+        def check_inputs(self, proposal):
+            return ()
+        def preconditions(self, proposal, world):
+            return (value_condition("is-cust", world.effective("custodian", "lamp"), "li", "cust"),)
+        def effects(self, proposal, world):
+            return (EffectSpec("custodian", "lamp", "wang"),)
+    role_ctx = AnalysisContext("roles-no-loc", runtime=micro_runtime(), origin_id="roles-origin")
+    role_cust = AttributeAddress("lamp", "custodian", origin_id="roles-origin")
+    role_wl = AttributeAddress("wang", "location", origin_id="roles-origin")
+    role_ctx.add_variable(role_cust, Domain.single("li"))
+    role_ctx.add_variable(role_wl, Domain.open_unknown())
+    cust_only_dep = RuleDependency.from_event_rule(CustOnlyRule(), complete=True)
+    r_obs = role_ctx.evaluate_observation(roles_no_loc, CustOnlyRule(), proposal(), ("wang",),
+                                          event_dependency=cust_only_dep)
+    assert r_obs.coverage_complete is True and r_obs.records and role_wl not in r_obs.expanded_addresses and \
+        all(r.outcome["observations"]["wang"] is True for r in r_obs.records), \
+        f"字段 p16_roles_no_loc 角色通知错误依赖了接收者位置：{r_obs.value_state}"
+
+    # 对照：明确要求同地点的接收者观察仍需位置；现场目击开放域仍 Unsupported
+    need_loc_notice = VisibilityRule(rule_id="aud-same-loc", event_type="custody_transfer",
+        observation_type="witness", receiver_mode="audience", audience=("zhao",),
+        require_same_location=True, visible_fields=("custodian",), label="需同地观众")
+    ctx_req = base_experiment_context()
+    ctx_req.add_variable(CUST, Domain.single("li"), base_value="li")
+    ctx_req.add_variable(WL, Domain.single("dock"), base_value="dock")
+    ctx_req.add_variable(ZL, Domain.open_unknown())
+    req_res = ctx_req.evaluate_observation(need_loc_notice, CustodyTransferRule(), proposal(), ("zhao",),
+                                           event_dependency=custody_dep())
+    assert req_res.value_state == ValueState.UNSUPPORTED and req_res.coverage_complete is False, \
+        "字段 p16_same_loc_required 要求同地点的观察在开放位置下仍应保守未验证"
+
+
+def check_p17():
+    from simulation.execution.effective import EffectiveWorld
+    rt = create_runtime(handover_world(destroy=False))
+    rt.advance_clock(5)
+    assert EffectiveWorld(rt).existence_of("lamp")[0] is Status.TRUE, "字段 fixture 铜灯存在性应为 True"
+    exist_lamp = AttributeAddress("lamp", "existence")
+
+    # 有效证据 True：即使注册开放未知域或布尔域也固定存在，交接保持 Valid
+    for domain in (Domain.open_unknown(), Domain.boolean()):
+        ctx = AnalysisContext("exist-true", runtime=rt, rule_dependencies=[custody_dep()])
+        ctx.add_variable(exist_lamp, domain)
+        res_var = ctx.resolve(exist_lamp)
+        assert res_var.value_state == ValueState.RESOLVED and res_var.value is True, \
+            f"字段 p17_true_fixed 有效存在 True 未固定存在：{res_var.value_state}/{res_var.value}"
+        ev = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+        assert ev.value_state == ValueState.RESOLVED and ev.coverage_complete is True and ev.records and \
+            all(r.outcome["verdict"] == "valid" for r in ev.records) and exist_lamp not in ev.expanded_addresses, \
+            f"字段 p17_true_handover 注册存在变量后交接资格被改变：{ev.value_state}/{[r.outcome['verdict'] for r in ev.records]}"
+
+    true_ctx = AnalysisContext("exist-true-guard", runtime=rt)
+    true_ctx.add_variable(exist_lamp, Domain.boolean())
+    for fn in (lambda: true_ctx.add_variable(exist_lamp, Domain.boolean(), base_value=False),
+               lambda: true_ctx.assume(exist_lamp, False)):
+        try:
+            fn()
+        except EvidenceConflictError:
+            pass
+        else:
+            raise AssertionError("字段 p17_true_guard 有效存在 True 被 base_value/assume False 覆盖")
+
+    # 有效证据 Unknown：允许展开；显式 base_value=True 后固定为 True，False 不得成为候选或通过匹配
+    w_unk = micro_world()
+    w_unk.entities["other"] = Entity("other", "item", "other", "unconfirmed")
+    rt_unk = create_runtime(w_unk)
+    rt_unk.advance_clock(5)
+    assert EffectiveWorld(rt_unk).existence_of("other")[0] is Status.UNKNOWN
+    exist_other = AttributeAddress("other", "existence")
+    u_ctx = AnalysisContext("exist-unknown-fixed", runtime=rt_unk, rule_dependencies=[custody_dep()])
+    u_ctx.add_variable(exist_other, Domain.boolean(), base_value=True)
+    u_var = u_ctx.resolve(exist_other)
+    assert u_var.value_state == ValueState.RESOLVED and u_var.candidates == (True,), \
+        f"字段 p17_unknown_base_value base_value=True 后仍保留多个候选：{u_var.candidates}"
+    ev_u = u_ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    assert ev_u.records, "字段 fixture 存在变量匹配测试应有条件记录"
+    rec = ev_u.records[0]
+    assert u_ctx.matches(rec, {exist_other: True}) is True and u_ctx.matches(rec, {exist_other: False}) is False, \
+        "字段 p17_unknown_match base_value=True 后 False 赋值仍能通过 matches"
+
+    free_u = AnalysisContext("exist-unknown-free", runtime=rt_unk)
+    free_u.add_variable(exist_other, Domain.boolean())
+    jf = free_u.resolve_joint((exist_other,))
+    assert jf.value_state == ValueState.RESOLVED and len(jf.combinations) == 2, \
+        "字段 p17_unknown_expand 有效存在 Unknown 时未允许布尔候选展开"
+    free_u.assume(exist_other, False)
+    assert free_u.resolve(exist_other).value is False, "字段 p17_unknown_assume 存在 Unknown 时假设 False 未生效"
+
+    # False 与 Both 复核对称性
+    both_w = micro_world()
+    ev1 = _support_evidence("ev-ex-b1", 1.0)
+    ev2 = _support_evidence("ev-ex-b2", 1.0)
+    from simulation.evidence import Claim, Existence
+    both_w.existences["lamp"] = Existence("lamp", created=Claim("created", support=(ev1,), negation=(ev2,)))
+    rt_both = create_runtime(both_w)
+    rt_both.advance_clock(5)
+    assert EffectiveWorld(rt_both).existence_of("lamp")[0] is Status.BOTH
+    b_ctx = AnalysisContext("exist-both-fixed", runtime=rt_both)
+    b_ctx.add_variable(exist_lamp, Domain.open_unknown())
+    assert b_ctx.resolve(exist_lamp).value_state == ValueState.BOTH, "字段 p17_both 存在 Both 被候选覆盖"
+
+
 CHECKS = [
     ("D01 属性地址稳定与阶段来源区分", check_d01),
     ("D02 属性身份与变量值及历史身份区分", check_d02),
@@ -1261,6 +1547,10 @@ CHECKS = [
     ("实验 P 多来源严格隔离与禁止排序回退", check_experiment_p),
     ("实验 Q 实际事件求值计数独立核对", check_experiment_q),
     ("实验 R 条件记录深层不可变", check_experiment_r),
+    ("P14 无关受约束变量候选排列不变性", check_p14),
+    ("P15 空值域联合展开与完整基线一致", check_p15),
+    ("P16 非位置观察与 PR04 执行差分", check_p16),
+    ("P17 存在性 True False Unknown 对称合并", check_p17),
 ]
 
 

@@ -21,6 +21,11 @@ from .resolution import ConditionRecord, JointResolution, QueryResult, ValueStat
 _UNSET = object()
 
 
+def _visibility_needs_location(vis_rule) -> bool:
+    return bool(getattr(vis_rule, "require_same_location", False) or
+                getattr(vis_rule, "receiver_mode", None) == "at_location")
+
+
 @dataclass(frozen=True)
 class BaselineReport:
     complete_worlds: int
@@ -276,6 +281,7 @@ class AnalysisContext:
         branch_values = {}
         fixed_values = {}
         open_unresolved = []
+        zero_candidate = False
         deferred_set = self._deferred_addresses()
         for address in sorted(relevant, key=lambda a: a.key()):
             spec = self._specs[address]
@@ -283,12 +289,17 @@ class AnalysisContext:
             if merged.value_state == ValueState.BOTH:
                 fixed_values[address] = None
                 continue
+            if merged.value_state == ValueState.UNSATISFIABLE or (merged.domain_complete and not merged.candidates):
+                zero_candidate = True
+                break
             if merged.value_state == ValueState.DEFERRED and not merged.domain_complete:
                 open_unresolved.append(address)
             elif address in deferred_set:
                 branch_values[address] = merged.candidates
             elif merged.candidates:
                 fixed_values[address] = merged.candidates[0]
+        if zero_candidate:
+            return [], (), {}, 0, {}
         if open_unresolved:
             return None, tuple(open_unresolved), {}, 0, {}
         keys = sorted(branch_values, key=lambda a: a.key())
@@ -376,24 +387,28 @@ class AnalysisContext:
         observation_status = {}
         if include_observation and visibility is not None:
             vis_rule = visibility[0]
+            needs_location = _visibility_needs_location(vis_rule)
             for observer in visibility[1]:
                 candidates = vis_rule.candidate_receivers(proposal)
                 if observer not in candidates:
                     obs_status = Status.FALSE
                 else:
-                    loc_eff = world.effective("location", observer)
-                    if loc_eff.base_status is Status.BOTH or loc_eff.base_resolution == "conflict":
-                        loc_status = Status.BOTH
-                    elif loc_eff.value is None:
-                        loc_status = Status.UNKNOWN if loc_eff.base_status is not Status.FALSE else Status.FALSE
-                    else:
-                        loc_status = Status.TRUE if vis_rule.allows_receiver(proposal, loc_eff.value) else Status.FALSE
                     event_status = (Status.BOTH if vr.verdict == "conflict" else
                                     Status.TRUE if legal is True else (Status.FALSE if legal is False else Status.UNKNOWN))
-                    statuses = {event_status, loc_status}
-                    obs_status = (Status.BOTH if Status.BOTH in statuses else
-                                  Status.FALSE if Status.FALSE in statuses else
-                                  Status.UNKNOWN if Status.UNKNOWN in statuses else Status.TRUE)
+                    if needs_location:
+                        loc_eff = world.effective("location", observer)
+                        if loc_eff.base_status is Status.BOTH or loc_eff.base_resolution == "conflict":
+                            loc_status = Status.BOTH
+                        elif loc_eff.value is None:
+                            loc_status = Status.UNKNOWN if loc_eff.base_status is not Status.FALSE else Status.FALSE
+                        else:
+                            loc_status = Status.TRUE if vis_rule.allows_receiver(proposal, loc_eff.value) else Status.FALSE
+                        statuses = {event_status, loc_status}
+                        obs_status = (Status.BOTH if Status.BOTH in statuses else
+                                      Status.FALSE if Status.FALSE in statuses else
+                                      Status.UNKNOWN if Status.UNKNOWN in statuses else Status.TRUE)
+                    else:
+                        obs_status = event_status
                 observation_status[observer] = obs_status.value
                 observations[observer] = True if obs_status is Status.TRUE else (False if obs_status is Status.FALSE else None)
         return {
@@ -442,10 +457,11 @@ class AnalysisContext:
         initial = self._initial_event_variables(dep, proposal, stage)
         if visibility is not None:
             vis, observers = visibility
-            targets = set(observers) | set(vis.candidate_receivers(proposal))
-            initial.update(address for address in self._specs if address.stage == stage and
-                           address.origin_id == self._origin_id and
-                           address.attribute == "location" and address.entity_id in targets)
+            if _visibility_needs_location(vis):
+                targets = set(observers) | set(vis.candidate_receivers(proposal))
+                initial.update(address for address in self._specs if address.stage == stage and
+                               address.origin_id == self._origin_id and
+                               address.attribute == "location" and address.entity_id in targets)
         relevant = self._relevant(initial)
         global_state, global_checks, complete_worlds, global_witness = self._global_analysis(budget)
         fields = self._base_fields(rule, trigger, relevant, complete_worlds, global_state, global_checks)
@@ -592,15 +608,17 @@ class AnalysisContext:
                 if key in assignment and assignment[key] != expected:
                     return False
             seed = dict(assignment)
-            if not self._extend_constraints(seed, constraint_vars):
+            full = self._constraint_extension(seed, constraint_vars)
+            if full is None:
                 return False
-            full = dict(seed)
             for address, spec in self._specs.items():
                 if address in full:
                     continue
                 merged = self._merger.merge(spec)
                 if merged.candidates:
                     full[address] = merged.candidates[0]
+                elif merged.value_state == ValueState.BOTH and spec.domain.complete and spec.domain.values:
+                    full[address] = spec.domain.values[0]
                 elif spec.domain.complete is False:
                     placeholder = "__open-world-value__"
                     while placeholder in merged.negative_values:
@@ -612,21 +630,23 @@ class AnalysisContext:
                 return False
         return True
 
-    def _extend_constraints(self, seed, constraint_vars) -> bool:
+    def _constraint_extension(self, seed, constraint_vars):
         missing = [address for address in constraint_vars if address not in seed and address in self._specs]
         current = dict(seed)
 
         def backtrack(index):
             if index == len(missing):
-                return self.constraints_satisfied(current)
+                return dict(current) if self.constraints_satisfied(current) else None
             address = missing[index]
             merged = self._merger.merge(self._specs[address])
             for value in merged.candidates:
                 current[address] = value
-                if self._constraints_partial_ok(current) and backtrack(index + 1):
-                    return True
+                if self._constraints_partial_ok(current):
+                    found = backtrack(index + 1)
+                    if found is not None:
+                        return found
             current.pop(address, None)
-            return False
+            return None
 
         return backtrack(0)
 
@@ -657,7 +677,12 @@ class AnalysisContext:
         for address, spec in self._specs.items():
             merged = self._merger.merge(spec)
             if merged.value_state == ValueState.BOTH or merged.evidence_status is Status.BOTH:
-                return False
+                if address not in normalized:
+                    return False
+                b_value = normalized[address]
+                if b_value in spec.negative_values or (spec.domain.complete and b_value not in spec.domain.values):
+                    return False
+                continue
             if address not in normalized:
                 return False
             value = normalized[address]

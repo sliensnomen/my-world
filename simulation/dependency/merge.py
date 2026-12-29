@@ -51,15 +51,13 @@ class EvidenceMerger:
         source = "explicit" if hard is not self._unset else "none"
         if self._is_current_existence(spec):
             ex_status, _, _ = EffectiveWorld(context._runtime).existence_of(spec.address.entity_id)
-            if ex_status is Status.BOTH:
+            if ex_status is Status.BOTH or evidence is Status.BOTH:
                 return self._unset, tuple(negative), Status.BOTH, "effective-existence"
             if ex_status is Status.FALSE:
                 negs = tuple(dict.fromkeys((True, *(n for n in negative if n is not False))))
                 return False, negs, Status.FALSE, "effective-existence"
-            if ex_status is Status.TRUE and hard is self._unset:
-                source = "effective-existence"
-            if ex_status is Status.UNKNOWN and hard is self._unset:
-                evidence = Status.UNKNOWN
+            if ex_status is Status.TRUE:
+                return True, tuple(negative), Status.TRUE, "effective-existence"
             return hard, tuple(dict.fromkeys(negative)), evidence, source
         if context._world_state is not None:
             attribute = context._world_state.attributes.get((spec.address.attribute, spec.address.entity_id))
@@ -91,33 +89,7 @@ class EvidenceMerger:
         chosen = assigned_value if assigned else assumed_value
         has_chosen = chosen is not self._unset
 
-        if self._is_current_existence(spec):
-            ex_status, _, _ = EffectiveWorld(context._runtime).existence_of(spec.address.entity_id)
-            negative = (tuple(dict.fromkeys((True, *(n for n in spec.negative_values if n is not False))))
-                        if ex_status is Status.FALSE else spec.negative_values)
-            if ex_status is Status.BOTH or spec.evidence_status is Status.BOTH:
-                return MergedEvidence(ValueState.BOTH, Status.BOTH, (), domain.complete, None, False,
-                                      "effective-existence", negative)
-            if ex_status is Status.FALSE:
-                return MergedEvidence(ValueState.RESOLVED, Status.FALSE, (False,), domain.complete, False, True,
-                                      "effective-existence", negative)
-            if has_chosen:
-                if chosen in negative or (ex_status is Status.TRUE and chosen is False):
-                    return MergedEvidence(ValueState.BOTH, Status.BOTH, (), domain.complete, None, False,
-                                          "candidate-vs-existence", negative)
-                source = "assumption" if (assumed_value is not self._unset and chosen == assumed_value) else "candidate"
-                return MergedEvidence(ValueState.RESOLVED, Status.TRUE, (chosen,), domain.complete,
-                                      chosen, False, source, negative)
-            if not domain.complete:
-                return MergedEvidence(ValueState.DEFERRED, Status.UNKNOWN, (), False, None, False, "open-domain", negative)
-            candidates = tuple(v for v in domain.values
-                               if v not in negative and not (ex_status is Status.TRUE and v is False))
-            if not candidates:
-                return MergedEvidence(ValueState.UNSATISFIABLE, Status.UNKNOWN, (), True, None, False,
-                                      "negative-filter", negative)
-            return MergedEvidence(ValueState.DEFERRED, Status.TRUE if ex_status is Status.TRUE else Status.UNKNOWN,
-                                  candidates, True, None, False, "domain", negative)
-
+        # 存在性与普通属性共用同一硬值/否定/候选优先级；base_facts 已把有效 True/False 映射为硬值
         hard, negative, status, source = self.base_facts(spec)
         if status is Status.BOTH:
             return MergedEvidence(ValueState.BOTH, Status.BOTH, (), domain.complete, None, False,

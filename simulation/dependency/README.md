@@ -24,8 +24,18 @@ PR01 基础证据、PR03 正式事件当前值和 PR06 候选/假设先经 `ctx.
 - PR03 正式事件覆盖和 PR01 硬值优先于候选赋值；PR06 假设只作用于真正未决变量，且只在本运行时/时钟位置有效。
 - 候选或假设与硬值/明确否定冲突时合并为 `Both`，不静默改成假设值或否定值。
 - `resolve`、`_ContextWorld`（供 PR03 `validate` 和可见性规则使用）、观察者位置读取和 `matches` 都经过同一 `EvidenceMerger.merge`。
-- 存在性（`attribute="existence"` 且 `stage="current"`）直接继承 `EffectiveWorld.existence_of` 的四值：已销毁（`False`）是硬 False，变量注册、`base_value=True`、`assume(True)` 或候选赋值都不能复活；`Both` 保留 `Both`；未注册存在变量时也直接返回 `EffectiveWorld.existence_of` 的原始四值，不把 `Both` 降级成 `Unknown`。
-- 观察者位置的 `Unknown` 和 `Both` 独立保留在 `outcome["observation_status"]`（取值 `"Unknown"` / `"Both"`），对应 `observations` 为 `None`（不等于不可观察的 `False`）；四值优先级沿用 PR03 `Both > False > Unknown > True`。
+- 存在性（`attribute="existence"` 且 `stage="current"`）统一继承 `EffectiveWorld.existence_of` 的四值，True 与 False 对称：
+
+  | 有效存在证据 | 合并与候选规则 |
+  |---|---|
+  | `True` | 固定存在（硬值 True）：不进分支，`resolve` 为 `Resolved/True`，域外开放域不影响它；`base_value=False` 与 `assume(False)` 抛 `EvidenceConflictError` |
+  | `False` | 固定不存在（硬值 False）：`base_value=True`、`assume(True)` 抛 `EvidenceConflictError`，候选 True 不能复活 |
+  | `Both` | 保留 `Both` 冲突，不被候选或 `base_value` 裁决；依赖它的查询产生冲突 |
+  | `Unknown` | 才允许按有限候选、`base_value` 或 `assume` 展开；显式 `base_value=True` 后只有 True 候选，False 不匹配 `matches` |
+
+  未注册存在变量时 `_ContextWorld.existence_of` 也直接返回 `EffectiveWorld.existence_of` 的原始四值（含 `Both`，不降级成 `Unknown`）。
+- 观察位置依赖完全由 `VisibilityRule` 决定（与 PR04 `allows_receiver` 同口径）：`receiver_mode == "at_location"`（现场目击）或 `require_same_location=True` 时才把观察者位置纳入初始相关变量并读取其位置；指定接收者的公告（`audience`）和不要求同地点的角色通知（`roles`）不读取、不展开观察者位置变量。因此不要求同地的公告面对观察者位置 `Unknown`、开放未决或 `Both` 仍能正常得出观察结果，不会被 `Unsupported` 或位置冲突拖垮。
+- 需要位置时，观察者位置的 `Unknown` 和 `Both` 独立保留在 `outcome["observation_status"]`（取值 `"Unknown"` / `"Both"`），对应 `observations` 为 `None`（不等于不可观察的 `False`）；四值优先级沿用 PR03 `Both > False > Unknown > True`。
 - `matches` 复用合并结果检查硬值、明确否定和上下文约束，并拒绝跨版本记录（`runtime_token`、`context_version`、`dependency_version`、`context_id`、`history_ref` 任一不符即 `False`）。普通封闭值域只是注册时点的候选生成集合，不是永久类型约束：正式事件产生域外新值（如保管人变成王五）后，硬值优先，`matches` 不按旧值域拒绝该硬值；永久类型约束应由 PR03 规则在执行器提交前检查。
 
 L0–L2 是属性建立层次，不是未来的六级模拟精度。历史身份由上下文 `history_ref` 单独记录，与属性地址、变量身份 `VariableId` 和取值都不混用。
@@ -81,7 +91,7 @@ result = ctx.evaluate_event(CustodyTransferRule(), proposal, dependency=binding)
 
 - PR01：硬证据、明确否定和 `Both` 不能被候选覆盖；`EffectiveWorld` 只作基础值读取。
 - PR02/PR03：事件合法性直接调用 PR03 权威入口 `ExecutionEngine.validate(proposal, world=...)`（该方法新增可选 world 视图参数，默认仍用 `EffectiveWorld`）。时间条件、因果父事件、`registry` 版本检查及 `ValidationResult.summarize` 的 `Both > False > Unknown > True` 优先级与正式验证完全一致。当前阶段变量动态读取 `EffectiveWorld`（含后续正式事件覆盖），不复用初始化时的旧快照值；不调用执行器提交正式事件。
-- PR04：只复用 `VisibilityRule` 的接收者、位置条件和版本声明计算“能否观察”。不调用 `CognitionEngine` 写观察或信念，人物不会知道系统做过假设。
+- PR04：只复用 `VisibilityRule` 的 `candidate_receivers`、位置条件（`allows_receiver` 同口径）和版本声明计算“能否观察”。不调用 `CognitionEngine` 写观察或信念，人物不会知道系统做过假设。测试中用真实 `CognitionEngine(rt, visibility_rules=[...])` 提交事件并 `sync()`，与 PR06 对提交前同一世界的候选观察做差分对照。
 - PR05：上下文可以绑定分支的 `branch.runtime`（只读引用），也可为多个候选分支各建独立 `AnalysisContext`。PR05 快照格式不变；分析上下文不跨进程恢复，跨进程后必须新建上下文重新计算，不能复用旧条件记录。
 
 ## 实验与确定性计数
@@ -90,7 +100,7 @@ result = ctx.evaluate_event(CustodyTransferRule(), proposal, dependency=binding)
 python3 simulation/tests/run_dependency_tests.py
 ```
 
-测试共 44 项，覆盖 D01–D26 和实验 A–R。D26 做定向断言：对指定地址、指定读取路径和指定结果字段同时核对「经过统一合并层」与「合并结果决定了输出字段」——单独让赵六位置读取绕过合并层改读运行时会使 D26 直接变红。独立穷举参照在测试文件里自行构造完整世界与 world 接口，不调用延迟展开实现；合法性参照与正式验证共用 PR03 权威语义。实验 E 只放行 4 种二值组合中的 2 种，并验证其余组合被条件记录覆盖 0 次。
+测试共 48 项，覆盖 D01–D26、实验 A–R 和 P14–P17 回归。D26 做定向断言：对指定地址、指定读取路径和指定结果字段同时核对「经过统一合并层」与「合并结果决定了输出字段」——单独让赵六位置读取绕过合并层改读运行时会使 D26 直接变红。独立穷举参照在测试文件里自行构造完整世界与 world 接口，不调用延迟展开实现；合法性参照与正式验证共用 PR03 权威语义。实验 E 只放行 4 种二值组合中的 2 种，并验证其余组合被条件记录覆盖 0 次。
 
 | 实验 | 实际结果 | 关键确定性计数 |
 |---|---|---|
@@ -117,6 +127,8 @@ python3 simulation/tests/run_dependency_tests.py
 
 - `local_coverage_complete`：当前预算内相关组合是否已全部枚举；`coverage_complete` 还要求 `global_consistency == "global-compatible"`、有可行相关组合，并且每条产出记录都通过绑定原计算赋值与当前合并层的 `matches` 完整世界验证。
 - `global_consistency`：`global-compatible`（其他约束也存在相容赋值）、`no-global-compatible`（空值域、全候选被排除或约束闭包无可行赋值，此时 `complete_worlds == 0`、不返回记录且不宣称完整覆盖）或 `unverified`（开放域、约束闭包含 Both 或预算不足以证明，此时也不做会被丢弃的事件求值）。全局检查只在约束变量闭包上求值，不调用事件求值，也不枚举无关非约束变量。
+- 零候选与零变量的数学区分：只要枚举范围内存在一个候选数为零的变量（空域或候选被全排除），`_enumerate_rows` 立即停止并返回零个组合（`total=0`、`rows=[]`）；`resolve_joint` 对这些变量返回 `Unsatisfiable` 且 `combinations == ()`，`full_expansion_baseline` 返回 `BaselineReport(0, 0, 0, 0)`。而没有任何需要展开的变量时（`resolve_joint(())`），恰有一个空赋值 `({},)`，可正常参与后续求值。
+- 约束回溯补全保留实际找到的完整赋值（`_constraint_extension` 返回赋值字典而不是布尔值），条件记录匹配验证直接使用该补全赋值，不再退回取候选首值，因此无关受约束变量的候选排列顺序不影响覆盖结论。
 
 确定性计数通过 `QueryResult.metrics` 提供：`original_variables`、`expanded_variables`、`complete_worlds`（考虑假设与硬值后的相容世界域乘积）、`condition_records`、`combination_enumerations`（实际组合枚举数）、`excluded`（约束排除数）、`event_evaluations` / `evaluation_calls`（实际事件验证次数）、`variable_reads`、`unresolved`、`unresolved_combinations`、`global_constraint_checks` 和 `dedup_baseline`。默认查询的 `dedup_baseline` 恒为 `None`，不隐式全量枚举；需要基线时显式调用 `ctx.full_expansion_baseline(...)`，返回 `BaselineReport(complete_worlds, compatible_worlds, dedup_count, evaluation_calls)`。
 
@@ -130,6 +142,7 @@ python3 simulation/tests/run_dependency_tests.py
 - 条件记录属于分析上下文，不是正式世界状态，也不是 PR05 完整历史快照的一部分。
 - 分析上下文不可跨进程恢复；`QueryResult` 不承诺跨进程或跨上下文版本复用。
 - 不证明一般行动机会保持、任意未来行为等价或完整反事实正确性。
+- **已登记技术债（非本轮合并阻塞）——约束连通分量分解**：`_global_analysis` 目前把所有显式约束变量放进同一个笛卡尔积逐组检查。实测 2、4、6 个互相独立、各自只有唯一合法值的布尔变量时，`global_constraint_checks` 分别为 4、16、64（`2^n` 增长），即使每组约束独立可解。后续优化方向是按约束图（变量为节点、共约束为边）的连通分量拆成独立约束组，分别求解相容性与相容组合数，再组合各分量结论（总相容世界数为各分量可行赋值数的乘积，若任一分量为 0 则全局为 0）。本 PR 限定有限域初版，保留该优化到后续专项处理。
 
 ## 维护地图
 
@@ -139,6 +152,6 @@ python3 simulation/tests/run_dependency_tests.py
 | 值域与开放域 | `domains.py` | D03–D04、D13 |
 | 联合约束 | `constraints.py` | D05–D07、实验 C |
 | 依赖图与规则依赖 | `dependencies.py` | D08–D10、D16–D17、D21–D22 |
-| 延迟展开、条件记录与计数 | `context.py`、`resolution.py` | D11–D15、D18–D25、实验 A–R |
-| 统一证据合并与存在性继承 | `merge.py` | D12、D26、实验 G、L、O |
+| 延迟展开、条件记录与计数 | `context.py`、`resolution.py` | D11–D15、D18–D25、实验 A–R、P14–P16 |
+| 统一证据合并与存在性继承 | `merge.py` | D12、D26、实验 G、L、O、P17 |
 | 展开审计 | `audit.py` | D24 |
