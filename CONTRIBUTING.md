@@ -138,6 +138,7 @@ python3 simulation/tests/run_tests.py # 世界状态只读适配层：四值与�
 python3 simulation/tests/run_runtime_tests.py # 世界运行时与快照：R01–R18 + 不可变／隔离／完整性守卫
 python3 simulation/tests/run_execution_tests.py # 受控事件执行：E01–E59 + 四值与原子提交守卫
 python3 simulation/tests/run_cognition_tests.py # 主体观察与认知隔离：C01–C78 + 成对隐藏世界
+python3 simulation/tests/run_history_tests.py # 可能历史与增量检查点：H01–H75 + 五个实验
 ```
 
 以上命令直接走 Registry（唯一判定后端）。改判定加载或执行日程时，六条核心命令就是
@@ -156,7 +157,7 @@ python3 simulation/tests/run_cognition_tests.py # 主体观察与认知隔离：
 
 | 检查名（分支保护依赖） | 跑什么 |
 |---|---|
-| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `tests/test_unified.py` → `tests/test_write_parity.py` → `simulation/tests/run_tests.py`（世界状态只读适配层） → `simulation/tests/run_runtime_tests.py`（世界运行时与快照） → `simulation/tests/run_execution_tests.py`（受控事件执行） → `simulation/tests/run_cognition_tests.py`（主体观察与认知隔离） → `spine/tests/run_tests.py`（spine 冻结区） |
+| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `tests/test_unified.py` → `tests/test_write_parity.py` → `simulation/tests/run_tests.py`（世界状态只读适配层） → `simulation/tests/run_runtime_tests.py`（世界运行时与快照） → `simulation/tests/run_execution_tests.py`（受控事件执行） → `simulation/tests/run_cognition_tests.py`（主体观察与认知隔离） → `simulation/tests/run_history_tests.py`（可能历史与增量检查点） → `spine/tests/run_tests.py`（spine 冻结区） |
 | `classlint (3.12)` / `classlint (3.14)` | `classlint/tests/run_tests.py` |
 
 **CI 不审计这个仓库本身**（为什么：本仓库没有 `entries/` 之类的入口目录，`canonlint . --strict`
@@ -179,6 +180,7 @@ python3 simulation/tests/run_cognition_tests.py # 主体观察与认知隔离：
 5. **判定一致性**：同一份数据，任何实现跑出来的确定性判定必须逐条一致。不一致时要么是实现有 bug，
    要么是契约有歧义——两者都得修，不许绕。
 6. **不要删既有文件**：要改就就地改，要废弃就写清楚「已废弃，见 X」。git log 是唯一的历史。
+7. **世界内外因果一致性同时成立**：世界内物品不能凭空出现、人物不能无故获得知识；历史管理侧同样要求检查点归属可验证、部分规则不自动获得完整验证资格、分支来源真实、状态切换失败不留半完成状态、恢复不改变历史进度。历史管理器本身也是状态机，所有新增入口复用同一组守卫。
 
 ## 8. 提 issue 时
 

@@ -204,7 +204,7 @@ class ExecutionEngine:
                 for spec in effects)
             after = tuple((spec.axis, spec.subject, spec.value) for spec in effects)
             record = ExecutionRecord(
-                sequence=len(self.ledger), event_id=proposal.event_id, proposal=proposal,
+                sequence=rt.execution_count(), event_id=proposal.event_id, proposal=proposal,
                 proposal_digest=digest, rule_id=rule.rule_id, rule_version=rule.version,
                 runtime_id=str(rt.runtime_id), world_time=clock_now, origin=proposal.origin,
                 conditions=vr.conditions, reads=vr.reads, before=before, after=after,

@@ -231,16 +231,22 @@ class Runtime:
         key_id = record.event_id.value
         if key_id in self._execution_index:
             raise DeltaError(f"事件 `{key_id}` 已在执行账本中")
-        backup = (dict(self._overrides), list(self._changes), self._state_version,
-                  list(self._execution_ledger), dict(self._execution_index))
+        backup = self._execution_transaction_backup()
         try:
             self._apply_deltas(items)
             self._execution_ledger.append(record)
             self._execution_index[key_id] = record
         except Exception:
-            (self._overrides, self._changes, self._state_version,
-             self._execution_ledger, self._execution_index) = backup
+            self._restore_execution_transaction(backup)
             raise
+
+    def _execution_transaction_backup(self):
+        return (dict(self._overrides), list(self._changes), self._state_version,
+                list(self._execution_ledger), dict(self._execution_index))
+
+    def _restore_execution_transaction(self, backup) -> None:
+        (self._overrides, self._changes, self._state_version,
+         self._execution_ledger, self._execution_index) = backup
 
     def replay_executor_deltas(self, deltas, *, token) -> None:
         """历史差分重放专用（需执行写入凭据）：只写覆盖层差分，不生成新的账本条目。"""
@@ -259,6 +265,12 @@ class Runtime:
     def execution_lookup(self, event_id: str):
         """按事件 ID 索引查已提交记录（O(1)，不遍历历史）。"""
         return self._execution_index.get(event_id)
+
+    def execution_count(self) -> int:
+        return len(self._execution_ledger)
+
+    def iter_execution_records(self, start: int = 0):
+        return iter(self._execution_ledger[start:])
 
     def attach_execution_records(self, records, *, token=None) -> None:
         """恢复/重放用：凭执行写入凭据在空账本实例上首次挂接账本与索引，禁止事后覆盖。"""
