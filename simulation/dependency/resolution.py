@@ -35,6 +35,11 @@ class VariableResolution:
     def value(self):
         return self.candidates[0] if self.value_state == ValueState.RESOLVED and len(self.candidates) == 1 else None
 
+    def to_dict(self):
+        return {"address": self.address.to_dict(), "value_state": self.value_state,
+                "candidates": list(self.candidates), "evidence_status": self.evidence_status.value,
+                "domain_complete": self.domain_complete, "reason": self.reason}
+
 
 @dataclass(frozen=True)
 class JointResolution:
@@ -68,6 +73,15 @@ class QueryResult:
     rule_id: str
     rule_version: int
     reason: str = ""
+
+    def to_dict(self):
+        return {"value_state": self.value_state, "coverage_complete": self.coverage_complete,
+                "records": [record.to_dict() for record in self.records], "metrics": self.metrics,
+                "history_ref": self.history_ref, "context_version": self.context_version,
+                "trigger": self.trigger, "rule_id": self.rule_id, "rule_version": self.rule_version,
+                "unresolved_addresses": [address.to_dict() for address in self.unresolved_addresses],
+                "expanded_addresses": [address.to_dict() for address in self.expanded_addresses],
+                "reason": self.reason}
 
     @property
     def expanded_count(self):
