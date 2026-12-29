@@ -52,17 +52,19 @@ jobs:
         run: python3 tests/test_unified.py
       - name: 写路径对照（CLI 与 HTTP 的 findings、退出码与落盘字节必须一致）
         run: python3 tests/test_write_parity.py
-      - name: 世界状态只读适配层（四值与折叠规则 + S01–S20 + 三把锁）
+      - name: 分级测试入口与筛选守卫（精确编号、零匹配、完整清单与退出码传递）
+        run: python3 tools/tests/run_check_tests.py
+      - name: 世界状态只读适配层（四值证据、折叠规则与边界守卫）
         run: python3 simulation/tests/run_tests.py
-      - name: 世界运行时与快照（R01–R18 + 不可变／隔离／完整性守卫）
+      - name: 世界运行时与快照（不可变性、隔离与完整性守卫）
         run: python3 simulation/tests/run_runtime_tests.py
-      - name: 受控事件执行（E01–E59 + 四值与原子提交守卫）
+      - name: 受控事件执行（规则验证、原子提交与四值守卫）
         run: python3 simulation/tests/run_execution_tests.py
-      - name: 主体观察与认知隔离（C01–C78 + 成对隐藏世界 + 隔离守卫）
+      - name: 主体观察与认知隔离（信念、消息与隐藏世界守卫）
         run: python3 simulation/tests/run_cognition_tests.py
-      - name: 可能历史与增量检查点（H01–H75 + 五实验 + 隔离守卫）
+      - name: 可能历史与检查点（谱系、分叉、恢复与结构共享守卫）
         run: python3 simulation/tests/run_history_tests.py
-      - name: 因果依赖与延迟实例化（D01–D25 + 实验 A–E）
+      - name: 因果依赖与延迟实例化（有限域、证据合并与等价实验）
         run: python3 simulation/tests/run_dependency_tests.py
       - name: 事件脊柱骨架（2.0 分支：契约自检 + 依赖方向锁 + 迁移对账）
         run: python3 spine/tests/run_tests.py

@@ -132,14 +132,15 @@ python3 tests/test_serve.py           # 接口（serve.py）与解析器（wgp-c
 python3 tests/test_docs.py            # 文档里的数字 ↔ 代码
 python3 tests/test_unified.py         # 统一世界：manifest、迁移、写事务、HTTP、graph、coverage、端到端
 python3 tests/test_write_parity.py    # 写路径对照：CLI 与 HTTP 的 findings、退出码与落盘字节一致
-python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
-python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契约自检 + 依赖方向锁 + 迁移对账
+python3 tools/tests/run_check_tests.py # 分级测试入口与原生筛选守卫（精确编号、零匹配、清单与退出码）
 python3 simulation/tests/run_tests.py # 世界状态只读适配层：四值与折叠规则 + S01–S20 + 三把锁
 python3 simulation/tests/run_runtime_tests.py # 世界运行时与快照：R01–R18 + 不可变／隔离／完整性守卫
 python3 simulation/tests/run_execution_tests.py # 受控事件执行：E01–E59 + 四值与原子提交守卫
 python3 simulation/tests/run_cognition_tests.py # 主体观察与认知隔离：C01–C78 + 成对隐藏世界
-python3 simulation/tests/run_history_tests.py # 可能历史与增量检查点：H01–H75 + 五个实验
-python3 simulation/tests/run_dependency_tests.py # 因果依赖与延迟实例化：实验 A–E 与依赖守卫
+python3 simulation/tests/run_history_tests.py # 可能历史与检查点：H01–H114（部分编号跳过）+ 五实验 + 增量差分
+python3 simulation/tests/run_dependency_tests.py # 因果依赖与延迟实例化：有限域、证据合并与等价实验
+python3 spine/tests/run_tests.py      # （spine 冻结区）事件脊柱：契约自检 + 依赖方向锁 + 迁移对账
+python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
 ```
 
 以上命令直接走 Registry（唯一判定后端）。改判定加载或执行日程时，六条核心命令就是
@@ -148,6 +149,32 @@ python3 simulation/tests/run_dependency_tests.py # 因果依赖与延迟实例�
 
 两个 Python 版本都要过（CI 跑 3.12 与 3.14；本机可用
 `~/.pyenv/versions/3.12.10/bin/python3` 交叉验证）。
+
+
+### 分级测试入口（本地快速反馈）
+
+日常开发按改动半径选等级；所有原生脚本仍可单独直接运行，默认都是完整回归。
+
+| 等级 | 命令 | 内容与边界 |
+| --- | --- | --- |
+| L0 定向 | `python3 tools/check.py case history H71` | 按完整编号精确选一项；指定 H71 就跑 100×100 原规模，不会把 H7 当子串误跑 H70–H79。也支持 `dependency` 套件 |
+| L1 模块 | `python3 tools/check.py module history` | 历史套件加直接相关的执行、认知套件 |
+| L2 快速 | `python3 tools/check.py fast` | PR01–PR06 六套仿真回归，完整运行原规模 H71，不用小样本替代 |
+| L3 完整 | `python3 tools/check.py full` | 当前解释器运行与 CI 完全一致的 16 个脚本（canonlint job 15 个 + classlint job 1 个）；跨版本矩阵仍由 CI 负责 |
+| L4 专项 | `python3 simulation/tests/bench_relink.py --help` 及既有 `bench_*.py` | 长历史、规模与耗时矩阵，独立专项执行，不进日常回归 |
+
+约定：
+
+- L0 的 case 编号不存在、有歧义或未知套件/选项均非零退出，并打印实际命中用例。
+  原生历史与依赖脚本的环境筛选（HISTORY_FILTER / DEPENDENCY_FILTER 子串、HISTORY_CASE_ID / DEPENDENCY_CASE_ID 精确编号）
+  在零匹配、同时设置两种筛选或重复编号时也非零退出；在 CI 环境（GITHUB_ACTIONS=true）里带筛选变量直接失败。
+- L1/L2/L3 调度器在子进程前清除全部筛选变量和跳过开关（包括 CANONLINT_ALLOW_SKIP），所以不会继承 L0 的残留环境。
+  L3 还检查 pyyaml、node 与必需脚本文件存在，缺依赖明确报错，不拿「跳过」冒充完整通过。
+- 每次运行把模式、提交、Python 版本、计划与实际执行脚本清单、通过/失败行数、每脚本耗时与退出码、替代/跳过项和退出码
+  写进临时目录的 report.json 和各脚本原始输出日志（用 `--out-dir` 可指定目录；每次新建子目录，不覆盖首轮失败输出）。
+  报告若宣称完整回归，必须与 mode=full、完整脚本清单、无替代/跳过和全部脚本 rc=0 自洽。
+- L3 的脚本清单与工作流、调度器和 `tests/test_docs.py` 三方核对；磁盘上的仿真入口（排除 bench_*）必须与 L2 和 CI 一致。
+
 
 ---
 
@@ -158,7 +185,7 @@ python3 simulation/tests/run_dependency_tests.py # 因果依赖与延迟实例�
 
 | 检查名（分支保护依赖） | 跑什么 |
 |---|---|
-| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `tests/test_unified.py` → `tests/test_write_parity.py` → `simulation/tests/run_tests.py`（世界状态只读适配层） → `simulation/tests/run_runtime_tests.py`（世界运行时与快照） → `simulation/tests/run_execution_tests.py`（受控事件执行） → `simulation/tests/run_cognition_tests.py`（主体观察与认知隔离） → `simulation/tests/run_history_tests.py`（可能历史与增量检查点） → `simulation/tests/run_dependency_tests.py`（因果依赖与延迟实例化） → `spine/tests/run_tests.py`（spine 冻结区） |
+| `canonlint (3.12)` / `canonlint (3.14)` | `tests/run_tests.py` → `tests/test_schema.py` → `tests/test_store.py` → `tests/test_serve.py` → `tests/test_docs.py` → `tests/test_unified.py` → `tests/test_write_parity.py` → `tools/tests/run_check_tests.py`（分级入口与筛选守卫） → `simulation/tests/run_tests.py`（世界状态只读适配层） → `simulation/tests/run_runtime_tests.py`（世界运行时与快照） → `simulation/tests/run_execution_tests.py`（受控事件执行） → `simulation/tests/run_cognition_tests.py`（主体观察与认知隔离） → `simulation/tests/run_history_tests.py`（可能历史与检查点） → `simulation/tests/run_dependency_tests.py`（因果依赖与延迟实例化） → `spine/tests/run_tests.py`（spine 冻结区） |
 | `classlint (3.12)` / `classlint (3.14)` | `classlint/tests/run_tests.py` |
 
 **CI 不审计这个仓库本身**（为什么：本仓库没有 `entries/` 之类的入口目录，`canonlint . --strict`

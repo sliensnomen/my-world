@@ -519,6 +519,15 @@ def check_ci_covers_every_test_script():
     contributing = doc("CONTRIBUTING.md")
     for s in scripts:
         assert s in contributing, f"CONTRIBUTING.md 没有说 {s} 该怎么跑"
+
+    # tools/check.py 调度器、CI 工作流、CONTRIBUTING 与磁盘仿真入口（排除 bench_*）四方对账
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("check_tiers_tool", ROOT / "tools" / "check.py")
+    tool = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = tool
+    spec.loader.exec_module(tool)
+    manifest_errors = tool.validate_manifest(ROOT)
+    assert not manifest_errors, "分级入口清单核对失败：" + "；".join(manifest_errors)
     return []
 
 
