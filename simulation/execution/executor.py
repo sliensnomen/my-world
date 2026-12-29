@@ -78,7 +78,7 @@ class ExecutionEngine:
 
     # ---- 验证（纯只读） --------------------------------------------------
 
-    def validate(self, proposal: EventProposal, runtime: Runtime | None = None) -> ValidationResult:
+    def validate(self, proposal: EventProposal, runtime: Runtime | None = None, *, world=None) -> ValidationResult:
         if not isinstance(proposal, EventProposal):
             raise ProposalError(f"提案必须是 EventProposal，得到 {type(proposal).__name__}")
         rt = self._check_bound(runtime)
@@ -91,7 +91,7 @@ class ExecutionEngine:
                 proposal_id=proposal.event_id, proposal_digest=digest, rule_id=proposal.event_type,
                 rule_version=proposal.rule_version, state_version=rt.state_version,
                 clock_now=rt.clock().now, reasons=(str(e),))
-        world = EffectiveWorld(rt)
+        world = EffectiveWorld(rt) if world is None else world
         try:
             specific = tuple(rule.check_inputs(proposal)) + tuple(rule.preconditions(proposal, world))
         except Exception as e:  # noqa: BLE001 —— 规则实现异常不抛成推演崩溃

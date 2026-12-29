@@ -21,7 +21,10 @@ from simulation.dependency import (  # noqa: E402
 from simulation import Evidence, EvidenceKind, Ordering, Entity, Attribute, Candidate, load_world_state  # noqa: E402
 from simulation.world import WorldState  # noqa: E402
 from simulation.runtime import create_runtime  # noqa: E402
-from simulation.execution import EventProposal, EffectiveValue  # noqa: E402
+from simulation.execution import EventProposal, EffectiveValue, ExecutionEngine  # noqa: E402
+from simulation.execution.rules import EventRule  # noqa: E402
+from simulation.execution.conditions import ConditionResult  # noqa: E402
+from simulation.history import HistoryManager  # noqa: E402
 from simulation.execution.custody import CustodyTransferRule  # noqa: E402
 from simulation.cognition import VisibilityRule  # noqa: E402
 
@@ -208,16 +211,9 @@ class ReferenceWorld:
 
 def reference_eval(rule, prop, full_assignment, visibility=None):
     world = ReferenceWorld(None, full_assignment)
-    conditions = (*rule.check_inputs(prop), *rule.preconditions(prop, world))
-    values = [c.status for c in conditions]
-    if Status.FALSE in values:
-        legal, verdict = False, "Rejected"
-    elif Status.BOTH in values:
-        legal, verdict = None, "Conflict"
-    elif Status.UNKNOWN in values:
-        legal, verdict = None, "Unresolved"
-    else:
-        legal, verdict = True, "Valid"
+    engine = ExecutionEngine(world._rt, rules=[rule])
+    vr = engine.validate(prop, world=world)
+    legal = True if vr.verdict == "valid" else (False if vr.verdict == "rejected" else None)
     effects = [list(item) for item in ((e.axis, e.subject, e.value) for e in rule.effects(prop, world))] if legal is True else []
     observations = {}
     if visibility is not None:
@@ -225,11 +221,11 @@ def reference_eval(rule, prop, full_assignment, visibility=None):
         allowed = vis.candidate_receivers(prop)
         for observer in visibility:
             observer_loc = world.effective("location", observer).value if observer in allowed else None
-            observations[observer] = bool(legal is True and observer in allowed and vis.allows_receiver(prop, observer_loc))
+            observations[observer] = None if legal is None else bool(legal is True and observer in allowed and vis.allows_receiver(prop, observer_loc))
     return {
-        "legal": legal, "verdict": verdict,
-        "conditions": {f"{i}:{c.name}": c.status.value for i, c in enumerate(conditions)},
-        "exclusions": [f"{i}:{c.name}" for i, c in enumerate(conditions) if c.status is not Status.TRUE],
+        "legal": legal, "verdict": vr.verdict, "overall": vr.overall.value,
+        "conditions": [[c.name, c.status.value] for c in vr.conditions],
+        "exclusions": [[c.name, c.status.value] for c in vr.conditions if c.required and c.status is not Status.TRUE],
         "effects": effects, "observations": observations,
     }
 
@@ -395,7 +391,10 @@ def check_experiment_a():
         assert len(matches) == 1, "字段 experiment_A.coverage 条件记录未唯一覆盖完整世界"
         actual = dict(matches[0].outcome)
         assert actual == expected, f"字段 experiment_A.outcome 条件记录与完整世界不同：{actual} != {expected}"
-    assert result.dedup_baseline <= 16 and isinstance(result.dedup_baseline, int), "字段 dedup_baseline 缺失"
+    assert result.dedup_baseline is None, "字段 default_baseline 默认查询仍隐式运行全量去重基线"
+    baseline = ctx.full_expansion_baseline(CustodyTransferRule(), proposal())
+    assert baseline.complete_worlds == 16 and baseline.compatible_worlds == 16 and baseline.evaluation_calls == 16 and \
+        0 < baseline.dedup_count <= 16, "字段 explicit_baseline 独立基线入口结果错误"
     assert result.metrics["expanded_variables"] == 2 and result.metrics["condition_records"] == 4 and \
         result.metrics["excluded"] == result.excluded_count, "字段 metrics 确定性计数字典不一致"
 
@@ -458,10 +457,10 @@ def check_experiment_d():
 
 def check_experiment_e():
     ctx = base_experiment_context()
-    ctx.add_constraint(AllowedCombinations((
+    allowed_rule = AllowedCombinations((
         {CUST: "li", WL: "dock"}, {CUST: "zhang", WL: "warehouse"},
-        {CUST: "li", WL: "warehouse"}, {CUST: "zhang", WL: "dock"},
-    )))
+    ))
+    ctx.add_constraint(allowed_rule)
     rule = CustodyTransferRule()
     lazy = ctx.evaluate_event(rule, proposal(), dependency=custody_dep())
     observed = ctx.evaluate_observation(visibility_rule(), rule, proposal(), ("zhao",))
@@ -471,9 +470,12 @@ def check_experiment_e():
         for full in full_worlds:
             expected = reference_eval(rule, proposal(), full, visibility=visibility)
             matches = [r for r in result.records if all(full.get(k) == v for k, v in r.fixed.items())]
-            assert len(matches) == 1, "字段 experiment_E.coverage 合法世界遗漏或非法世界重复"
-            actual = dict(matches[0].outcome)
-            assert actual == expected, f"字段 experiment_E.equivalence 目标字段不一致：{actual} != {expected}"
+            if allowed_rule.evaluate(full):
+                assert len(matches) == 1, "字段 experiment_E.coverage 合法世界未恰好覆盖一次"
+                actual = dict(matches[0].outcome)
+                assert actual == expected, f"字段 experiment_E.equivalence 目标字段不一致：{actual} != {expected}"
+            else:
+                assert len(matches) == 0, "字段 experiment_E.coverage 非法世界被条件记录覆盖"
 
 
 def check_d20():
@@ -481,7 +483,7 @@ def check_d20():
     ctx.add_variable(CUST, Domain.single("li"), base_value="li")
     result = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
     assert result.condition_records == 1 and result.records[0].outcome["legal"] is None and \
-        result.records[0].outcome["verdict"] == "Unresolved", \
+        result.records[0].outcome["verdict"] == "unresolved", \
         "字段 unknown 未决证据被当作 False 拒绝"
 
 
@@ -544,6 +546,191 @@ def check_d25():
     assert result.complete_worlds == 16, f"字段 complete_worlds 硬值变量不应按完整域翻倍：{result.complete_worlds}"
 
 
+def check_experiment_f():
+    ctx = base_experiment_context()
+    calls = []
+    original = ctx._event_outcome
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    ctx._event_outcome = counted
+    zero = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep(), budget=0)
+    assert zero.value_state == ValueState.BUDGET_EXHAUSTED and len(calls) == 0 and \
+        zero.combination_enumerations == 0 and zero.event_evaluations == 0 and zero.evaluation_calls == 0 and \
+        zero.variable_reads == 0, f"字段 budget_zero 预算 0 仍执行求值：calls={len(calls)}"
+    one = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep(), budget=1)
+    assert one.combination_enumerations == 1 and len(calls) == one.event_evaluations <= 1 and \
+        one.dedup_baseline is None, "字段 real_budget 预算 1 的枚举或事件求值计数不符"
+    wide = base_experiment_context()
+    for index in range(30):
+        wide.add_variable(AttributeAddress(f"irrelevant-{index}", "custom"), Domain.boolean())
+    before = len(wide.audit_records())
+    lazy = wide.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    assert lazy.expanded_variables == 2 and lazy.dedup_baseline is None and len(wide.audit_records()) == before + 1, \
+        "字段 lazy_only 无关变量多时分流基线或提前展开"
+
+
+def check_experiment_g():
+    results = []
+    for values in (("li", "zhang"), ("zhang", "li")):
+        ctx = AnalysisContext("both", runtime=micro_runtime())
+        ctx.add_variable(CUST, Domain.enumeration(values), evidence_status=Status.BOTH)
+        single = ctx.resolve(CUST)
+        joint = ctx.resolve_joint((CUST,))
+        event = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+        results.append((single, joint, [dict(r.outcome) for r in event.records]))
+        assert single.value_state == ValueState.BOTH and single.value is None and joint.value_state == ValueState.BOTH, \
+            "字段 both_consistent Both 在单属性或联合查询被裁决"
+        assert event.records and all(r.outcome["verdict"] == "conflict" for r in event.records), \
+            "字段 both_consistent Both 在事件验证被裁决"
+        observed = ctx.evaluate_observation(visibility_rule(), CustodyTransferRule(), proposal(), ("zhao",),
+                                            event_dependency=custody_dep())
+        assert observed.value_state == ValueState.BOTH and all(
+            value is None for r in observed.records for value in r.outcome["observations"].values()), \
+            "字段 both_observation Both 冲突在观察分析被裁决成 False"
+    assert results[0][0].candidates == results[1][0].candidates and results[0][2] == results[1][2], \
+        "字段 permutation_invariance 调换候选顺序改变了事件结论"
+    hard = AnalysisContext("hard", runtime=micro_runtime())
+    try:
+        hard.add_variable(AttributeAddress("lamp", "location"), Domain.enumeration(("dock", "warehouse")),
+                          base_value="warehouse")
+    except EvidenceConflictError:
+        pass
+    else:
+        raise AssertionError("字段 hard_guard 显式 base_value 覆盖了 PR01 硬证据")
+
+
+def check_experiment_h():
+    world = micro_world()
+    lamp_loc = world.attributes[("location", "lamp")]
+    lamp = Attribute("custodian", "lamp", (Candidate("li", support=lamp_loc.candidates[0].support),))
+    world.attributes[("custodian", "lamp")] = lamp
+    world.attributes[("location", "wang")] = Attribute("location", "wang", lamp_loc.candidates)
+    rt = create_runtime(world)
+    rt.advance_clock(5)
+    manager = HistoryManager(mode="research")
+    branch = manager.create_root(rt, history_id="h", execution_rules=[CustodyTransferRule()])
+    ctx = AnalysisContext(str(branch.history_id), runtime=branch.runtime, rule_dependencies=[custody_dep()])
+    ctx.add_variable(CUST, Domain.enumeration(("li", "zhang")))
+    before = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    assert before.records[0].outcome["verdict"] == "valid" and ctx.resolve(CUST).value == "li"
+    committed = branch.execute_event(proposal())
+    assert committed.status == "Committed", "字段 fixture 正式交接未提交"
+    assert not ctx.is_current(before), "字段 runtime_version 世界推进后旧结果仍有效"
+    assert ctx.resolve(CUST).value == "wang", "字段 current_runtime_value 重查仍读旧基础值"
+    after = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    assert after.records and all(r.outcome["verdict"] == "rejected" for r in after.records), \
+        "字段 current_runtime_value 已交接后仍允许重复交接"
+    fresh = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    ctx.dependency_graph.add_edge(CUST, WL, kind="read", rule_id="new", version=1)
+    assert not ctx.is_current(fresh), "字段 dependency_version 依赖图变化后旧结果未失效"
+
+
+def check_experiment_i():
+    ctx = base_experiment_context()
+    ctx.assume(CUST, "li")
+    result = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    worlds = all_four_combos()
+    assert result.records and all(record.fixed.get(CUST) == "li" for record in result.records), \
+        "字段 assumption_fixed 假设未进入条件记录 fixed"
+    matched_count = 0
+    for full in worlds:
+        matches = [record for record in result.records if ctx.matches(record, full)]
+        if full[CUST] == "li":
+            assert len(matches) == 1, "字段 assumption_scope 相容完整世界未恰好匹配一次"
+            matched_count += 1
+        else:
+            assert len(matches) == 0, "字段 assumption_scope 违反假设的世界被记录覆盖"
+    assert matched_count == 8 and result.condition_records == 2 and result.complete_worlds == 8, \
+        f"字段 assumption_scope 假设后相容世界数或记录共享错误：{matched_count}/{result.condition_records}"
+    other = AttributeAddress("other-constrained", "location")
+    impossible = AnalysisContext("unrelated-constraint", runtime=micro_runtime(), rule_dependencies=[custody_dep()])
+    for domain in (Domain.enumeration(("dock", "warehouse")),):
+        impossible.add_variable(other, domain)
+        impossible.add_variable(CUST, Domain.enumeration(("li", "zhang")))
+    from simulation.dependency import CandidateRestriction
+    impossible.add_constraint(CandidateRestriction(other, ("dock",)))
+    impossible.add_constraint(CandidateRestriction(other, ("warehouse",)))
+    unrelated = impossible.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
+    assert unrelated.value_state == ValueState.UNSATISFIABLE and unrelated.global_consistency == "no-global-compatible" and \
+        unrelated.coverage_complete is False and unrelated.records == (), \
+        f"字段 global_consistency 无关变量无解约束仍宣称完整：{unrelated.value_state} {unrelated.global_consistency}"
+
+
+def check_experiment_j():
+    ctx = AnalysisContext("origin", runtime=micro_runtime(), origin_id="world-A")
+    origin_cust = AttributeAddress("lamp", "custodian", origin_id="world-A")
+    origin_zl = AttributeAddress("zhao", "location", origin_id="world-A")
+    ctx.add_variable(origin_cust, Domain.enumeration(("li", "zhang")))
+    ctx.add_variable(origin_zl, Domain.enumeration(("dock", "warehouse")))
+    observed = ctx.evaluate_observation(visibility_rule(), CustodyTransferRule(), proposal(), ("zhao",),
+                                        event_dependency=custody_dep())
+    assert origin_zl in observed.expanded_addresses and origin_zl in observed.records[0].fixed, \
+        "字段 origin_stage 非默认 origin_id 观察变量被漏掉"
+    stage_address = AttributeAddress("wang", "location", stage="t5", origin_id="world-A")
+    ctx.add_variable(stage_address, Domain.enumeration(("dock", "warehouse")))
+    staged = ctx.resolve(stage_address)
+    assert staged.value_state == ValueState.DEFERRED and stage_address.stage == "t5", "字段 stage_isolation 阶段变量解析错误"
+    future_stage = AttributeAddress("wang", "location", stage="t6", origin_id="world-A")
+    ctx.add_variable(future_stage, Domain.enumeration(("dock", "warehouse")))
+    stage_event = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep(), stage="t5")
+    assert stage_address in stage_event.expanded_addresses and future_stage not in stage_event.expanded_addresses, \
+        "字段 stage_isolation 阶段事件展开混入其他阶段变量"
+    wrong_dep = RuleDependency("wrong-rule", 99, "custody_transfer", ("custodian",), ("custodian",), True)
+    bad = ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=wrong_dep)
+    assert bad.value_state == ValueState.UNSUPPORTED and bad.coverage_complete is False and not bad.records, \
+        "字段 rule_identity 错误规则身份或版本仍返回完整结果"
+    graph = DependencyGraph()
+    graph.add_edge(origin_cust, origin_cust, kind="read")
+    assert graph.has_cycle() and len(graph.cycles()[0]) == 1, "字段 self_loop 单节点自循环未检测"
+
+
+def check_experiment_k():
+    ctx = base_experiment_context()
+    past = EventProposal(event_id="ev-past", event_type="custody_transfer", actor="li",
+        participants=(("receiver", "wang"),), objects=("lamp",), at=4, location="dock", origin="test")
+    pr03 = ExecutionEngine(micro_runtime(), rules=[CustodyTransferRule()])
+    assert pr03.validate(past).verdict == "rejected"
+    lazy = ctx.evaluate_event(CustodyTransferRule(), past, dependency=custody_dep())
+    assert lazy.records and all(r.outcome["verdict"] == "rejected" for r in lazy.records), \
+        "字段 pr03_time_parity 过去事件在 PR06 被判合法"
+
+    class MixedRule(EventRule):
+        rule_id = "mixed"
+        event_type = "custody_transfer"
+        read_axes = ("custodian",)
+        write_axes = ("custodian",)
+        input_spec = "Both 与 False 优先级测试"
+        def check_inputs(self, proposal):
+            return (ConditionResult("false", Status.FALSE), ConditionResult("both", Status.BOTH))
+        def preconditions(self, proposal, world):
+            return ()
+        def effects(self, proposal, world):
+            return ()
+    mixed_engine = ExecutionEngine(micro_runtime(), rules=[MixedRule()])
+    mixed_dep = RuleDependency.from_event_rule(MixedRule(), complete=True)
+    mixed = AnalysisContext("mixed", runtime=micro_runtime(), rule_dependencies=[mixed_dep])
+    mixed_result = mixed.evaluate_event(MixedRule(), proposal(), dependency=mixed_dep)
+    assert mixed_engine.validate(proposal()).verdict == mixed_result.records[0].outcome["verdict"] == "conflict", \
+        "字段 four_value_priority Both 与 False 汇总优先级不同于 PR03"
+
+    for full in all_four_combos():
+        world = micro_world()
+        base_support = world.attributes[("location", "lamp")].candidates[0].support
+        world.attributes[("custodian", "lamp")] = Attribute("custodian", "lamp", (Candidate(full[CUST], support=base_support),))
+        for address in (WL, ZL, UL):
+            if address.attribute == "location" and address.entity_id in world.entities:
+                world.attributes[(address.attribute, address.entity_id)] = Attribute(
+                    "location", address.entity_id, (Candidate(full[address], support=base_support),))
+        concrete_rt = create_runtime(world)
+        concrete_rt.advance_clock(5)
+        expected = ExecutionEngine(concrete_rt, rules=[CustodyTransferRule()]).validate(proposal()).verdict
+        matches = [r for r in ctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep()).records
+                   if all(full.get(k) == v for k, v in r.fixed.items())]
+        assert matches and all(r.outcome["verdict"] == expected for r in matches), \
+            f"字段 pr03_parity PR03 与 PR06 对具体世界合法性不同：{expected} vs {matches}"
+
+
 CHECKS = [
     ("D01 属性地址稳定与阶段来源区分", check_d01),
     ("D02 属性身份与变量值及历史身份区分", check_d02),
@@ -575,6 +762,12 @@ CHECKS = [
     ("D23 规则版本与历史变化后结果失效", check_d23),
     ("D24 展开依据审计记录", check_d24),
     ("D25 硬值变量的完整世界计数", check_d25),
+    ("实验 F 真实计算预算与零预算零求值", check_experiment_f),
+    ("实验 G Both 排列不变性与硬证据守卫", check_experiment_g),
+    ("实验 H PR05 历史推进与运行时版本失效", check_experiment_h),
+    ("实验 I 假设范围与非平凡约束覆盖", check_experiment_i),
+    ("实验 J 来源阶段与规则身份和自循环", check_experiment_j),
+    ("实验 K PR03 权威验证与四值优先级一致", check_experiment_k),
 ]
 
 

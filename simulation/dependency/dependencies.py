@@ -29,6 +29,7 @@ class DependencyGraph:
     def __init__(self):
         self._edges: list[DependencyEdge] = []
         self._adjacency: dict[AttributeAddress, list[DependencyEdge]] = {}
+        self.version = 0
 
     def add_edge(self, source: AttributeAddress, target: AttributeAddress, *,
                  kind="read", rule_id="constraint", version=1):
@@ -42,6 +43,7 @@ class DependencyGraph:
         self._edges.append(edge)
         self._adjacency.setdefault(source, []).append(edge)
         self._adjacency.setdefault(target, [])
+        self.version += 1
         return edge
 
     @property
@@ -77,7 +79,7 @@ class DependencyGraph:
             while stack:
                 node, path = stack.pop()
                 for edge in self._adjacency.get(node, ()):
-                    if edge.target == start and len(path) > 1:
+                    if edge.target == start:
                         cycles.append(tuple(path))
                     elif edge.target not in path:
                         stack.append((edge.target, path + [edge.target]))

@@ -66,13 +66,21 @@ class QueryResult:
     variable_reads: int
     unresolved_combinations: int
     excluded_count: int
-    dedup_baseline: int
+    dedup_baseline: int | None
     history_ref: str
     context_version: int
     trigger: str
     rule_id: str
     rule_version: int
     reason: str = ""
+    combination_enumerations: int = 0
+    event_evaluations: int = 0
+    global_constraint_checks: int = 0
+    local_coverage_complete: bool = False
+    global_consistency: str = "unverified"
+    context_id: str = ""
+    runtime_token: tuple = ()
+    dependency_version: int = 0
 
     def to_dict(self):
         return {"value_state": self.value_state, "coverage_complete": self.coverage_complete,
@@ -98,6 +106,11 @@ class QueryResult:
             "variable_reads": self.variable_reads,
             "unresolved": self.unresolved,
             "excluded": self.excluded_count,
+            "combination_enumerations": self.combination_enumerations,
+            "event_evaluations": self.event_evaluations,
+            "global_constraint_checks": self.global_constraint_checks,
+            "local_coverage_complete": self.local_coverage_complete,
+            "global_consistency": self.global_consistency,
             "unresolved_combinations": self.unresolved_combinations,
             "dedup_baseline": self.dedup_baseline,
         }
@@ -109,12 +122,16 @@ class ConditionRecord:
     outcome: MappingProxyType
     rule_version: int
     history_ref: str
+    context_id: str = ""
+    assumptions: tuple = ()
 
     def __post_init__(self):
         object.__setattr__(self, "fixed", MappingProxyType(dict(self.fixed)))
         object.__setattr__(self, "outcome", MappingProxyType(dict(self.outcome)))
+        object.__setattr__(self, "assumptions", tuple(self.assumptions))
 
     def to_dict(self):
         return {"fixed": {a.key(): value for a, value in self.fixed.items()},
                 "outcome": dict(self.outcome), "rule_version": self.rule_version,
-                "history_ref": self.history_ref}
+                "history_ref": self.history_ref, "context_id": self.context_id,
+                "assumptions": [[a.key(), value] for a, value in self.assumptions]}

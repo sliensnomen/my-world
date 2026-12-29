@@ -53,7 +53,7 @@ binding = RuleDependency.from_event_rule(CustodyTransferRule(), complete=True)
 result = ctx.evaluate_event(CustodyTransferRule(), proposal, dependency=binding)
 ```
 
-`result.records` 是条件记录；每条 `ConditionRecord` 含部分固定赋值 `fixed`、结构化结果 `outcome`、规则版本和历史引用。候选世界是否成立按 `fixed` 去匹配，不能只看单条 outcome。`ctx.is_current(result)` 在规则、约束、假设或历史引用变化后返回 `False`。
+`result.records` 是条件记录；每条 `ConditionRecord` 含部分固定赋值 `fixed`（包含适用的 `assume` 假设）、`assumptions`、结构化结果 `outcome`、规则版本和历史引用。候选世界匹配必须调用 `ctx.matches(record, full_assignment)`（也会检查上下文归属和完整赋值上的约束），不能只对部分 `fixed` 做手工拼接。`ctx.is_current(result)` 在规则、约束、假设、依赖图或运行时状态/时钟变化后返回 `False`。
 
 ## 正式支持的范围
 
@@ -62,14 +62,14 @@ result = ctx.evaluate_event(CustodyTransferRule(), proposal, dependency=binding)
 - **依赖**：显式约束闭包、依赖图间接依赖闭包、PR03 `read_axes`/`write_axes`、PR04 观察者的位置与规则版本依赖。
 - **保守规则**：`RuleDependency.complete` 默认是 `False`。调用方必须确认读取范围完整（包括存在性、实体类型和规则隐含条件）后才显式传 `complete=True`。默认直接返回 `Unsupported`，不宣称其他变量可安全忽略。PR03 `EffectiveWorld.reads` 只代表一次实际读取，不作为路径无关证明。
 - **联合展开**：有限域笛卡尔积过滤约束，输出相容条件组合；开放域在需要联合展开时返回 `Unsupported`。
-- **预算与过期**：`budget` 限制枚举组合数；预算不足返回 `Budget exhausted` 和未探索组合数。结果绑定 `context_version`。
+- **预算与过期**：`budget` 限制真实候选组合枚举（`islice`），预算为 0 时组合枚举、事件求值和条件变量读取都为 0；预算不足返回 `Budget exhausted` 和未探索组合数。结果绑定 `context_version`、上下文实例 ID、Runtime `state_version`/账本长度/时钟和依赖图版本。`DependencyGraph` 节点自循环也会被检出。
 - **分支隔离**：`context.fork(history_ref)` 复制独立假设、约束、图、审计和计数；硬证据和 `Both` 不能被 `assume` 覆盖。
 - **审计**：`audit_records()` 记录触发来源、展开地址、历史、规则 ID/版本、值域完整性和原因。
 
 ## 与 PR01–PR05 的关系
 
 - PR01：硬证据、明确否定和 `Both` 不能被候选覆盖；`EffectiveWorld` 只作基础值读取。
-- PR02/PR03：上下文调用原 `EventRule.check_inputs`、`preconditions` 和 `effects`，通过内部只读 world 接口提供候选赋值；不调用执行器提交正式事件，也不使用 `test-support` 或伪造 `executor` 来源。
+- PR02/PR03：事件合法性直接调用 PR03 权威入口 `ExecutionEngine.validate(proposal, world=...)`（该方法新增可选 world 视图参数，默认仍用 `EffectiveWorld`）。时间条件、因果父事件、`registry` 版本检查及 `ValidationResult.summarize` 的 `Both > False > Unknown > True` 优先级与正式验证完全一致。当前阶段变量动态读取 `EffectiveWorld`（含后续正式事件覆盖），不复用初始化时的旧快照值；不调用执行器提交正式事件。
 - PR04：只复用 `VisibilityRule` 的接收者、位置条件和版本声明计算“能否观察”。不调用 `CognitionEngine` 写观察或信念，人物不会知道系统做过假设。
 - PR05：上下文可以绑定分支的 `branch.runtime`（只读引用），也可为多个候选分支各建独立 `AnalysisContext`。PR05 快照格式不变；分析上下文不跨进程恢复，跨进程后必须新建上下文重新计算，不能复用旧条件记录。
 
@@ -79,7 +79,7 @@ result = ctx.evaluate_event(CustodyTransferRule(), proposal, dependency=binding)
 python3 simulation/tests/run_dependency_tests.py
 ```
 
-测试共 30 项，覆盖 D01–D25、六个补充边界和实验 A–E。独立穷举参照在测试文件里自行实现 world 接口，不调用 `AnalysisContext` 或其内部求值函数。
+测试共 36 项，覆盖 D01–D25、六个补充边界和实验 A–K。独立穷举参照在测试文件里自行构造完整世界与 world 接口，不调用延迟展开实现；合法性参照与正式验证共用 PR03 权威语义。实验 E 现在只放行 4 种二值组合中的 2 种，并验证其余组合被条件记录覆盖 0 次。
 
 | 实验 | 实际结果 | 关键确定性计数 |
 |---|---|---|
@@ -87,9 +87,20 @@ python3 simulation/tests/run_dependency_tests.py
 | B 观察依赖 | 交接合法性查询仍只展开 2 个变量；“赵六能否观察”展开 3 个变量（加入赵六位置）；无关物品位置仍 Deferred | 合法性展开 2；观察展开 3；两者都与独立 16 世界参照逐结果一致 |
 | C 两村缺粮 | 合法组合只有 `{青河缺, 白石足}` 与 `{青河足, 白石缺}`；假设一值收缩另一值；冲突为 `Unsatisfiable`；预算 1 为 `Budget exhausted` | 合法组合 2、非法组合 2、冲突排除与预算路径分开 |
 | D 历史隔离 | 父上下文仍 Deferred，A/B 各自假设互不污染 | 历史引用独立；不调用人物认知更新 |
-| E 提前与延迟 | 条件记录与独立 16 世界参照在合法性、前置条件状态、排除原因、观察和状态后果上逐项一致，且每个完整世界被覆盖恰好一次 | 覆盖完整性 `coverage_complete=True`，未探索组合数 0 |
+| E 提前与延迟（非平凡约束） | 16 个完整世界中合法世界各覆盖一次，非法世界覆盖 0 次；合法性、前置条件、排除原因、观察和效果逐项一致 | 覆盖完整性 `coverage_complete=True`，未探索组合数 0 |
+| F 真实预算 | 预算 0 时组合枚举、事件求值、变量读取均为 0；预算 1 最多枚举和求值 1 次；30 个无关变量不影响展开变量数 | `combination_enumerations` / `event_evaluations` 与实际包装计数一致 |
+| G Both 与排列 | 两种候选排列下 `resolve`、`resolve_joint`、事件 `conflict` 与观察 `None` 完全一致；显式 `base_value` 覆盖硬位置抛 `EvidenceConflictError` | 候选顺序不改变结果 |
+| H 历史推进 | 真实 PR05 分支提交交接后，旧结果失效，重查保管人变为王五，再次交接为 rejected；图加边也使旧结果失效 | `state_version` 与依赖图版本核对 |
+| I 假设与非平凡覆盖 | 假设李成后 2 条记录代表 8 个相容世界，8 个世界各被 `ctx.matches` 匹配一次、违反假设的 8 个世界匹配 0 次；无关约束矛盾为 `Unsatisfiable` 且 `global_consistency=no-global-compatible` | 局部覆盖、全局相容与全局未验证分开 |
+| J 来源与阶段 | `origin_id="world-A"` 观察变量进入展开；t5 查询不含 t6；错误规则 ID/版本返回 `Unsupported`；单节点自循环检出 | 地址四元组与规则身份核对 |
+| K 执行器一致 | 过去时间 T4 在 PR03 与 PR06 都为 rejected；`Both+False` 都为 `conflict`；16 个具体世界逐一用 PR03 对真实 Runtime 验证与 PR06 一致 | 全部使用 `ExecutionEngine.validate` |
 
-每条 `QueryResult.metrics` 等价字段直接作为只读属性提供：`original_variables`、`expanded_variables`、`complete_worlds`、`condition_records`、`evaluation_calls`、`variable_reads`、`unresolved`、`excluded_count`、`unresolved_combinations` 和 `dedup_baseline`（完整展开内容去重后的结果种数）。
+### 覆盖与全局相容性字段
+
+- `local_coverage_complete`：当前预算内相关组合是否已全部枚举；`coverage_complete` 还要求 `global_consistency == "global-compatible"`。
+- `global_consistency`：`global-compatible`（其他约束也存在相容赋值）、`no-global-compatible`（约束变量闭包无可行赋值，不返回虚假世界记录）或 `unverified`（开放域、Both 或预算不足以证明）。全局检查只在约束变量闭包上求值，不调用事件求值，也不枚举无关非约束变量。
+
+确定性计数通过 `QueryResult.metrics` 提供：`original_variables`、`expanded_variables`、`complete_worlds`（考虑假设与硬值后的相容世界域乘积）、`condition_records`、`combination_enumerations`（实际组合枚举数）、`excluded`（约束排除数）、`event_evaluations` / `evaluation_calls`（实际事件验证次数）、`variable_reads`、`unresolved`、`unresolved_combinations`、`global_constraint_checks` 和 `dedup_baseline`。默认查询的 `dedup_baseline` 恒为 `None`，不隐式全量枚举；需要基线时显式调用 `ctx.full_expansion_baseline(...)`，返回 `BaselineReport(complete_worlds, compatible_worlds, dedup_count, evaluation_calls)`。
 
 条件记录数少只说明把多个完整世界共享为条件，不说明内存或耗时同比下降。本阶段不跑大规模性能矩阵。
 

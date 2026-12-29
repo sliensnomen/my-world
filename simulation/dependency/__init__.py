@@ -7,10 +7,10 @@ from .constraints import (AllowedCombinations, CandidateRestriction, Equals, Mut
                           NotEquals)
 from .dependencies import (DependencyGraph, ObservationDependency, RuleDependency)
 from .resolution import ConditionRecord, JointResolution, QueryResult, ValueState, VariableResolution
-from .context import AnalysisContext
+from .context import AnalysisContext, BaselineReport
 
 __all__ = [
-    "AnalysisContext", "JointResolution", "QueryResult",
+    "AnalysisContext", "BaselineReport", "JointResolution", "QueryResult",
     "AddressError", "AllowedCombinations", "AttributeAddress", "CandidateRestriction",
     "ConstraintError", "DependencyCycleError", "DependencyError", "DependencyGraph",
     "Domain", "DomainError", "Equals", "EvidenceConflictError", "MutuallyExclusive",
