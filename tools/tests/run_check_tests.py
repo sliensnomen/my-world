@@ -39,6 +39,31 @@ def _run_native(script, extra_env):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+
+def _expected_names_local(script):
+    import ast
+    tree = ast.parse((ROOT / script).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "CHECKS" for t in node.targets)
+                and isinstance(node.value, (ast.List, ast.Tuple))):
+            return [elt.elts[0].value for elt in node.value.elts
+                    if isinstance(elt, ast.Tuple) and elt.elts
+                    and isinstance(elt.elts[0], ast.Constant) and isinstance(elt.elts[0].value, str)]
+    return None
+
+
+def _full_pass_stdout(script):
+    names = _expected_names_local(script)
+    if names:
+        return "\n".join(f"PASS {n}" for n in names) + f"\n\n{len(names)} 项检查 | 全部通过\n"
+    return "1 项检查 | 全部通过\n"
+
+
+def _fake_interpreter_runner(cmd, **kwargs):
+    return SimpleNamespace(returncode=0, stdout=_full_pass_stdout(cmd[1]), stderr="")
+
+
 def _make_fake_repo(tmp: Path) -> Path:
     root = tmp / "repo"
     for script in tc.FULL_SCRIPTS:
@@ -217,11 +242,9 @@ def check_t10_manifest_synthetic_repo():
 
 
 def _synthetic_full_report():
-    scripts = [{"script": s, "rc": 0, "problems": []} for s in tc.FULL_SCRIPTS]
-    return {
-        "mode": "full", "coverage": "full-regression", "executed_scripts": list(tc.FULL_SCRIPTS),
-        "scripts": scripts, "replaced": [], "skipped": [], "exit_code": 0,
-    }
+    with tempfile.TemporaryDirectory() as tmp:
+        return tc.execute_plan(tc.build_plan("full"), out_dir=tmp, runner=_fake_interpreter_runner,
+                               manifest_errors=[])
 
 
 def check_t10_report_and_subprocess_guards():
@@ -255,7 +278,7 @@ def check_t10_report_and_subprocess_guards():
         if fail_first["flag"] and cmd[1] == "simulation/tests/run_cognition_tests.py":
             fail_first["flag"] = False
             return SimpleNamespace(returncode=1, stdout="FAIL X: original-failure-marker\n", stderr="trace")
-        return SimpleNamespace(returncode=0, stdout="PASS Y\n\n1 项检查 | 全部通过\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout=_full_pass_stdout(cmd[1]), stderr="")
 
     with tempfile.TemporaryDirectory() as tmp:
         r1 = tc.execute_plan(tc.build_plan("full"), out_dir=tmp, runner=fake_runner, manifest_errors=[],
@@ -286,7 +309,7 @@ def check_t10_l3_l2_env_and_script_lists():
 
     def fake_runner(cmd, **kwargs):
         seen_envs.append(dict(kwargs["env"]))
-        return SimpleNamespace(returncode=0, stdout="PASS Z\n\n1 项检查 | 全部通过\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout=_full_pass_stdout(cmd[1]), stderr="")
 
     dirty_env = {"HISTORY_FILTER": "H71", "DEPENDENCY_FILTER": "D26", "HISTORY_CASE_ID": "H70",
                  "DEPENDENCY_CASE_ID": "D20", "CANONLINT_ALLOW_SKIP": "1", "H71_SMALL": "1",
@@ -309,6 +332,348 @@ def check_t10_l3_l2_env_and_script_lists():
             f"字段 t10_l2_scale L2 未按完整 H71 规模与快速覆盖标记执行：{fast_rep}"
 
 
+def _fields_of(record):
+    return {p["field"] for p in record["problems"]}
+
+
+def _all_names_for(script):
+    names = _expected_names_local(script)
+    assert names, f"字段 fixture {script} 未能提取字面 CHECKS 清单"
+    return names
+
+
+def _pass_lines_for(names):
+    return "\n".join(f"PASS {n}" for n in names)
+
+
+def _find_second_interpreter():
+    import glob
+    import shutil
+    candidates = [
+        sys.executable, shutil.which("python3"), "/usr/bin/python3",
+        os.path.expanduser("~/.pyenv/versions/3.12.10/bin/python3"),
+        os.path.expanduser("~/.pyenv/versions/3.14.10/bin/python3"),
+        *sorted(glob.glob("/opt/hostedtoolcache/Python/*/x64/bin/python3")),
+        *sorted(glob.glob(os.path.expanduser("~/.pyenv/versions/*/bin/python3"))),
+    ]
+    seen = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        if not Path(cand).exists():
+            continue
+        env = dict(os.environ)
+        env.pop("PYTHONOPTIMIZE", None)
+        proc = subprocess.run([cand, "-c", "import sys; print(sys.version.split()[0])"],
+                              capture_output=True, text=True, timeout=15, env=env)
+        lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+        if proc.returncode == 0 and lines and lines[-1] != sys.version.split()[0]:
+            return cand, {"version": lines[-1], "executable": cand}
+    raise AssertionError("字段 p3_no_second_interpreter 未找到与调度器版本不同的可用 Python 解释器")
+
+
+HIST_SCRIPT = "simulation/tests/run_history_tests.py"
+
+
+def _p1_names():
+    return _all_names_for(HIST_SCRIPT)
+
+
+def _p1_positive():
+    names = _p1_names()
+    full_out = _pass_lines_for(names) + f"\n\n{len(names)} 项检查 | 全部通过\n"
+    ok_rec = tc.evaluate_suite_result(HIST_SCRIPT, rc=0, stdout=full_out, stderr="", seconds=0.1, mode="full")
+    assert ok_rec["problems"] == [] and ok_rec.get("expected_cases_matched") is True and ok_rec.get("h71_passed") is True, \
+        f"字段 p1_positive_complete_cases 完整输出应通过：{ok_rec['problems']}"
+
+
+def _p1_zero_pass_case():
+    zero = tc.evaluate_suite_result(HIST_SCRIPT, rc=0, stdout="0 项检查 | 全部通过\n", stderr="", seconds=0.1, mode="full")
+    zf = _fields_of(zero)
+    assert "suite_zero_pass" in zf and "suite_partial_cases" in zf, \
+        f"字段 p1_zero_pass 零项通过未被精确识别：{zero['problems']}"
+
+
+def _p1_only_h70_case():
+    names = _p1_names()
+    h70_names = [n for n in names if tc.case_id_of(n) == "H70"]
+    out = _pass_lines_for(h70_names) + f"\n\n{len(h70_names)} 项检查 | 全部通过\n"
+    rec = tc.evaluate_suite_result(HIST_SCRIPT, rc=0, stdout=out, stderr="", seconds=0.1, mode="full")
+    txt = json.dumps(rec["problems"], ensure_ascii=False)
+    assert "suite_partial_cases" in _fields_of(rec) and "H71" in txt and "H108" in txt, \
+        f"字段 p1_only_h70 仅执行 H70 未被指出缺失 H71/H108：{rec['problems']}"
+
+
+def _p1_missing_h71_case():
+    names = _p1_names()
+    rest = [n for n in names if tc.case_id_of(n) != "H71"]
+    out = _pass_lines_for(rest) + f"\n\n{len(rest)} 项检查 | 全部通过\n"
+    rec = tc.evaluate_suite_result(HIST_SCRIPT, rc=0, stdout=out, stderr="", seconds=0.1, mode="full")
+    assert "suite_partial_cases" in _fields_of(rec) and "H71" in json.dumps(rec["problems"], ensure_ascii=False) and \
+        rec["h71_passed"] is False, f"字段 p1_missing_h71 缺失 H71 未被识别：{rec['problems']}"
+
+
+def _p1_missing_h108_case():
+    names = _p1_names()
+    rest = [n for n in names if tc.case_id_of(n) != "H108"]
+    out = _pass_lines_for(rest) + f"\n\n{len(rest)} 项检查 | 全部通过\n"
+    rec = tc.evaluate_suite_result(HIST_SCRIPT, rc=0, stdout=out, stderr="", seconds=0.1, mode="full")
+    assert "suite_partial_cases" in _fields_of(rec) and "H108" in json.dumps(rec["problems"], ensure_ascii=False) and \
+        rec["h71_passed"] is True, f"字段 p1_missing_h108 缺 H108 未被识别：{rec['problems']}"
+
+
+def _p1_fail_mix_case():
+    names = _p1_names()
+    rest = [n for n in names if tc.case_id_of(n) != "H71"]
+    out = ("FAIL H71 百事件百分支结构共享不变量: simulated\n" + _pass_lines_for(rest)
+           + f"\n\n{len(names)} 项检查 | 全部通过\n")
+    rec = tc.evaluate_suite_result(HIST_SCRIPT, rc=0, stdout=out, stderr="", seconds=0.1, mode="full")
+    assert "suite_summary_contradiction" in _fields_of(rec) and rec["h71_passed"] is False, \
+        f"字段 p1_fail_and_allpass 失败行与全部通过并存未被判矛盾：{rec['problems']}"
+
+
+def _p1_unregistered_skip_report_case():
+    report = _synthetic_full_report()
+    report["scripts"][0]["skipped_cases"] = ["SKIP H72 演示未登记跳过"]
+    report["skipped"] = []
+    errs = tc.full_report_errors(report)
+    assert any("report_unregistered_skip" in e and "H72" in e for e in errs), \
+        f"字段 p1_unregistered_skip_report 未登记跳过未被报告守卫指出：{errs}"
+
+
+def _p1_skip_line_case():
+    names = _p1_names()
+    rest = [n for n in names if tc.case_id_of(n) != "H71"]
+    out = _pass_lines_for(rest) + "\nSKIP H72 跳过演示\n" + f"{len(names)} 项检查 | 全部通过\n"
+    rec = tc.evaluate_suite_result(HIST_SCRIPT, rc=0, stdout=out, stderr="", seconds=0.1, mode="full")
+    assert "suite_skipped" in _fields_of(rec) and rec["skipped_cases"], \
+        f"字段 p1_skip_line_detected SKIP 行未触发跳过守卫：{rec['problems']}"
+
+
+def _p1_skip_scheduler_case():
+    names = _p1_names()
+    rest = [n for n in names if tc.case_id_of(n) != "H71"]
+    out = _pass_lines_for(rest) + "\nSKIP H72 跳过演示\n" + f"{len(names)} 项检查 | 全部通过\n"
+
+    def fake_skip_runner(cmd, **kwargs):
+        if cmd[1] == HIST_SCRIPT:
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        return SimpleNamespace(returncode=0, stdout=_full_pass_stdout(cmd[1]), stderr="")
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = tc.execute_plan(tc.build_plan("full"), out_dir=tmp, runner=fake_skip_runner, manifest_errors=[])
+        assert rep["exit_code"] != 0 and rep["skipped"] and \
+            "suite_skipped" in json.dumps(rep["problems"], ensure_ascii=False), \
+            f"字段 p1_skip_scheduler_block 含跳过的完整报告仍退出 0：{rep['problems']}"
+
+
+def _p1_h71_scheduler_evidence_case():
+    names = _p1_names()
+    rest = [n for n in names if tc.case_id_of(n) != "H71"]
+    out = _pass_lines_for(rest) + f"\n\n{len(rest)} 项检查 | 全部通过\n"
+
+    def fake_no_h71(cmd, **kwargs):
+        if cmd[1] == HIST_SCRIPT:
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        return SimpleNamespace(returncode=0, stdout=_full_pass_stdout(cmd[1]), stderr="")
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = tc.execute_plan(tc.build_plan("fast"), out_dir=tmp, runner=fake_no_h71, manifest_errors=[])
+        assert rep["exit_code"] != 0 and rep.get("h71_covered") is False and rep.get("h71_scale") != "full-100x100" and \
+            "h71_coverage_unverified" in json.dumps(rep["problems"], ensure_ascii=False), \
+            f"字段 p1_h71_no_fake_claim 缺 H71 时 L2 仍宣称完整 H71 覆盖：{rep['h71_scale']}"
+
+
+def _p1_h71_report_guard_case():
+    spoofed = _synthetic_full_report()
+    spoofed["h71_covered"] = False
+    spoofed["h71_scale"] = "full-100x100"
+    for entry in spoofed["scripts"]:
+        if entry["script"] == HIST_SCRIPT:
+            entry["passed_case_names"] = [n for n in entry["passed_case_names"] if tc.case_id_of(n) != "H71"]
+            entry["expected_cases_matched"] = False
+    errs = tc.full_report_errors(spoofed)
+    assert any("report_h71_missing" in e for e in errs), \
+        f"字段 p1_h71_report_guard 伪造 h71_scale 未触发 report_h71_missing：{errs}"
+
+
+def _p1_original_7_kept_case():
+    for old_fn in (
+            check_t09_exact_case_unit, check_t09_case_guards_fake_runner,
+            check_t09_native_filter_guards, check_t09_real_case_subprocess,
+            check_t10_manifest_synthetic_repo, check_t10_report_and_subprocess_guards,
+            check_t10_l3_l2_env_and_script_lists):
+        assert old_fn in [fn for _, fn in CHECKS], f"字段 p1_original_7_kept 原七项守卫被移除：{old_fn.__name__}"
+
+
+
+def _p1_embedded_summary_in_fail_message_case():
+    names = _p1_names()
+    rest = [n for n in names if tc.case_id_of(n) != "H71"]
+    embedded = "FAIL H71 探针: dict={'stdout_tail': '1 项检查 | 全部通过\\n'}\n"
+    out = embedded + _pass_lines_for(rest) + "\n\n119 项检查 | 1 项失败\n"
+    rec = tc.evaluate_suite_result(HIST_SCRIPT, rc=1, stdout=out, stderr="", seconds=0.1, mode="full")
+    assert rec["summary_total"] == 119 and rec["summary_failed"] == 1, \
+        f"字段 p1_summary_line_anchored 汇总解析误吃内嵌字符串：{rec['summary_total']}/{rec['summary_failed']}"
+    assert "suite_summary_contradiction" not in _fields_of(rec) and "suite_summary_count_mismatch" not in _fields_of(rec), \
+        f"字段 p1_embedded_no_false_contradiction 内嵌文本造成假矛盾：{rec['problems']}"
+    assert _fields_of(rec) & {"subprocess_failed", "suite_fail_lines"}, \
+        f"字段 p1_embedded_real_fail_still_caught 真实失败未被拦截：{rec['problems']}"
+
+
+def check_p1_case_level_coverage_and_h71_evidence():
+    _p1_embedded_summary_in_fail_message_case()
+    for fn in (_p1_positive, _p1_zero_pass_case, _p1_only_h70_case, _p1_missing_h71_case,
+               _p1_missing_h108_case, _p1_fail_mix_case, _p1_unregistered_skip_report_case,
+               _p1_skip_line_case, _p1_skip_scheduler_case, _p1_h71_scheduler_evidence_case,
+               _p1_h71_report_guard_case, _p1_original_7_kept_case):
+        fn()
+
+
+def _p2_native_guard_case():
+    for script in ("simulation/tests/run_history_tests.py", "simulation/tests/run_dependency_tests.py"):
+        proc = subprocess.run([sys.executable, "-O", script], cwd=str(ROOT), env=_base_child_env(),
+                              capture_output=True, text=True, timeout=30)
+        assert proc.returncode != 0 and "字段 assertions_disabled" in proc.stdout and "PASS " not in proc.stdout, \
+            f"字段 p2_native_optimize_guard {script} 在 -O 下未被拒绝：rc={proc.returncode} out={proc.stdout[-300:]}"
+
+
+def _p2_must_fail_cases():
+    probe_code = (
+        "import os, sys\n"
+        "sys.path.insert(0, 'simulation/tests')\n"
+        "import run_history_tests as h\n"
+        "def must_fail():\n"
+        "    assert False, 'mandatory-fail-probe'\n"
+        "h.CHECKS[:] = [('H999 必败断言探针', must_fail)]\n"
+        "os.environ['HISTORY_CASE_ID'] = 'H999'\n"
+        "sys.exit(h.main())\n"
+    )
+    normal = subprocess.run([sys.executable, "-c", probe_code], cwd=str(ROOT), env=_base_child_env(),
+                            capture_output=True, text=True, timeout=30)
+    assert normal.returncode != 0 and "FAIL H999" in normal.stdout and "mandatory-fail-probe" in normal.stdout, \
+        f"字段 p2_must_fail_normal 必败断言在正常模式未触发 AssertionError：{normal.stdout}"
+    opt = subprocess.run([sys.executable, "-O", "-c", probe_code], cwd=str(ROOT), env=_base_child_env(),
+                         capture_output=True, text=True, timeout=30)
+    assert opt.returncode != 0 and "字段 assertions_disabled" in opt.stdout and "PASS H999" not in opt.stdout, \
+        f"字段 p2_must_fail_under_O 必败断言在 -O 下绕过或字段不对：rc={opt.returncode} out={opt.stdout}"
+
+
+def _p2_guard_self_case():
+    self_opt = subprocess.run([sys.executable, "-O", "tools/tests/run_check_tests.py"], cwd=str(ROOT),
+                              env=_base_child_env(), capture_output=True, text=True, timeout=90)
+    assert self_opt.returncode != 0 and "字段 assertions_disabled_guard_self" in self_opt.stdout, \
+        f"字段 p2_guard_script_O 守卫测试自身在 -O 下未拒绝：rc={self_opt.returncode}"
+
+
+def _p2_scheduler_main_case():
+    for env in (_base_child_env(), dict(_base_child_env(), PYTHONOPTIMIZE="2")):
+        args = ([sys.executable, "-O", "tools/check.py", "case", "history", "H70"]
+                if "PYTHONOPTIMIZE" not in env else [sys.executable, "tools/check.py", "case", "history", "H70"])
+        proc = subprocess.run(args, cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30)
+        assert proc.returncode != 0 and "assertions_disabled_main" in (proc.stdout + proc.stderr), \
+            f"字段 p2_scheduler_O tools/check.py 在 -O 或 PYTHONOPTIMIZE 下未拒绝 main 层：rc={proc.returncode} out={proc.stdout[-200:]}"
+
+
+def _p2_scheduler_plan_case():
+    code = (
+        "import sys; sys.path.insert(0, '.');\n"
+        "import tools.check as c\n"
+        "import tempfile\n"
+        "r = c.execute_plan(c.build_plan('case', 'history', 'H70'), out_dir=tempfile.mkdtemp(), manifest_errors=[])\n"
+        "print('FIELDS', r['problems'])\n"
+        "sys.exit(0 if r['exit_code'] != 0 and 'assertions_disabled_plan' in str(r['problems']) else 3)\n"
+    )
+    proc = subprocess.run([sys.executable, "-O", "-B", "-c", code], cwd=str(ROOT), env=_base_child_env(),
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0 and "assertions_disabled_plan" in proc.stdout, \
+        f"字段 p2_scheduler_plan_O execute_plan 未在 -O 下报 assertions_disabled_plan：{proc.stdout}"
+
+
+def _p2_child_env_strip_case():
+    cleaned_env = tc.clean_child_env("case", base_env={"PYTHONOPTIMIZE": "2", "PATH": os.environ["PATH"]})
+    child_probe = subprocess.run([sys.executable, "-c", "import sys, os; print('OPT', sys.flags.optimize, os.environ.get('PYTHONOPTIMIZE'))"],
+                                 env=cleaned_env, capture_output=True, text=True, timeout=15)
+    assert child_probe.stdout.strip() == "OPT 0 None", \
+        f"字段 p2_child_env_strip 清洗后子进程仍受 PYTHONOPTIMIZE 影响：{child_probe.stdout}"
+
+
+def _p2_execute_plan_strip_case():
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = tc.execute_plan(tc.build_plan("case", "history", "H70"), out_dir=tmp,
+                              base_env=dict(os.environ, PYTHONOPTIMIZE="2"))
+        assert rep["exit_code"] == 0, f"字段 p2_execute_plan_strip 调度器未清洗子进程 PYTHONOPTIMIZE：{rep['problems']}"
+
+
+def _p2_report_optimize_case():
+    rep = _synthetic_full_report()
+    rep["test_python_optimize"] = 1
+    assert any("report_assertions_disabled" in e for e in tc.full_report_errors(rep)), \
+        "字段 p2_report_optimize_guard 报告带 test_python_optimize=1 未被拒绝"
+
+
+def check_p2_assertion_optimize_guards():
+    # 前提实证：本机 -O 确实会把「assert False」变成通过，非 -O 会失败
+    stripped = subprocess.run([sys.executable, "-O", "-c", "assert False; print('ASSERT_STRIPPED')"],
+                              cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+    assert stripped.returncode == 0 and stripped.stdout.strip() == "ASSERT_STRIPPED", \
+        "字段 p2_optimize_premise 本机 -O 未关闭 assert False，前提不成立"
+    kept = subprocess.run([sys.executable, "-c", "assert False; print('SHOULD_NOT_PRINT')"],
+                          cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+    assert kept.returncode != 0 and "AssertionError" in kept.stderr and "SHOULD_NOT_PRINT" not in kept.stdout, \
+        "字段 p2_assert_premise 非优化模式 assert False 未抛 AssertionError"
+    for fn in (_p2_native_guard_case, _p2_must_fail_cases, _p2_guard_self_case,
+               _p2_scheduler_main_case, _p2_scheduler_plan_case, _p2_child_env_strip_case,
+               _p2_execute_plan_strip_case, _p2_report_optimize_case):
+        fn()
+
+
+def check_p3_actual_test_interpreter_version():
+    target_py, target_info = _find_second_interpreter()
+    sched_ver = sys.version.split()[0]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rep = tc.execute_plan(tc.build_plan("case", "history", "H70"), out_dir=tmp, python=target_py)
+        assert rep["exit_code"] == 0, f"字段 p3_cross_case_run_ok case H70 跨版本执行应成功：{rep['problems']}"
+        assert rep.get("python") == target_info["version"] and rep.get("test_python") == target_info["version"], \
+            f"字段 p3_execute_plan_version_fields report['python'] 未记录测试解释器版本：python={rep.get('python')} 期望={target_info['version']}"
+        reported_exe = rep.get("test_python_executable")
+        reported_ver_probe = subprocess.run(
+            [reported_exe, "-c", "import sys; print(sys.version.split()[0])"],
+            capture_output=True, text=True, timeout=15) if reported_exe else None
+        assert rep.get("scheduler_python") == sched_ver and reported_ver_probe is not None and \
+            reported_ver_probe.stdout.strip() == target_info["version"], \
+            f"字段 p3_scheduler_version_field 调度器与测试解释器字段或路径不实：{rep}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.run(
+            [sys.executable, "tools/check.py", "case", "history", "H70", "--python", target_py, "--out-dir", tmp],
+            cwd=str(ROOT), env=_base_child_env(), capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, f"字段 p3_cli_exit_zero P3 CLI 应成功：{proc.stdout[-500:]} {proc.stderr[-300:]}"
+        assert f"测试解释器 Python: {target_info['version']}" in proc.stdout and \
+            f"调度器 Python: {sched_ver}" in proc.stdout, \
+            f"字段 p3_cli_summary_versions CLI 摘要未分别打印测试/调度器版本：{proc.stdout}"
+        saved = json.loads(next(Path(tmp).glob("run-*/report.json")).read_text(encoding="utf-8"))
+        assert saved["python"] == target_info["version"] and saved["test_python"] == target_info["version"] and \
+            saved["scheduler_python"] == sched_ver, f"字段 p3_cli_saved_report report.json 版本字段错误：{saved}"
+
+    _p3_probe_failed_case()
+
+
+def _p3_probe_failed_case():
+    calls = []
+    def never_runner(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=_full_pass_stdout(cmd[1]), stderr="")
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = tc.execute_plan(tc.build_plan("case", "history", "H70"), out_dir=tmp,
+                              python="/nonexistent/python-for-p3-test", runner=never_runner)
+        assert bad["exit_code"] != 0 and "python_probe_failed" in json.dumps(bad["problems"], ensure_ascii=False), \
+            f"字段 p3_probe_failed_field 无效 --python 未报 python_probe_failed：{bad['problems']}"
+        assert bad.get("python") in (None, "unknown") and bad.get("python") != sys.version.split()[0], \
+            f"字段 p3_probe_failed_no_fake_version 探测失败后拿调度器版本冒充：{bad.get('python')}"
+        assert calls == [], f"字段 p3_probe_failed_no_run 探测失败后仍执行测试：{calls}"
+
+
 CHECKS = [
     ("T09 精确编号匹配与非法参数拒绝", check_t09_exact_case_unit),
     ("T09 定向调度防串号与防环境残留", check_t09_case_guards_fake_runner),
@@ -317,10 +682,16 @@ CHECKS = [
     ("T10 清单三方核对与故意漏套报错", check_t10_manifest_synthetic_repo),
     ("T10 快速混入完整与子进程失败及首轮日志保留", check_t10_report_and_subprocess_guards),
     ("T10 L3 L2 环境清洗与完整 H71 标记", check_t10_l3_l2_env_and_script_lists),
+    ("P1 完整回归实际用例核对与 H71 真实覆盖证据", check_p1_case_level_coverage_and_h71_evidence),
+    ("P2 断言优化环境拒绝与真实必败断言守卫", check_p2_assertion_optimize_guards),
+    ("P3 测试解释器实际版本与调度器版本区分", check_p3_actual_test_interpreter_version),
 ]
 
 
 def main() -> int:
+    if sys.flags.optimize != 0:
+        print(f"字段 assertions_disabled_guard_self 守卫测试自身运行在断言关闭模式（sys.flags.optimize={sys.flags.optimize}）")
+        return 1
     failed = 0
     for name, fn in CHECKS:
         try:

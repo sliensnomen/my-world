@@ -175,6 +175,29 @@ python3 classlint/tests/run_tests.py  # 31 个 classlint 夹具
   报告若宣称完整回归，必须与 mode=full、完整脚本清单、无替代/跳过和全部脚本 rc=0 自洽。
 - L3 的脚本清单与工作流、调度器和 `tests/test_docs.py` 三方核对；磁盘上的仿真入口（排除 bench_*）必须与 L2 和 CI 一致。
 
+**测试真实性保证（第二轮审计加固）**
+
+- **实际用例核对**：对满足「CHECKS 为字面 (名称, 函数) 表，且源码只有一处 print(f"PASS {name}")」的 **10 个脚本**
+  （6 套仿真、test_docs.py、test_unified.py、test_write_parity.py、分级守卫测试脚本），L1/L2/L3 会解析子进程输出，
+  要求实际 PASS+FAIL 用例多重集与磁盘上 CHECKS 清单完全相等，且汇总项数等于实际行数。零项通过报「suite_zero_pass」，
+  漏跑或只跑子集（如只跑 H70、漏 H71、漏 H108）报「suite_partial_cases」并列出缺失编号。
+- **非 CHECKS 直接打印形态的 6 个脚本边界**：tests/run_tests.py、tests/test_schema.py、tests/test_store.py
+  （内部另有一处固定 PASS 打印）、tests/test_serve.py、spine/tests/run_tests.py、classlint/tests/run_tests.py 不做逐用例多重集比对；
+  它们的核对边界是子进程 rc=0、输出非空、含成功汇总、无 FAIL 行、汇总项数非 0、无 SKIP 行。调度器不能防止有人直接篡改原生测试代码去伪造 PASS 输出。
+- **失败/汇总矛盾与跳过登记**：FAIL 行与「全部通过」或 rc=0 并存报「suite_summary_contradiction」；汇总失败数非 0 同样拒绝。
+  回归模式出现 SKIP 行报「suite_skipped」并由调度器汇总进报告 skipped 字段；报告内脚本记录有 skipped_cases 而顶层 skipped 漏登时，
+  报告自证报「report_unregistered_skip」；完整报告只要 replaced 或 skipped 非空就不通过。
+- **H71 覆盖声明必须有真实执行依据**：h71_covered=True 且 h71_scale="full-100x100" 仅在历史套件子进程实际输出精确编号 H71 的 PASS 行、
+  无 H71 FAIL 行、且完整预期用例集合匹配时成立。否则 L2 与 L3 报「h71_coverage_unverified」，完整报告另由「report_h71_missing」拦截，
+  绝不先写死覆盖标签。
+- **防断言关闭（PYTHONOPTIMIZE / -O）**：所有子进程环境都清除 PYTHONOPTIMIZE；调度器 main、execute_plan 及原生历史/依赖测试脚本、
+  守卫测试脚本自身都在入口检查 sys.flags.optimize，非 0 直接非零退出（专用字段「assertions_disabled_main」「assertions_disabled_plan」
+  或原生「assertions_disabled」）。边界：未加守卫的其他原生脚本若绕过本入口直接手敲 python -O 运行，不在调度器拦截范围内；
+  经本入口执行时解释器命令不带 -O 且环境无 PYTHONOPTIMIZE。
+- **测试解释器版本如实记录**：报告用真实子进程探测 --python 指定的解释器，记录 test_python（同时写入 python 字段）与真实路径，
+  并用 scheduler_python 单独记录调度器版本。探测失败报「python_probe_failed」、报告 python 为 None，拒绝执行测试，不拿调度器版本顶替。
+  边界：版本值以目标解释器子进程自报的 sys.version 为准。
+
 
 ---
 

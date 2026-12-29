@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import argparse
+import ast
+from collections import Counter
 from dataclasses import dataclass
 import datetime as dt
 import importlib.util
@@ -84,6 +86,8 @@ CASE_SUITES = {
     "dependency": ("simulation/tests/run_dependency_tests.py", "DEPENDENCY_CASE_ID"),
 }
 
+HISTORY_SCRIPT = "simulation/tests/run_history_tests.py"
+
 FILTER_ENV_KEYS = (
     "HISTORY_FILTER", "HISTORY_CASE_ID",
     "DEPENDENCY_FILTER", "DEPENDENCY_CASE_ID",
@@ -95,7 +99,8 @@ STRIP_ENV_FOR_REGRESSION = FILTER_ENV_KEYS + QUICK_OR_SKIP_ENV_KEYS
 
 PASS_LINE = re.compile(r"^PASS (.+)$")
 FAIL_LINE = re.compile(r"^FAIL (.+)$")
-SUMMARY_TOTAL = re.compile(r"(\d+)\s*项检查\s*\|")
+SKIP_LINE = re.compile(r"^SKIP(?:PED)?(?:\s+(.*))?$")
+SUMMARY_LINE = re.compile(r"^(\d+)\s*项检查\s*\|\s*(全部通过|(\d+)\s*项失败)\s*$", re.M)
 
 
 class PlanError(ValueError):
@@ -148,6 +153,7 @@ def clean_child_env(mode: str, *, base_env=None, extra=None) -> dict:
     env = dict(os.environ if base_env is None else base_env)
     for key in STRIP_ENV_FOR_REGRESSION if mode in ("fast", "full", "module") else FILTER_ENV_KEYS:
         env.pop(key, None)
+    env.pop("PYTHONOPTIMIZE", None)
     if mode == "case":
         # L0 case 是显式只跑一项的开发工具，不应继承 CI 完整回归标记触发原生的 CI 禁筛选守卫
         env.pop("GITHUB_ACTIONS", None)
@@ -240,6 +246,77 @@ def validate_manifest(root: Path | None = None, *, full_scripts=None, fast_scrip
     return errors
 
 
+def expected_cases_for_script(script: str, root: Path | None = None) -> list | None:
+    """仅对「CHECKS 为字面 (名称, 函数) 表且源码只有一处 print(f"PASS {name}")」的脚本给出精确预期用例表。
+
+    其余脚本（如 test_store.py 在检查内部另有一行固定 PASS 输出、run_tests.py 等非 CHECKS 驱动脚本）
+    返回 None，由调用方退回 rc、汇总与 FAIL/SKIP 行守卫——边界在文档中明确说明。
+    """
+    root = Path(ROOT if root is None else root)
+    path = root / script
+    if not path.is_file():
+        return None
+    source = path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    names = None
+    for node in tree.body:
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "CHECKS" for t in node.targets)
+                and isinstance(node.value, (ast.List, ast.Tuple))):
+            extracted = []
+            for elt in node.value.elts:
+                if (isinstance(elt, ast.Tuple) and elt.elts
+                        and isinstance(elt.elts[0], ast.Constant) and isinstance(elt.elts[0].value, str)):
+                    extracted.append(elt.elts[0].value)
+                else:
+                    return None
+            names = extracted
+            break
+    if names is None or not names:
+        return None
+    pass_prints = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
+            seg = (ast.get_source_segment(source, node) or "").replace(" ", "")
+            if "PASS" in seg and ("PASS{" in seg or '"PASS' in seg or "'PASS" in seg):
+                pass_prints.append(seg)
+    if len(pass_prints) != 1 or pass_prints[0] not in ('print(f"PASS{name}")', "print(f'PASS{name}')"):
+        return None
+    return names
+
+
+def probe_python_interpreter(python_exe, *, timeout=20) -> dict | None:
+    """用真实子进程探测测试解释器的版本、真实路径与 optimize 标志；失败返回 None。"""
+    env = dict(os.environ)
+    env.pop("PYTHONOPTIMIZE", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    code = ("import sys, json; "
+            "print(json.dumps({'version': sys.version.split()[0], "
+            "'executable': sys.executable, 'optimize': sys.flags.optimize}))")
+    try:
+        proc = subprocess.run([str(python_exe), "-c", code], cwd=str(ROOT), env=env,
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        data = json.loads(lines[-1])
+    except ValueError:
+        return None
+    if (not isinstance(data, dict) or not isinstance(data.get("version"), str)
+            or not isinstance(data.get("executable"), str)
+            or isinstance(data.get("optimize"), bool) or not isinstance(data.get("optimize"), int)):
+        return None
+    return data
+
+
 def parse_case_lines(stdout: str):
     pass_names, fail_names = [], []
     for line in stdout.splitlines():
@@ -256,35 +333,93 @@ def parse_case_lines(stdout: str):
 def evaluate_suite_result(script: str, *, rc: int, stdout: str, stderr: str, seconds: float,
                           mode: str, case_id: str | None = None) -> dict:
     pass_names, fail_names = parse_case_lines(stdout)
-    summary_match = SUMMARY_TOTAL.search(stdout)
+    skip_names = []
+    for line in stdout.splitlines():
+        m_skip = SKIP_LINE.match(line)
+        if m_skip:
+            skip_names.append((m_skip.group(1) or "").strip())
+    summary_lines = SUMMARY_LINE.findall(stdout)
+    if summary_lines:
+        last_summary = summary_lines[-1]
+        summary_total = int(last_summary[0])
+        summary_failed = 0 if last_summary[1] == "全部通过" else int(last_summary[2])
+        has_all_pass_summary = (last_summary[1] == "全部通过")
+    else:
+        summary_total = None
+        summary_failed = None
+        has_all_pass_summary = any(re.search(r"全部通过\s*$", line) for line in stdout.splitlines()[-5:])
+    executed = pass_names + fail_names
     problems = []
 
     def problem(field, message):
         problems.append({"field": field, "message": message})
 
+    h71_passed = (script == HISTORY_SCRIPT
+                  and any(case_id_of(n) == "H71" for n in pass_names)
+                  and not any(case_id_of(n) == "H71" for n in fail_names))
+    expected_names = expected_cases_for_script(script) if mode != "case" else None
+    missing_case_ids = []
+    expected_matched = None
+
     if mode == "case":
-        executed = pass_names + fail_names
+        expected_matched = None
         if not executed:
             problem("case_zero_match", f"定向 {case_id} 未命中任何用例")
         elif len(executed) != 1:
             problem("case_scope_leak", f"定向 {case_id} 实际执行了 {len(executed)} 项用例：{executed}")
         elif not match_exact_cases(executed, case_id):
             problem("case_id_mismatch", f"期望编号 {case_id}，实际执行 {executed[0]!r}")
+        if skip_names:
+            problem("case_skipped", f"定向 {case_id} 出现 SKIP 输出：{skip_names}")
         if rc != 0 or fail_names:
             problem("subprocess_failed", f"子进程退出码 {rc}，失败行 {fail_names[:3]}")
     else:
         if rc != 0:
             problem("subprocess_failed", f"子进程 {script} 退出码 {rc}")
-        elif "全部通过" not in stdout:
+        elif not has_all_pass_summary:
             problem("subprocess_summary", f"{script} 退出码 0 但输出缺少「全部通过」汇总")
         if not stdout.strip():
             problem("subprocess_empty", f"{script} 子进程无任何标准输出")
+        if (expected_names is not None and not pass_names) or summary_total == 0:
+            problem("suite_zero_pass", f"{script} 零项通过（PASS 行 {len(pass_names)}，汇总项数 {summary_total}）")
+        if fail_names and (has_all_pass_summary or rc == 0):
+            problem("suite_summary_contradiction",
+                    f"{script} 存在失败行却同时出现成功汇总或 rc=0：失败 {fail_names[:5]}")
+        elif fail_names:
+            problem("suite_fail_lines", f"{script} 输出包含 {len(fail_names)} 行 FAIL")
+        if summary_failed:
+            if has_all_pass_summary or rc == 0:
+                problem("suite_summary_contradiction", f"{script} 汇总失败数 {summary_failed} 却与成功/退出 0 并存")
+            else:
+                problem("suite_fail_lines", f"{script} 汇总声明失败数 {summary_failed}")
+        if skip_names:
+            problem("suite_skipped", f"{script} 回归运行出现 {len(skip_names)} 个跳过项：{skip_names[:5]}")
+
+        if expected_names is not None:
+            exp_counter = Counter(expected_names)
+            got_counter = Counter(executed)
+            expected_matched = (exp_counter == got_counter)
+            if not expected_matched:
+                missing_names = sorted((exp_counter - got_counter).elements())
+                unexpected_names = sorted((got_counter - exp_counter).elements())
+                missing_case_ids = sorted({case_id_of(n) for n in missing_names})
+                problem("suite_partial_cases",
+                        f"{script} 实际执行与预期用例表不符：missing_ids={missing_case_ids} "
+                        f"missing_count={len(missing_names)} unexpected_count={len(unexpected_names)} "
+                        f"missing_sample={missing_names[:12]}")
+            if summary_total is not None and summary_total != len(executed):
+                problem("suite_summary_count_mismatch",
+                        f"{script} 汇总声明 {summary_total} 项，但实际 PASS+FAIL 行数为 {len(executed)}")
 
     return {
         "script": script, "rc": rc, "seconds": round(seconds, 4),
         "pass_lines": len(pass_names), "fail_lines": len(fail_names),
-        "case_names": pass_names + fail_names if mode == "case" else [],
-        "summary_total": int(summary_match.group(1)) if summary_match else None,
+        "passed_case_names": pass_names, "failed_case_names": fail_names, "executed_case_names": executed,
+        "skipped_cases": skip_names,
+        "case_names": executed if mode == "case" else [],
+        "expected_cases_matched": expected_matched, "missing_case_ids": missing_case_ids,
+        "h71_passed": h71_passed,
+        "summary_total": summary_total, "summary_failed": summary_failed,
         "stdout_tail": stdout[-2000:], "stderr_tail": stderr[-1000:],
         "problems": problems,
     }
@@ -333,6 +468,24 @@ def full_report_errors(report: dict, *, expected_scripts=None) -> list:
         errors.append(f"字段 report_missing_suites 完整报告执行清单不符；缺 {missing}，多 {extra}")
     if report.get("replaced") or report.get("skipped"):
         errors.append(f"字段 report_substitution_or_skip 完整报告含替代项 {report.get('replaced')} 或跳过项 {report.get('skipped')}")
+    record_skips = [f"{entry.get('script')}:{item}" for entry in report.get("scripts", ())
+                    for item in entry.get("skipped_cases", ())]
+    top_skips = set(report.get("skipped", ()))
+    unregistered = [item for item in record_skips if item not in top_skips]
+    if unregistered:
+        errors.append(f"字段 report_unregistered_skip 脚本记录含未登记到报告顶层的跳过项：{unregistered}")
+    if report.get("scheduler_optimize") not in (0, None) or report.get("test_python_optimize") not in (0, None):
+        errors.append("字段 report_assertions_disabled 报告包含 optimize 非零的解释器标记")
+    if HISTORY_SCRIPT in expected:
+        hist_entry = next((entry for entry in report.get("scripts", ()) if entry.get("script") == HISTORY_SCRIPT), None)
+        h71_in_pass = bool(hist_entry) and any(
+            case_id_of(n) == "H71" for n in hist_entry.get("passed_case_names", ()))
+        h71_not_fail = bool(hist_entry) and not any(
+            case_id_of(n) == "H71" for n in hist_entry.get("failed_case_names", ()))
+        if not (report.get("h71_covered") is True and report.get("h71_scale") == "full-100x100"
+                and hist_entry and h71_in_pass and h71_not_fail
+                and hist_entry.get("expected_cases_matched") is True and hist_entry.get("rc") == 0):
+            errors.append("字段 report_h71_missing 报告缺少 H71 在原规模完整用例中的真实 PASS 执行证据")
     script_entries = {entry.get("script"): entry for entry in report.get("scripts", ())}
     bad_scripts = [s for s in expected
                    if s not in script_entries or script_entries[s].get("rc") != 0
@@ -387,6 +540,23 @@ def execute_plan(plan: CheckPlan, *, out_dir=None, python=None, runner=None,
         manifest_errors = validate_manifest(ROOT)
     problems = list(manifest_errors or [])
 
+    scheduler_optimize = sys.flags.optimize
+    if scheduler_optimize != 0:
+        problems.append(f"字段 assertions_disabled_plan 调度器自身运行在断言关闭模式（sys.flags.optimize={scheduler_optimize}）")
+
+    test_python_req = str(python) if python is not None else sys.executable
+    probe = probe_python_interpreter(test_python_req)
+    test_py_version = test_py_exec = None
+    test_py_opt = None
+    if probe is None:
+        problems.append(f"字段 python_probe_failed 无法探测测试解释器：{test_python_req}")
+    else:
+        test_py_version = probe["version"]
+        test_py_exec = probe["executable"]
+        test_py_opt = probe["optimize"]
+        if test_py_opt != 0:
+            problems.append(f"字段 assertions_disabled 测试解释器处于 optimize={test_py_opt} 模式：{test_py_exec}")
+
     missing_deps = required_dependencies_missing(plan.mode, root=ROOT) if plan.mode in ("fast", "full") else []
     for item in missing_deps:
         problems.append(f"字段 missing_dependency 缺少必需依赖：{item}")
@@ -402,7 +572,7 @@ def execute_plan(plan: CheckPlan, *, out_dir=None, python=None, runner=None,
             else:
                 env = clean_child_env(plan.mode, base_env=base_env)
             log_path = run_dir / f"{index:02d}-{Path(script).name}.log"
-            record = run_suite_process(script, env=env, cwd=ROOT, python=python, runner=runner,
+            record = run_suite_process(script, env=env, cwd=ROOT, python=test_python_req, runner=runner,
                                        mode=plan.mode, case_id=plan.case_id, log_path=log_path)
             script_records.append(record)
             executed_scripts.append(script)
@@ -411,13 +581,26 @@ def execute_plan(plan: CheckPlan, *, out_dir=None, python=None, runner=None,
         for item in record["problems"]:
             problems.append(f"字段 {item['field']} {record['script']}: {item['message']}")
 
+    aggregated_skips = [f"{r['script']}:{item}" for r in script_records for item in r.get("skipped_cases", ())]
+    h71_rec = next((r for r in script_records if r["script"] == HISTORY_SCRIPT), None)
+    h71_covered = bool(h71_rec and h71_rec["rc"] == 0 and h71_rec.get("h71_passed") is True
+                       and h71_rec.get("expected_cases_matched") is True and not h71_rec.get("skipped_cases"))
+    h71_scale = ("full-100x100" if h71_covered
+                 else ("not-verified" if plan.mode in ("fast", "full") else None))
+    if plan.mode in ("fast", "full") and not h71_covered:
+        problems.append("字段 h71_coverage_unverified 未获得 H71 在完整预期用例集合中的真实 PASS 依据，拒绝声明原规模 H71 覆盖")
+
     report = {
         "mode": plan.mode, "coverage": plan.coverage, "commit": git_commit(),
-        "python": sys.version.split()[0], "python_executable": python or sys.executable,
+        "python": test_py_version,
+        "test_python": test_py_version, "test_python_executable": test_py_exec,
+        "python_executable": test_py_exec or test_python_req,
+        "scheduler_python": sys.version.split()[0], "scheduler_python_executable": sys.executable,
+        "scheduler_optimize": scheduler_optimize, "test_python_optimize": test_py_opt,
         "run_dir": str(run_dir), "executed_scripts": executed_scripts,
         "planned_scripts": list(plan.scripts), "scripts": script_records,
         "case_names": [name for r in script_records for name in r["case_names"]],
-        "replaced": [], "skipped": [], "h71_scale": "full-100x100" if plan.mode in ("fast", "full") else None,
+        "replaced": [], "skipped": aggregated_skips, "h71_covered": h71_covered, "h71_scale": h71_scale,
         "problems": problems, "exit_code": 0,
     }
     full_guard = full_report_errors(report) if plan.mode == "full" else []
@@ -434,7 +617,9 @@ def _print_summary(report: dict) -> None:
     pass_lines = sum(r["pass_lines"] for r in report["scripts"])
     fail_lines = sum(r["fail_lines"] for r in report["scripts"])
     print(f"模式: {report['mode']} | 覆盖: {report['coverage']} | H71 规模: {report.get('h71_scale') or '-'}")
-    print(f"提交: {report['commit']} | Python: {report['python']}")
+    print(f"提交: {report['commit']} | 调度器 Python: {report.get('scheduler_python')}"
+          f" ({report.get('scheduler_python_executable')}) | 测试解释器 Python: {report.get('test_python')}"
+          f" ({report.get('test_python_executable')})")
     print(f"计划脚本: {list(report['planned_scripts'])}")
     print(f"实际执行脚本 ({len(report['executed_scripts'])}): {report['executed_scripts']}")
     for record in report["scripts"]:
@@ -453,6 +638,9 @@ def _print_summary(report: dict) -> None:
 
 
 def main(argv=None) -> int:
+    if sys.flags.optimize != 0:
+        print(f"字段 assertions_disabled_main tools/check.py 运行于断言关闭模式（sys.flags.optimize={sys.flags.optimize}），拒绝调度")
+        return 1
     parser = argparse.ArgumentParser(description="CanonLint 分级测试入口")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("case", "module", "fast", "full"):

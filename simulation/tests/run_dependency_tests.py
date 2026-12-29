@@ -1561,6 +1561,9 @@ def _case_id_of_name(name: str) -> str:
 
 
 def main() -> int:
+    if sys.flags.optimize != 0:
+        print(f"字段 assertions_disabled 检测到 Python 断言被关闭（sys.flags.optimize={sys.flags.optimize}），拒绝运行测试")
+        return 1
     only = os.environ.get("DEPENDENCY_FILTER")
     exact_id = os.environ.get("DEPENDENCY_CASE_ID")
     active_filters = [k for k, v in (("DEPENDENCY_FILTER", only), ("DEPENDENCY_CASE_ID", exact_id)) if v]
