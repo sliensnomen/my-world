@@ -6,6 +6,9 @@ from .model import ActionRef, Window
 from .scope import AnalysisScope
 from .records import ConditionItem, OpportunityRecord
 from .engine import BudgetLedger, OpportunityContext, OpportunityEngine
+from .compare import (Counterexample, CoverageCheck, LayeredComparison, UniformPolicyCheck,
+                      check_uniform_policy_consistency, compare_opportunity_fields, compare_records,
+                      expand_prefix_tree, verify_condition_coverage)
 from .perspectives import (ConsiderationRecord, PerspectiveBundle, PerspectiveResult, SubjectiveRule,
                            considered_perspective, four_perspectives, objective_perspective,
                            perspective_integrity_error, perspective_is_current, social_perspective,
@@ -22,5 +25,7 @@ __all__ = [
     "build_subject_input", "compare_beliefs_and_behavior", "compare_subject_inputs",
     "considered_perspective", "experience_field_diff", "four_perspectives", "objective_perspective",
     "perspective_integrity_error", "perspective_is_current", "select_by_label", "select_first",
-    "social_perspective", "subjective_perspective",
+    "social_perspective", "subjective_perspective", "Counterexample", "CoverageCheck", "LayeredComparison",
+    "UniformPolicyCheck", "check_uniform_policy_consistency", "compare_opportunity_fields", "compare_records",
+    "expand_prefix_tree", "verify_condition_coverage",
 ]
