@@ -780,7 +780,8 @@ def check_o13_zero_budget_and_unsat_mutation():
     e_unsat = make_engine(custody_runtime(custodian=None), handoff_scope(), variables=[(CUST, Domain.empty(), {})])
     good_unsat = e_unsat.query_action(handoff_ref(), CustodyTransferRule(), prop())
     assert good_unsat.quantifier == "undetermined" and good_unsat.completion == "global-unsatisfiable" and \
-        good_unsat._pr06_query.complete_worlds == 0
+        good_unsat._pr06_query.complete_worlds == 0, \
+        f"字段 O13_unsat_real_quantifier 无解世界数或量化状态错误：{good_unsat.quantifier}/{good_unsat.completion}"
     bad_unsat = replace(good_unsat, quantifier="all_feasible")
     assert compare_opportunity_fields(good_unsat, bad_unsat) == ("quantifier",), \
         "字段 O13_unsat_as_all 无解当全部可行未命中 quantifier 字段"
