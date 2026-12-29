@@ -139,5 +139,6 @@ python3 simulation/tests/run_dependency_tests.py
 | 值域与开放域 | `domains.py` | D03–D04、D13 |
 | 联合约束 | `constraints.py` | D05–D07、实验 C |
 | 依赖图与规则依赖 | `dependencies.py` | D08–D10、D16–D17、D21–D22 |
-| 延迟展开、条件记录与计数 | `context.py`、`resolution.py` | D11–D15、D18–D25、实验 A–E |
+| 延迟展开、条件记录与计数 | `context.py`、`resolution.py` | D11–D15、D18–D25、实验 A–R |
+| 统一证据合并与存在性继承 | `merge.py` | D12、D26、实验 G、L、O |
 | 展开审计 | `audit.py` | D24 |
