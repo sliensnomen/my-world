@@ -802,7 +802,7 @@ def check_d26():
 
     # 匹配路径：指定地址 ZL（不在 record.fixed 内）的明确否定必须决定 matches 结果
     mctx = base_experiment_context()
-    mctx.add_variable(ZL, Domain.enumeration(("dock", "warehouse")), negative_values=("warehouse",))
+    mctx.add_variable(ZL, Domain.open_unknown(), negative_values=("warehouse",))
     mresult = mctx.evaluate_event(CustodyTransferRule(), proposal(), dependency=custody_dep())
     assert mresult.records and all(ZL not in r.fixed for r in mresult.records), \
         "字段 fixture ZL 不应进入合法性条件记录 fixed"
@@ -983,6 +983,19 @@ def check_experiment_m():
     fresh_ctx.add_constraint(CandidateRestriction(other, (True,)))
     assert fresh_ctx.matches(rec, full_other) is False, \
         "字段 record_stale_context 上下文版本变化后旧记录仍跨版本匹配"
+
+    # 仅推进运行时时钟（不改变 _version 与 CUST 硬值），隔离验证 runtime_token 跨版本拒绝
+    zl_obs_rec = next(r for r in ctx.evaluate_observation(
+        visibility_rule(), CustodyTransferRule(), proposal(), ("zhao",),
+        event_dependency=custody_dep()).records if r.fixed.get(ZL) == "dock")
+    pre_clock_token = ctx._runtime_token()
+    world_after_clock = {CUST: "wang", WL: "dock", ZL: "dock"}
+    assert ctx.matches(zl_obs_rec, world_after_clock) is True, \
+        "字段 fixture 时钟推进前旧记录与该完整世界本应匹配"
+    branch.runtime.advance_clock(6)
+    assert ctx._runtime_token() != pre_clock_token, "字段 fixture 推进时钟必须改变 runtime_token"
+    assert ctx.matches(zl_obs_rec, world_after_clock) is False, \
+        "字段 record_stale_token 仅时钟推进后旧记录仍跨 runtime_token 匹配"
 
 
 def check_experiment_n():
