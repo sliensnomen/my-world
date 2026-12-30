@@ -252,7 +252,7 @@ def check_t10_report_and_subprocess_guards():
 
     fast_like = _synthetic_full_report()
     fast_like["mode"] = "fast"
-    fast_like["coverage"] = "fast-pr01-pr06"
+    fast_like["coverage"] = "fast-sim-suites"
     errs = tc.full_report_errors(fast_like)
     assert any("report_mode_not_full" in e for e in errs), f"字段 t10_fast_in_full 快速报告混入完整模式未抓住：{errs}"
 
