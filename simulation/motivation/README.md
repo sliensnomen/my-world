@@ -81,7 +81,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
   - **主动改意（`mind_changed`）**：默认只允许 `origin_kind="intrinsic"`（`source_ref` 为 `intrinsic:...` 内在决定标识）或 `origin_kind="intervention"`（`source_ref` 为 `intervention:...` 且 `reason_label` 非空的明确外部干预）；拿外部家信 `ev-1` 包装成主动放弃会在输入核验被拒绝（G79、G81）。原有 G18/G37/G46/G48 正对照已改用真实投递的批准未到账/拒信消息，G53 主动改意改用内在来源。
   - 办法受阻（申请被拒/窗口关闭）：`failure_policy="keep_goal"` 保留目标与采纳状态继续追（只把受阻办法移出可用列表）；`"cautious_pause"` 在唯一办法且无未受阻替代办法时暂缓。一次受挫不改变人格或长期责任，也不把拒信等同于放弃口粮目标（G17、M06）。
   - 批准未到账：`approved_unpaid` 只更新办法进度 `method_progress`，自评不因此变 `True`，不关闭目标；本人自评达成关闭（`self_satisfied`）与客观交付分离（G18）。
-  - **R14 完成事实与审议频率无关原则**：在没有新增人物行动、干预或其他因果差异的前提下，相同证据历史必须产生相同的目标完成事实判断；允许修订日志、审议次数和账本版本不同，但业务完成结论不能随审议批次改变。`evaluate_subjective_goal` 对 `achieve` 按**纯证据**计算：在当前信念满足目标值（`belief_status` 为 `True`）的前提下，取所有「当前仍相信在该 `fact_time` 成立」的事实窗口中最早的 `fact_time` 作为 `satisfied_fact_time`（不继承旧账本里已被推翻的时点，也不看旧 `end_reason`）；`progress_status` 反映当前状态是否满足，`subjective_satisfied`/`met_on_time` 反映按 `goal.deadline` 对照是否按时满足。引擎对 `achieve` 的生命周期分支按同一组纯证据规则统一收敛：当前满足且按时→`closed`/`self_satisfied`（`True`/`True`/满足时点）；当前满足但满足时点晚于截止→`closed`/`satisfied_after_deadline_late`（`False`/`True`/实际迟到满足时点，已是 `expired_unfulfilled_at_deadline` 的原到期记录保留原到期口径）；当前不再满足→只有有效反证才撤销完成型关闭并按截止前后分派。因此 T2 错收据→T4 更正→T5 真到货在「T5 一次审议」「T4、T5 分次审议」以及 7 种不同审议/预算中途日程下都得到同一个业务五元组（`closed, satisfied_after_deadline_late, False, True, 5`）；T3 到货 T5 获知得到 `satisfied_fact_time=3` 且按时 `True/True`；T1 位置更正不推翻仍成立的 T2 满足（保持 `2` 按时）（G94、G95）。
+  - **R14 完成事实与审议频率无关原则**：在没有新增人物行动、干预或其他因果差异的前提下，相同证据历史必须产生相同的目标完成事实判断；允许修订日志、审议次数和账本版本不同，但业务完成结论不能随审议批次改变。`evaluate_subjective_goal` 对 `achieve` 按**纯证据**计算：在当前信念满足目标值（`belief_status` 为 `True`）的前提下，取所有「当前仍相信在该 `fact_time` 成立」的事实窗口中最早的 `fact_time` 作为 `satisfied_fact_time`（不继承旧账本里已被推翻的时点，也不看旧 `end_reason`）；`progress_status` 反映当前状态是否满足，`subjective_satisfied`/`met_on_time` 反映按 `goal.deadline` 对照是否按时满足。引擎对 `achieve` 的生命周期分支按同一组纯证据规则统一收敛：当前满足且按时→`closed`/`self_satisfied`（`True`/`True`/满足时点）；当前满足但满足时点晚于截止→`closed`/`satisfied_after_deadline_late`（`False`/`True`/实际迟到满足时点，已是 `expired_unfulfilled_at_deadline` 的原到期记录保留原到期口径）；当前不再满足→只有有效反证才撤销完成型关闭并按截止前后分派。非 `achieve` 目标（`maintain`/`avoid`/`inquire`）同样保留通用达成关闭：只要判据 `status` 为 `True`（`maintain` 须时段完整、`avoid` 区间覆盖合规、`inquire` 已自认查明答案），未关闭条目即关闭为 `closed`/`self_satisfied`、`pursuing=False`（`subjective_satisfied=True` 时绝不留在 `adopted` 继续追求，G99）。当 `achieve` 当前已不再满足但证据中仍存在过去事实时点窗口当前为 True 时，曾经达成时点直接从纯证据历史读出（不依赖是否在中途审议过）：若随后更晚事实时点发生状态丧失，无论 T2 是否审议过，最终都收敛为 `closed`/`fulfillment_lost_after_satisfaction`、保留曾经达成时点 `satisfied_fact_time=2`、`progress_status=False`（`曾经达成` 看 `satisfied_fact_time`、`按时达成` 看该时点 ≤ `deadline`、`目前满足` 看 `progress_status` 三问分开，G100）。因此 T2 错收据→T4 更正→T5 真到货在「T5 一次审议」「T4、T5 分次审议」以及 7 种不同审议/预算中途日程下都得到同一个业务五元组（`closed, satisfied_after_deadline_late, False, True, 5`）；T3 到货 T5 获知得到 `satisfied_fact_time=3` 且按时 `True/True`；T1 位置更正不推翻仍成立的 T2 满足（保持 `2` 按时）（G94、G95）。
   - 达成时点与三判断补充（与 R14 纯证据规则配合）：先前自认达成关闭（`self_satisfied`）的目标改判时**分开判断①原完成依据是否仍有效（查 `satisfied_fact_time` 事实时点上的信念状态、原满足证据是否被撤回、反证是否针对原时点或更早）、②原期限是否满足、③当前状态是否满足（用 `prior_entry=None` 重算当前窗口的满足事实时点，不继承旧 T2 时点）**，三者不互相覆盖：
     - 原依据有效且无后来丧失 → 保持原关闭与满足时点不动（无关天气或后续确认不篡改首次达成）；
     - 原依据有效但出现更晚事实时点的状态丧失证据且当前不再满足 → `fulfillment_lost_after_satisfaction`（保留原 `satisfied_fact_time`，曾经按时达成）；
@@ -177,7 +177,16 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 - **R14 审议频率不变性**：已作为正式架构原则写入上面「达成时点」规则——无新因果差异（行动/干预等）时相同证据历史产生相同完成事实。G94 用 7 种审议/预算中途日程对 3 组场景逐一核对只有 1 个业务五元组结果（审计探针的合并审议与 T4/T5 分次审议反例收敛一致）。
 - **预算语义拆分（审计第三节建议已采纳实现）**：「发现自己以前判断错了（撤销失效的完成依据）」与「决定继续投入资源追求（重新作出承诺）」拆开：
   - **零预算允许**：接收消息、更新证据信念（经 PR04 正式投递）、对已被有效反证推翻的 `self_satisfied` 条目撤销其有效完成标记（`end_reason="satisfaction_basis_invalidated_pending_review"`）、写入修订 `before`/`after` 并把该目标列入 `pending_review_keys` 等待重审。
-  - **零预算不允许**：重新把目标改回 `adopted` 追求承诺、选出竞争赢家、生成下一步行动意向或记实际竞争审议次数——此时返回 `completion="budget-exhausted"`、`reviews_performed=0`、`next_step_intention=None`、`winner_goal_ids=[]`，目标保持非 `adopted`（G98，官方探针末尾 `INFO 零预算纠错` 实测为 `budget-exhausted 0 closed -> closed`）。待给到审议预算正常重审后，业务结论与一次性审议一致。
+  - **零预算不允许**：重新把目标改回 `adopted` 追求承诺、选出竞争赢家、生成下一步行动意向或记实际竞争审议次数——`review_budget=0` 现在**一律返回 `completion="budget-exhausted"`**（不再只在部分条件下触发）、`reviews_performed=0`、`next_step_intention=None`、`winner_goal_ids=[]`。
+  - **重复零预算幂等与待审义务保持（R19）**：已被标为 `satisfaction_basis_invalidated_pending_review` 的条目在下一次或多次零预算中继续列入 `pending_review_keys`，不自动消除待审义务、不重新采纳，也不重复递增 `entry_version` 或账本版本（幂等）。给到正预算（如 `review_budget=1`）恢复重审时，凭借视图修订记录（原满足证据撤回）与待审标记重开目标，得到与「一次直接预算重审」完全相同的业务五元组（`G98` 与 `G101` 对连续 1、2、3 次零预算都验证通过）。
+
+### 第四轮审计修复覆盖（G99–G101，对应 R17–R19）
+
+| 审计项 | 用例 | 覆盖内容 |
+|---|---|---|
+| R17 非达成目标满足后未关闭回归 | G99（另 G11 时段未结束不误关保留） | 对 `achieve`/`maintain`/`avoid`/`inquire` 四类型逐一构造「先采纳/初始追求（`pursuing=True`、自评 `Unknown`）→ 满足证据到 T3 → 自评 `True` 且 `closed`/`self_satisfied`、`pursuing=False`」，双版本回归复现消除 |
+| R18 曾达成后丧失受审议频率影响 | G100 | T1 采纳→T2 真送达→T3 截止→T4 转走：T2/T4 分次审议与仅 T4 一次审议的主体视图指纹相等，业务四元组均为 `("closed", "fulfillment_lost_after_satisfaction", 2, "False")`（曾经达成时点从纯证据历史读出，不靠中途是否关闭过） |
+| R19 连续零预算绕过限制 | G101（G98 一并保留通过） | 连续 1、2、3 次零预算每轮均为 `budget-exhausted`、审议 0、无行动意向、非追求、结束原因非 `self_satisfied`、目标在 `pending_review_keys`；第 2 次起账本幂等不变；恢复预算（不重复传反馈）后业务五元组与直接预算重审一致且重新追求 |
 
 ### 四组实验实测摘要（G35–G40）
 
@@ -288,7 +297,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | SM23 | `criteria.py:87` | `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.FALSE` → `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.BOTH)` | G68 | `G68_maintain_interval_breach_false` | 0→1 |
 | SM24 | `apply.py:153` | `if recomputed.to_dict() != preview.to_dict():` → `if False:` | G61 | `G61_drop_all_entries_rejected` | 0→1 |
 
-结果与还原：24/24 全部按预定标签命中（干净基线全部 `rc=0`、变异后全部 `rc=1`）。还原由临时副本用完即删保证；最终干净 HEAD 下套件 G01–G98 共 **98** 项全通过，第二轮官方探针 8/8 PASS、第三轮官方探针 14/14 PASS 均退出码 0。
+结果与还原：24/24 全部按预定标签命中（干净基线全部 `rc=0`、变异后全部 `rc=1`）。还原由临时副本用完即删保证；最终干净 HEAD 下套件 G01–G101 共 **101** 项全通过，第二轮官方探针 8/8 PASS、第三轮官方探针 14/14 PASS 均退出码 0。
 
 ## 现在明确做不到的事
 
@@ -320,6 +329,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | 世界前缀摘要与账本生产实例血统 | `binding.py`、`ledger.py`（`GoalLedger.branch_runtime_id`）、`apply.py` / `checkpoint.py` 血统核验 | G55–G59、G63、G85–G87 |
 | 可见反馈映射规则与极性/文本候选边界 | `feedback.py`（`FeedbackRule`、`DEFAULT_FEEDBACK_MAPPING`、`validate_feedback_events`）、`engine.py`（`FeedbackEvent`、`unverified_feedback_candidates`） | G79–G81、G90、G24 |
 | 完成事实纯证据判据与审议频率无关收敛 | `criteria.py`（`evaluate_subjective_goal`）、`engine.py`（`achieve` 统一生命周期分支） | G66、G67、G89、G94（7 日程矩阵）、G95 |
+| 非达成通用关闭、纯证据曾经达成时点与零预算幂等待审 | `engine.py`（非 `achieve` 关闭分支、`achieve` 历史时点分支、零预算无条件闸口） | G99–G101、G17–G20、G98 |
 | 菜单 `ActionRef` 键与内容一致性核验 | `input.py`（`SubjectMotivationInput.__post_init__`）、`engine.py`（`_bind_method_to_menu`） | G97、G76–G78、G39 |
 | 外部提议严格绑定与可见引用解析 | `proposal.py`（`validate_external_proposals`、`describe_visible_ref`） | G23、G44、G82–G84 |
 | 多主体账本簿、初始/事件计数分离与按视图变化唤醒 | `book.py`（`MotivationBook`、`woken_subjects_by_view_change`） | G33、G34、D4（G40）、G53 |

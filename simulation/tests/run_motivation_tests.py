@@ -4423,6 +4423,103 @@ def check_g98_zero_budget_invalidate_basis_without_new_commitment():
         f"字段 G98_after_budget_matches_direct_review 给预算后结论须与一次性重审一致：{ea.to_dict()} vs {eo.to_dict()}"
 
 
+def _r4_run(b, led, data=None, feedback=(), review_budget=None, templates=None):
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE) if templates is None else templates
+    inp = data if data is not None else build_input_for(b.cognition.view_for("officer"), prof, led)
+    prev = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1,
+                            feedback=feedback, review_budget=review_budget, trigger_kind="explicit_review")
+    out = apply_decision(b, inp, prev, led, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    return prev, out
+
+
+def _r4_deliver(b, name, place, ft, tick, mode):
+    b.send_message(message_id=name, sender="kin", receiver="officer",
+                   claims=[BeliefClaim("location", "food-parcel", place, fact_time=ft)],
+                   deliver_at=tick, sent_time=1, update_mode=mode)
+    b.advance_clock(tick)
+    b.deliver_due()
+    return b.cognition.view_for("officer").messages[-1].msg_id
+
+
+def check_g99_r17_non_achieve_goals_close_on_satisfied():
+    for kind in ("achieve", "maintain", "avoid", "inquire"):
+        m, b = make_history_branch(f"h-r17-{kind}")
+        prof = make_profile()
+        template = replace(FOOD_TEMPLATE, goal_type=kind, expected_value="dock" if kind == "avoid" else "family-home")
+        ts = (template,)
+        if kind in ("maintain", "avoid"):
+            _r4_deliver(b, "init", "family-home", 1, 1, "accept")
+        l0 = initial_ledger("officer", str(b.history_id))
+        inp0 = build_input_for(b.cognition.view_for("officer"), prof, l0)
+        p0 = preview_decision(inp0, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A,
+                              time_capacity=1, trigger_kind="explicit_review")
+        l1 = apply_decision(b, inp0, p0, l0, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A).ledger
+        e0 = next(e for e in l1.entries if e.goal.goal_id in {e.goal_id for e in l1.entries})
+        assert e0.pursuing and e0.subjective_satisfied is Status.UNKNOWN, f"字段 G99_fixture_adopted_unknown_{kind} {kind} 初始须为追求且自评 Unknown：{e0.state} {e0.subjective_satisfied}"
+        _r4_deliver(b, "answer", "family-home", 3, 3, "accept")
+        inp1 = build_input_for(b.cognition.view_for("officer"), prof, l1)
+        p1 = preview_decision(inp1, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A,
+                              time_capacity=1, trigger_kind="explicit_review")
+        l2 = apply_decision(b, inp1, p1, l1, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A).ledger
+        e = next(x for x in l2.entries if x.goal_id == e0.goal_id)
+        assert e.subjective_satisfied is Status.TRUE and not e.pursuing and e.state == "closed" and e.end_reason == "self_satisfied", \
+            f"字段 G99_non_achieve_close_on_satisfied_{kind} {kind} 已满足须正常关闭为 self_satisfied：{e.state} pursuing={e.pursuing} end={e.end_reason}"
+
+
+def _r4_loss_tuple(split):
+    _, b, l = _start_initial_adopted("h-r4-loss-split" if split else "h-r4-loss-merged")
+    _r4_deliver(b, "home", "family-home", 2, 2, "accept")
+    if split:
+        _, out = _r4_run(b, l)
+        l = out.ledger
+    ref = _r4_deliver(b, "lost", "office", 4, 4, "accept")
+    fb = (FeedbackEvent("correction_evidence", ref, goal_id=next(e.goal_id for e in l.entries if e.goal.axis == "location")),)
+    _, out = _r4_run(b, l, feedback=fb)
+    v = b.cognition.view_for("officer")
+    assert v.belief_status("location", "food-parcel", "family-home", fact_time=2) is Status.TRUE and \
+        v.belief_status("location", "food-parcel", "family-home", fact_time=4) is Status.FALSE
+    e = next(x for x in out.ledger.entries if x.goal.axis == "location")
+    return v.fingerprint(), (e.state, e.end_reason, e.satisfied_fact_time, e.progress_status.value)
+
+
+def check_g100_r18_ever_satisfied_ontime_current_separate_and_frequency_invariant():
+    f1, early = _r4_loss_tuple(True)
+    f2, late = _r4_loss_tuple(False)
+    expected = ("closed", "fulfillment_lost_after_satisfaction", 2, "False")
+    assert early == expected, f"字段 G100_loss_control_expected 中途审议后丧失须保留 T2 满足时点：{early}"
+    assert f1 == f2 and early == late, f"字段 G100_loss_frequency_invariant 最终视图相同则曾达成与完成时点须一致：early={early} late={late}"
+
+
+def check_g101_r19_repeated_zero_budget_idempotent_pending_and_resume():
+    prof = make_profile()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    for rounds in (1, 2, 3):
+        _, b, _, l, gid = _r2_closed_food_at_t2(f"zero-r4-{rounds}")
+        ref = _r4_deliver(b, "corr", "office", 2, 3, "correct")
+        fb = (FeedbackEvent("correction_evidence", ref, goal_id=gid),)
+        _, direct = _r4_run(b, l, feedback=fb, review_budget=1)
+        for k in range(rounds):
+            led_before_k = l
+            d, o = _r4_run(b, l, review_budget=0, feedback=(fb if k == 0 else ()))
+            l = o.ledger
+            e = next(x for x in l.entries if x.goal_id == gid)
+            assert d.completion == "budget-exhausted" and d.reviews_performed == 0 and d.next_step_intention is None and \
+                not e.pursuing and e.end_reason != "self_satisfied" and gid in l.pending_review_keys, \
+                f"字段 G101_zero_round_guard_{rounds}_{k} 第 {k+1} 次零预算须保持失效待审不新承诺：{d.completion} {e.state} {e.end_reason}"
+            if k >= 1:
+                assert led_before_k.entries == l.entries and led_before_k.ledger_version == l.ledger_version, \
+                    "字段 G101_repeated_zero_budget_idempotent 无新信息的重复零预算须幂等不改条目与版本"
+        _, resumed = _r4_run(b, l, review_budget=1, feedback=())
+
+        def biz(out):
+            e = next(x for x in out.ledger.entries if x.goal_id == gid)
+            return (e.state, e.end_reason, e.subjective_satisfied, e.satisfied_fact_time, out.ledger.pending_review_keys)
+        assert biz(resumed) == biz(direct) and next(x for x in resumed.ledger.entries if x.goal_id == gid).pursuing, \
+            f"字段 G101_resume_after_zeros_matches_direct 恢复预算后须与直接重审一致：{biz(resumed)} vs {biz(direct)}"
+
+
 CHECKS = [
     ('G01 目标类型与七类来源标签及非法值拒绝', check_g01_goal_types_and_source_tags),
     ('G02 主体输入隔离与禁带后台键', check_g02_subject_input_isolation_clean),
@@ -4522,6 +4619,9 @@ CHECKS = [
     ('G96 R15 迟到失败反馈极性取值时点核验', check_g96_r15_late_failure_requires_polarity_value_time_and_current_truth),
     ('G97 R16 菜单行动键与内容一致性核验', check_g97_r16_menu_action_key_and_content_cannot_mismatch),
     ('G98 零预算撤销失效依据与重承诺分离', check_g98_zero_budget_invalidate_basis_without_new_commitment),
+    ('G99 R17 非达成三类目标满足后正常关闭', check_g99_r17_non_achieve_goals_close_on_satisfied),
+    ('G100 R18 曾达成后丧失与审议频率无关', check_g100_r18_ever_satisfied_ontime_current_separate_and_frequency_invariant),
+    ('G101 R19 连续零预算幂等保持待审与恢复一致', check_g101_r19_repeated_zero_budget_idempotent_pending_and_resume),
 ]
 
 
