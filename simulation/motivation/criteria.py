@@ -19,13 +19,15 @@ def _belief_window_items(group, axis: str, exclusive_axes) -> tuple:
 
 
 def evaluate_subjective_goal(goal: GoalSpec, view: SubjectView, *, prior_entry=None) -> dict:
-    """只读主体视图评估目标：区分事实时点、获知时点、首次满足时点与当前重审时点（纯证据函数，不依赖审议批次）。
+    """只读主体视图评估目标（纯证据函数，同一证据历史只产出一组事实字段，与审议批次/当前是否满足无关）。
 
-    - `achieve`：在当前仍相信目标成立的前提下，取所有「当前仍相信在该事实时点成立」窗口中最早的事实时点作为
-      完成事实时点 `satisfied_fact_time`，以它对照期限判 `status`（按时自评满足）与 `met_on_time`；`progress_status`
-      表示当前状态是否满足；`known_on_time` 单独标记获知是否及时。`prior_entry` 参数仅为调用兼容保留，不用于覆盖证据结论。
-    - `maintain` / `avoid`：在区间内各事实时点逐项查违例与覆盖——已证违例判 `False`，冲突保留 `Both`，
-      覆盖不足或时段未结束保留 `Unknown`。
+    `achieve` 五问分离且全部在本函数内一次性算出（唯一来源，供生命周期直接引用）：
+    - 是否曾经达成 `ever_satisfied`：当前仍存在「在该 `fact_time` 上仍被相信为 True」的历史证据窗口；
+    - 首次达成时间 `satisfied_fact_time`：上述窗口中最早的 `fact_time`（当前不满足时也不清空）；
+    - 获知时间 `satisfied_learned_time`：该首次满足窗口对应支持证据的 `learned_time`（接收/获知时间）；
+    - 是否按时达成 `met_on_time`：`satisfied_fact_time` 与 `goal.deadline` 比较；`status`/`subjective_satisfied` 为当前按时自评；
+    - 当前是否满足 `progress_status`：当前信念窗口四值 `belief_status`（`raw_belief_status` 同值）。
+    生命周期分支不再自行重算或清空这些字段（消除双路径分叉）。`prior_entry` 仅为兼容保留。
     """
     now = view.perceived_time
     st = view.belief_status(goal.axis, goal.object_id, goal.expected_value)
@@ -41,39 +43,39 @@ def evaluate_subjective_goal(goal: GoalSpec, view: SubjectView, *, prior_entry=N
     violation_fact_times = ()
     coverage_complete = False
 
+    ever_satisfied = False
     if goal.goal_type == "achieve":
-        # 纯证据判据：完成事实由当前各事实时点窗口的信念决定，不依赖历史审议批次或旧 end_reason
-        win = _belief_window_items(group, goal.axis, view.exclusive_axes)
-        sup = [e for e in win if e.support and e.value == goal.expected_value]
+        # 唯一满足事实来源（纯证据、与当前是否满足无关）：当前仍有效的历史满足证据决定曾经达成、首次达成时点与对应获知时点
         obs_learned = {o.obs_id: o.learned_time for o in view.observations}
-        lts = sorted({obs_learned[e.obs_id] for e in sup if e.obs_id in obs_learned and obs_learned[e.obs_id] is not None})
-        if st is Status.TRUE:
-            group_fts = sorted({e.fact_time for e in group.evidence if e.fact_time is not None}) if group is not None else []
-            true_fts = [ft for ft in group_fts if view.belief_status(goal.axis, goal.object_id, goal.expected_value, fact_time=ft) is Status.TRUE]
-            satisfied_fact_time = true_fts[0] if true_fts else None
-            win_sup = ([e for e in group.evidence if e.fact_time == satisfied_fact_time and e.support and e.value == goal.expected_value]
-                       if (group is not None and satisfied_fact_time is not None) else sup)
-            satisfaction_ev_refs = tuple(sorted({e.ev_id for e in win_sup}))
-            lts_win = sorted({obs_learned[e.obs_id] for e in win_sup if e.obs_id in obs_learned and obs_learned[e.obs_id] is not None})
-            satisfied_learned_time = lts_win[0] if lts_win else (lts[0] if lts else now)
-            progress_status = Status.TRUE
-            if goal.deadline is None:
-                status, met_on_time = Status.TRUE, True
-            elif satisfied_fact_time is None:
-                status, met_on_time = Status.UNKNOWN, None
-            elif satisfied_fact_time <= goal.deadline:
-                status, met_on_time = Status.TRUE, True
-            else:
-                status, met_on_time = Status.FALSE, False
-            known_on_time = (satisfied_learned_time <= goal.deadline
-                             if (goal.deadline is not None and satisfied_learned_time is not None) else None)
+        group_fts = sorted({e.fact_time for e in group.evidence if e.fact_time is not None}) if group is not None else []
+        true_fts = [ft for ft in group_fts
+                    if view.belief_status(goal.axis, goal.object_id, goal.expected_value, fact_time=ft) is Status.TRUE]
+        ever_satisfied = bool(true_fts)
+        satisfied_fact_time = true_fts[0] if ever_satisfied else None
+        win_sup = ([e for e in group.evidence if e.fact_time == satisfied_fact_time and e.support and e.value == goal.expected_value]
+                   if (group is not None and satisfied_fact_time is not None) else [])
+        satisfaction_ev_refs = tuple(sorted({e.ev_id for e in win_sup}))
+        lts_win = sorted({obs_learned[e.obs_id] for e in win_sup if e.obs_id in obs_learned and obs_learned[e.obs_id] is not None})
+        satisfied_learned_time = lts_win[0] if lts_win else None  # 对应证据的接收时间；时点有效时同步保留
+        # 是否按时达成：首次达成时间与期限比较
+        if not ever_satisfied:
+            met_on_time = False if st is Status.FALSE else None
+        elif goal.deadline is None:
+            met_on_time = True
+        else:
+            met_on_time = (satisfied_fact_time <= goal.deadline)
+        # 当前是否满足：当前信念窗口四值
+        progress_status = st
+        if st is Status.TRUE and met_on_time is True:
+            status = Status.TRUE
+        elif st is Status.TRUE and met_on_time is False:
+            status = Status.FALSE
+        elif st is Status.TRUE and met_on_time is None:
+            status = Status.UNKNOWN
         else:
             status = st
-            progress_status = st
-            met_on_time = False if st is Status.FALSE else None
-            satisfied_fact_time = None
-            satisfied_learned_time = None
-            satisfaction_ev_refs = ()
+        known_on_time = (satisfied_learned_time <= goal.deadline
+                         if (goal.deadline is not None and satisfied_learned_time is not None) else None)
 
     elif goal.goal_type == "maintain":
         end_t = goal.window_end if goal.window_end is not None else goal.deadline
@@ -138,6 +140,7 @@ def evaluate_subjective_goal(goal: GoalSpec, view: SubjectView, *, prior_entry=N
         "satisfied_fact_time": satisfied_fact_time, "satisfied_learned_time": satisfied_learned_time,
         "satisfaction_evidence_refs": satisfaction_ev_refs,
         "violation_fact_times": violation_fact_times, "coverage_complete": coverage_complete,
+        "ever_satisfied": ever_satisfied,
     }
 
 

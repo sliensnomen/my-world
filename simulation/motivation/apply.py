@@ -159,7 +159,8 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
     new_review_ctx = preview.review_context_digest
     new_review_cache = tuple(thaw_json(preview.review_cache))
     if preview.completion == "budget-exhausted":
-        new_pending = tuple(sorted(set(preview.pending_review_keys)))
+        marker_ids_in_p = {e.goal_id for e in preview.proposed_entries if e.end_reason == "satisfaction_basis_invalidated_pending_review"}
+        new_pending = tuple(sorted(set(preview.pending_review_keys) | marker_ids_in_p))
         if not new_review_progress:
             new_review_ctx = ""
             new_review_cache = ()  # 无已审候选时同步清空缓存与上下文标记，保持 R8 逐项对账一致

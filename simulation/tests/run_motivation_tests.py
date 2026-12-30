@@ -3051,8 +3051,9 @@ def check_g67_r2_false_basis_vs_later_loss_distinct():
                           trigger_kind="explicit_review")
     ea = next(e for e in pa.proposed_entries if e.goal_id == fgid_a)
     assert ea.state == "closed" and ea.end_reason == "satisfaction_basis_corrected" and ea.end_reason != "expired_unfulfilled_at_deadline" and \
-        getattr(ea, "satisfied_fact_time", None) == 2 and any(r.goal_id == fgid_a for r in pa.proposed_revisions), \
-        f"字段 G67_false_basis_corrected_marked 原完成依据被更正须标原依据纠正而非到期未达成：{ea.end_reason}"
+        getattr(ea, "satisfied_fact_time", None) is None and \
+        any(r.goal_id == fgid_a and r.before.get("satisfied_fact_time") == 2 for r in pa.proposed_revisions), \
+        f"字段 G67_false_basis_corrected_marked 原依据失效后不再标当前有效满足时点且旧值留在修订 before：{ea.end_reason}"
     assert all(not e.goal.remedy_of_goal_id for e in pa.proposed_entries), "字段 G67_false_basis_no_auto_remedy 纠正依据不自动派生补救剧情"
 
     # B. 曾经达成、后来状态丧失：新事实时点 fact_time=4 位置变为 office
@@ -4520,6 +4521,102 @@ def check_g101_r19_repeated_zero_budget_idempotent_pending_and_resume():
             f"字段 G101_resume_after_zeros_matches_direct 恢复预算后须与直接重审一致：{biz(resumed)} vs {biz(direct)}"
 
 
+def check_g102_unified_satisfaction_facts_12_combination_matrix():
+    # 12 种组合：是否在 T2 提前审议 × 0/1/5 次零预算调用 × 是否额外重复一次审议
+    business_rows = []
+    fps = set()
+    for early_review in (False, True):
+        for zero_n in (0, 1, 5):
+            for extra_review in (False, True):
+                _, b, l = _start_initial_adopted(f"h-r5-{int(early_review)}-{zero_n}-{int(extra_review)}")
+                # T2 送达
+                _r4_deliver(b, "home", "family-home", 2, 2, "accept")
+                if early_review:
+                    _, o = _r4_run(b, l)
+                    l = o.ledger
+                    _assert_pending_marker_invariant(l, f"after-T2-{early_review}-{zero_n}-{extra_review}")
+                # T3 截止（推进时钟到 T3，不加消息）
+                b.advance_clock(3)
+                # T4 粮食被转移
+                ref = _r4_deliver(b, "lost", "office", 4, 4, "accept")
+                # 在 T4 做 zero_n 次零预算调用（带反证反馈或纯无反馈两种均在历史预算测试中覆盖；此处按纯零预算审议不带新反馈）
+                for zk in range(zero_n):
+                    prev_z, o_z = _r4_run(b, l, feedback=(), review_budget=0)
+                    l = o_z.ledger
+                    assert prev_z.completion == "budget-exhausted" and prev_z.reviews_performed == 0, "字段 G102_zero_budget_exhausted 零预算须 budget-exhausted"
+                    _assert_pending_marker_invariant(l, f"after-z{zk}")
+                # T4 正式重审（带反证反馈或不带均须收敛相同业务事实——固定带与审计一致的反馈）
+                fb = (FeedbackEvent("correction_evidence", ref, goal_id=next(e.goal_id for e in l.entries if e.goal.axis == "location")),)
+                _, o1 = _r4_run(b, l, feedback=fb)
+                l1 = o1.ledger
+                _assert_pending_marker_invariant(l1, "after-first-review")
+                if extra_review:
+                    _, o2 = _r4_run(b, l1, feedback=())  # 额外一次没有任何新反馈的再审
+                    l = o2.ledger
+                else:
+                    l = l1
+                _assert_pending_marker_invariant(l, "after-optional-extra-review")
+                v = b.cognition.view_for("officer")
+                e = next(x for x in l.entries if x.goal.axis == "location")
+                fps.add(v.fingerprint())
+                business_rows.append((early_review, zero_n, extra_review, (
+                    e.state, e.end_reason, e.satisfied_fact_time, e.satisfied_learned_time,
+                    e.progress_status.value, e.subjective_satisfied.value, e.pursuing)))
+
+    assert len(fps) == 1, f"字段 G102_views_identical 12 种方式最终视图指纹须一致：{len(fps)}"
+    distinct = {row[3] for row in business_rows}
+    # 另测带失效更正的零预算→部分预算→满预算暂停恢复链：每一步都满足「有标记必在待审列表，无待审列表非空对应关系断裂」
+    _, bm, _, lm, gm = _r2_closed_food_at_t2("marker-chain-g102")
+    refm = _r4_deliver(bm, "corr-m", "office", 2, 3, "correct")
+    fbm = (FeedbackEvent("correction_evidence", refm, goal_id=gm),)
+    for rb_m, fb_m in ((0, fbm), (0, ()), (1, ()), (None, ())):
+        d_m, o_m = _r4_run(bm, lm, feedback=fb_m, review_budget=rb_m)
+        lm = o_m.ledger
+        _assert_pending_marker_invariant(lm, f"marker-chain-rb{rb_m}")
+        if d_m.completion == "complete":
+            assert not lm.pending_review_keys and not any(e.end_reason == "satisfaction_basis_invalidated_pending_review" for e in lm.entries), \
+                "字段 G102_complete_no_lingering_marker 完成后不得遗留待审标记与空待审列表矛盾"
+    assert lm.pending_review_keys == (), f"字段 G102_final_pending_empty_after_full_resume 满预算恢复后待审清空：{lm.pending_review_keys}"
+
+    # 强制进入部分预算分支（两个未审活跃候选，review_budget=1 < len(remaining)=2）且同时存在已标待重审的 closed 目标：
+    # 标记目标不在 remaining 中，部分预算预览与落账均须把标记目标并入待审列表（preview 与 ledger 双层核对）
+    _, bp, _, lmp, gmp = _r2_closed_food_at_t2("marker-partial-g102")
+    refp = _r4_deliver(bp, "corr-p", "office", 2, 3, "correct")
+    _, o0p = _r4_run(bp, lmp, feedback=(FeedbackEvent("correction_evidence", refp, goal_id=gmp),), review_budget=0)
+    lmp = o0p.ledger
+    extras_p = []
+    for idx_p, ax_p in enumerate(("custody", "food_supply")):
+        kw_p = {k_p: getattr(lmp.entries[0].goal, k_p) for k_p in lmp.entries[0].goal.__dataclass_fields__}
+        kw_p.update(axis=ax_p, object_id=f"partial-marker-obj-{idx_p}")
+        gp_p = GoalSpec(**kw_p)
+        extras_p.append(replace(lmp.entries[0], goal=gp_p, state="considered", end_reason=None, commitment=None,
+                                satisfied_fact_time=None, satisfied_learned_time=None))
+    lmp = replace(lmp, entries=tuple(sorted(lmp.entries + tuple(extras_p), key=lambda e: e.goal_id)))
+    markers0_p = {e.goal_id for e in lmp.entries if e.end_reason == "satisfaction_basis_invalidated_pending_review"}
+    assert len(markers0_p) == 1
+    for step_p, rb_p in enumerate((1, 1, None)):
+        dp_p, op_p = _r4_run(bp, lmp, feedback=(), review_budget=rb_p)
+        lmp = op_p.ledger
+        markers_p = {e.goal_id for e in lmp.entries if e.end_reason == "satisfaction_basis_invalidated_pending_review"}
+        assert markers0_p <= set(dp_p.pending_review_keys) or not markers_p, \
+            f"字段 G102_partial_budget_preview_pending_marker 部分预算预览不得把仍带标记的目标漏出 pending_review_keys：step={step_p} markers={markers_p} preview_pending={dp_p.pending_review_keys}"
+        _assert_pending_marker_invariant(lmp, f"partial-marker-rb{rb_p}-step{step_p}")
+        if markers_p:
+            assert dp_p.completion == "budget-exhausted" and markers_p <= set(lmp.pending_review_keys), \
+                f"字段 G102_partial_budget_ledger_pending_marker 部分预算未完成且标记仍在时须保留在待审列表：step={step_p}"
+    assert len(distinct) == 1 and business_rows[0][3][0] == "closed" and \
+        business_rows[0][3][1] == "fulfillment_lost_after_satisfaction" and \
+        business_rows[0][3][2] == 2 and business_rows[0][3][3] == 2 and business_rows[0][3][4] == "False", \
+        f"字段 G102_all12_same_business_facts 12 种组合完成与满足事实须完全一致（尤其再审不丢曾经/获知时间）：{business_rows}"
+
+
+def _assert_pending_marker_invariant(led, ctx):
+    markers = {e.goal_id for e in led.entries if e.end_reason == "satisfaction_basis_invalidated_pending_review"}
+    if markers:
+        assert led.pending_review_keys and markers <= set(led.pending_review_keys), \
+            f"字段 G102_pending_marker_consistent_{ctx} 存在待重审标记但待审列表为空或缺项：markers={markers} pending={led.pending_review_keys}"
+
+
 CHECKS = [
     ('G01 目标类型与七类来源标签及非法值拒绝', check_g01_goal_types_and_source_tags),
     ('G02 主体输入隔离与禁带后台键', check_g02_subject_input_isolation_clean),
@@ -4622,6 +4719,7 @@ CHECKS = [
     ('G99 R17 非达成三类目标满足后正常关闭', check_g99_r17_non_achieve_goals_close_on_satisfied),
     ('G100 R18 曾达成后丧失与审议频率无关', check_g100_r18_ever_satisfied_ontime_current_separate_and_frequency_invariant),
     ('G101 R19 连续零预算幂等保持待审与恢复一致', check_g101_r19_repeated_zero_budget_idempotent_pending_and_resume),
+    ('G102 12 组合统一满足事实与待审一致', check_g102_unified_satisfaction_facts_12_combination_matrix),
 ]
 
 

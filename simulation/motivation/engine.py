@@ -581,7 +581,8 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                     reason_code="basis_invalidated_zero_budget_mark_pending_review",
                     feedback_ref=z_src, before=ze.to_dict(), after=z_new.to_dict(),
                     revision_seq=len(zero_revs) + 1, origin=decision_origin))
-        pending_zero = tuple(sorted(set(remaining) | keep_pending_ids))
+        unchanged_for_marker_scan = zero_work_map.values()
+        pending_zero = tuple(sorted(set(remaining) | keep_pending_ids | {e.goal_id for e in unchanged_for_marker_scan if e.end_reason == "satisfaction_basis_invalidated_pending_review"}))
         unchanged_entries = tuple(sorted(zero_work_map.values(), key=lambda e: e.goal_id))
         return DecisionPreview(
             subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
@@ -620,7 +621,8 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             partial_notes.append({"goal_id": gid, "local_subjective_status": se["status"].value})
         new_progress = tuple(sorted(progress_map.items()))
         new_cache = tuple(_se_to_cache(gid, se_memo[gid]) for gid in sorted(ordered_considered) if gid in se_memo) if new_progress else ()
-        pending = tuple(sorted(set(remaining[review_budget:])))
+        marker_gids_p = {e.goal_id for e in prior_entries.values() if e.end_reason == "satisfaction_basis_invalidated_pending_review"}
+        pending = tuple(sorted(set(remaining[review_budget:]) | marker_gids_p))
         unchanged_entries = tuple(sorted(prior_entries.values(), key=lambda e: e.goal_id))
         return DecisionPreview(
             subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
@@ -678,9 +680,9 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         se = _eval_goal(e2.goal, prior_e_loop or e2, gid=gid, allow_prior_cache=True)
         new_e = replace(e2, available_method_ids=viable_ids, subjective_satisfied=se["status"],
                         progress_status=se["progress_status"], interval_complete=se["interval_complete"],
-                        satisfied_fact_time=(se.get("satisfied_fact_time") if e2.goal.goal_type == "achieve" else e2.satisfied_fact_time),
-                        satisfied_learned_time=(se.get("satisfied_learned_time") if e2.goal.goal_type == "achieve" else e2.satisfied_learned_time),
-                        satisfaction_ev_refs=(se.get("satisfaction_evidence_refs", ()) if (e2.goal.goal_type == "achieve" and e2.state != "closed") else e2.satisfaction_ev_refs))
+                        satisfied_fact_time=(se["satisfied_fact_time"] if e2.goal.goal_type == "achieve" else e2.satisfied_fact_time),
+                        satisfied_learned_time=(se["satisfied_learned_time"] if e2.goal.goal_type == "achieve" else e2.satisfied_learned_time),
+                        satisfaction_ev_refs=(se["satisfaction_evidence_refs"] if e2.goal.goal_type == "achieve" else e2.satisfaction_ev_refs))
         fb_ref_for_change = next((fb.source_ref for fb in fb_for_goal), None)
 
         # 主动改变主意（显式内在决定或干预，属于人物因果行动差异）
@@ -703,99 +705,68 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             continue
 
         if e2.goal.goal_type == "achieve":
-            # R14 核心原则：相同证据历史产生相同完成事实判断——只看当前证据四值与各事实时点窗口，不看审议批次
-            cur_p_st = view.belief_status(e2.goal.axis, e2.goal.object_id, e2.goal.expected_value)
-            corr_fb_src = next((fb.source_ref for fb in fb_for_goal if fb.kind == "correction_evidence"), fb_ref_for_change)
-            if cur_p_st is Status.TRUE:
+            # 唯一事实源 se（criteria.py 纯证据计算）；本分支只决定生命周期 state/end_reason/是否继续追求，
+            # 绝不自行重算或清空 satisfied_fact_time / satisfied_learned_time / satisfaction_ev_refs。
+            before_deadline = (e2.goal.deadline is None or now is None or now <= e2.goal.deadline)
+            if se["raw_belief_status"] is Status.TRUE:
                 if se["met_on_time"] is True:
-                    ach_e = replace(new_e, state="closed", end_reason="self_satisfied",
-                                    subjective_satisfied=Status.TRUE, progress_status=Status.TRUE,
-                                    satisfied_fact_time=se["satisfied_fact_time"],
-                                    satisfied_learned_time=se["satisfied_learned_time"],
-                                    satisfaction_ev_refs=se["satisfaction_evidence_refs"])
-                    _apply_entry_change(gid, ach_e, "goal", "self_satisfied_close_pursuit", fb_ref_for_change)
+                    out_e = replace(new_e, state="closed", end_reason="self_satisfied",
+                                    subjective_satisfied=Status.TRUE, progress_status=Status.TRUE)
+                    _apply_entry_change(gid, out_e, "goal", "self_satisfied_close_pursuit", fb_ref_for_change)
                 elif se["met_on_time"] is False:
-                    # 原完成依据已被证据历史推翻（或本就迟到满足）：按当前真实满足事实时点判迟到
                     keep_exp = e2.state == "closed" and e2.end_reason == "expired_unfulfilled_at_deadline"
-                    keep_late = e2.state == "closed" and e2.end_reason == "satisfied_after_deadline_late"
-                    end_r = ("expired_unfulfilled_at_deadline" if keep_exp else "satisfied_after_deadline_late")
-                    sub_s = (se["status"] if not (keep_exp or keep_late) else Status.FALSE)
-                    ach_late_e = replace(new_e, state="closed", end_reason=end_r,
-                                         subjective_satisfied=Status.FALSE, progress_status=Status.TRUE,
-                                         satisfied_fact_time=se["satisfied_fact_time"],
-                                         satisfied_learned_time=se["satisfied_learned_time"],
-                                         satisfaction_ev_refs=se["satisfaction_evidence_refs"])
-                    _apply_entry_change(gid, ach_late_e, "goal",
-                                        ("satisfied_after_deadline_late" if end_r == "satisfied_after_deadline_late" else "expired_unfulfilled_at_deadline"),
+                    out_e = replace(new_e, state="closed",
+                                    end_reason=("expired_unfulfilled_at_deadline" if keep_exp else "satisfied_after_deadline_late"),
+                                    subjective_satisfied=Status.FALSE, progress_status=Status.TRUE)
+                    _apply_entry_change(gid, out_e, "goal",
+                                        ("expired_unfulfilled_at_deadline" if keep_exp else "satisfied_after_deadline_late"),
                                         fb_ref_for_change)
                 else:
-                    # 当前相信满足但事实时点未知：不冒充按时完成
-                    unk_e = replace(new_e, state=(e2.state if e2.state != "candidate" else "considered"),
-                                    end_reason=e2.end_reason if e2.state == "closed" else None,
-                                    subjective_satisfied=se["status"], progress_status=se["progress_status"])
-                    _apply_entry_change(gid, unk_e, "evidence", "satisfied_fact_time_unknown_refresh", fb_ref_for_change)
+                    keep_unk_end = (e2.end_reason if (e2.state == "closed" and e2.end_reason and
+                                                      e2.end_reason != "satisfaction_basis_invalidated_pending_review") else None)
+                    out_e = replace(new_e, state=(e2.state if e2.state != "candidate" else "considered"),
+                                    end_reason=keep_unk_end, subjective_satisfied=Status.UNKNOWN,
+                                    progress_status=se["progress_status"])
+                    _apply_entry_change(gid, out_e, "evidence", "satisfied_fact_time_unknown_refresh", fb_ref_for_change)
                 continue
 
-            # 当前不再相信达成：曾经达成、按时达成、目前满足三问分开；曾经满足时点从当前证据历史读出，不依赖中途审议
-            is_completion_closed = e2.state == "closed" and e2.end_reason in (
+            # 当前不满足（raw_belief_status != True）但仍有当前有效的历史满足证据 → 曾经达成、后来丧失（字段恒取自 se，再审不丢）
+            if se.get("ever_satisfied") and se["satisfied_fact_time"] is not None:
+                lost_e = replace(new_e, state="closed", end_reason="fulfillment_lost_after_satisfaction",
+                                 subjective_satisfied=Status.FALSE, progress_status=se["progress_status"])
+                _apply_entry_change(gid, lost_e, "goal", "fulfillment_lost_after_satisfaction", fb_ref_for_change)
+                continue
+
+            # 无当前有效的历史满足证据（原依据已被否定/撤回或从未达成）
+            is_closed_completion = e2.state == "closed" and e2.end_reason in (
                 "self_satisfied", "satisfaction_basis_corrected", "satisfied_after_deadline_late",
-                "satisfaction_basis_invalidated_pending_review")
-            grp_l = next((bg for bg in view.beliefs if bg.axis == e2.goal.axis and bg.subject == e2.goal.object_id), None)
-            hist_true_fts = sorted({ev.fact_time for ev in grp_l.evidence if ev.fact_time is not None and
-                                    view.belief_status(e2.goal.axis, e2.goal.object_id, e2.goal.expected_value,
-                                                       fact_time=ev.fact_time) is Status.TRUE}) if grp_l is not None else []
-            ev_hist_ft = hist_true_fts[0] if hist_true_fts else None
-            c_props = _goal_counter_props(e2.goal, view, fb_for_goal)
-            prior_refs = set(e2.satisfaction_ev_refs)
-            retracted_hit = any(prior_refs & set(rv.retracted_ev_ids) for rv in view.revisions)
-            has_counter = bool(c_props or retracted_hit)
-
-            # 已关闭完成条目无有效反证（且非待重审标记）保持不动；开放条目无反证且无历史满足证据走下方常规刷新
-            if is_completion_closed and not has_counter and e2.end_reason != "satisfaction_basis_invalidated_pending_review":
-                continue
-            handle_hist_block = is_completion_closed or (
-                e2.state in ("adopted", "suspended", "considered") and has_counter and ev_hist_ft is not None)
-            if handle_hist_block:
-                orig_ft = ev_hist_ft if ev_hist_ft is not None else e2.satisfied_fact_time
-                orig_st = (view.belief_status(e2.goal.axis, e2.goal.object_id, e2.goal.expected_value, fact_time=orig_ft)
-                           if orig_ft is not None else None)
-                counter_at_orig = [ft for ft, _ in c_props if ft is None or orig_ft is None or ft <= orig_ft]
-                later_loss_fts = [ft for ft, _ in c_props if ft is not None and orig_ft is not None and ft > orig_ft]
-                basis_valid = (True if orig_ft is None else (orig_st is Status.TRUE)) and (not retracted_hit) and (not counter_at_orig)
-                later_loss = bool(later_loss_fts) and cur_p_st is not Status.TRUE
-                fb_src_used = fb_ref_for_change or (next((r for _, r in c_props), None))
-                before_deadline = (e2.goal.deadline is None or now is None or now <= e2.goal.deadline)
-
-                if basis_valid and later_loss:
-                    # 曾经按时/曾经达成（fact_time 仍 True），后来状态被新事实转移：closed + 后来丧失 + 曾经达成时点
-                    lost_e = replace(new_e, state="closed", end_reason="fulfillment_lost_after_satisfaction",
-                                     subjective_satisfied=Status.FALSE, progress_status=Status.FALSE,
-                                     satisfied_fact_time=orig_ft, satisfied_learned_time=e2.satisfied_learned_time,
-                                     satisfaction_ev_refs=e2.satisfaction_ev_refs)
-                    _apply_entry_change(gid, lost_e, "goal", "fulfillment_lost_after_satisfaction", fb_src_used)
-                    continue
-                if basis_valid and not later_loss and is_completion_closed:
-                    continue  # 原完成依据有效且无后来丧失：保持原关闭
-                if not basis_valid or e2.end_reason == "satisfaction_basis_invalidated_pending_review":
+                "fulfillment_lost_after_satisfaction", "satisfaction_basis_invalidated_pending_review")
+            if is_closed_completion:
+                is_marker = e2.end_reason == "satisfaction_basis_invalidated_pending_review"
+                c_props_c = _goal_counter_props(e2.goal, view, fb_for_goal)
+                has_counter_c = (bool(c_props_c) or
+                                 any(set(e2.satisfaction_ev_refs) & set(rv.retracted_ev_ids) for rv in view.revisions))
+                if is_marker or has_counter_c:
                     if before_deadline:
                         base_comm = e2.commitment or CommitmentRecord(
                             goal_id=gid, adopted_at=now, accepted_costs=("重开目标",),
                             next_review_time=e2.goal.deadline, priority_basis="reopened_on_correction",
                             reason_summary=({"code": "correction_reopen_before_deadline"},))
-                        reopened = replace(new_e, state="adopted", end_reason=None, commitment=base_comm,
-                                           satisfied_fact_time=None, satisfied_learned_time=None, satisfaction_ev_refs=())
-                        _apply_entry_change(gid, reopened, "goal", "reopen_before_deadline_on_counterevidence", fb_src_used)
+                        out_e = replace(new_e, state="adopted", end_reason=None, commitment=base_comm)
+                        _apply_entry_change(gid, out_e, "goal", "reopen_before_deadline_on_counterevidence",
+                                            fb_ref_for_change or next((r for _, r in c_props_c), None))
                         protected_ids.add(gid)
-                        continue
-                    corr_e = replace(new_e, state="closed", end_reason="satisfaction_basis_corrected",
-                                     subjective_satisfied=se["status"], progress_status=se["progress_status"],
-                                     satisfied_fact_time=(orig_ft if orig_ft is not None else e2.satisfied_fact_time),
-                                     satisfied_learned_time=e2.satisfied_learned_time,
-                                     satisfaction_ev_refs=e2.satisfaction_ev_refs)
-                    _apply_entry_change(gid, corr_e, "goal", "satisfaction_basis_corrected", fb_src_used)
+                    else:
+                        out_e = replace(new_e, state="closed", end_reason="satisfaction_basis_corrected",
+                                        subjective_satisfied=se["status"], progress_status=se["progress_status"])
+                        _apply_entry_change(gid, out_e, "goal", "satisfaction_basis_corrected", fb_ref_for_change)
                     continue
+                # 非待审且无反证：保留关闭原因，但满足事实字段仍严格取 se
+                keep_e = replace(new_e, state=e2.state, end_reason=e2.end_reason)
+                _apply_entry_change(gid, keep_e, "evidence", "closed_satisfaction_keep", fb_ref_for_change)
+                continue
 
-            # 开放的 achieve 条目当前未满足：办法受阻按策略处理，否则普通刷新自评
+            # 普通开放条目未满足：办法受阻按策略处理
             method_fb_rejected = any(fb.kind in ("method_rejected", "window_closed") and
                                      (fb.goal_id is None or fb.goal_id == gid) for fb in fb_for_goal)
             if method_fb_rejected and e2.goal.method_ids and not viable_ids and e2.state != "closed":
