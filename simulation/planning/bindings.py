@@ -1,6 +1,7 @@
 """行动身份绑定与唯一效果构造：ActionRef 双向完整核验，生成确定消息或 PR03 EventProposal。"""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from simulation.cognition.belief import BeliefClaim, UPDATE_MODES
@@ -178,8 +179,8 @@ def coerce_action_ref(action) -> ActionRef:
     if isinstance(action, ActionRef):
         ar = action
         raw = action.to_dict()
-    elif isinstance(action, dict):
-        raw = action
+    elif isinstance(action, Mapping):
+        raw = dict(action)
         if "key" not in raw:
             raise PlanningInputError("行动字典缺少 key 字段")
         try:
@@ -262,8 +263,9 @@ def build_effect(action, *, binding: EffectBinding, command_id: str, clock_now,
         raise PlanningInputError("build_effect 的 command_id 必须非空")
     if isinstance(clock_now, bool) or not isinstance(clock_now, (int, float)):
         raise PlanningInputError("build_effect 的 clock_now 必须是有限数字（世界时钟须已锚定）")
-    ar = validate_binding(action, subject_id=action.actor if isinstance(action, ActionRef) else (action or {}).get("actor"),
-                          binding=binding, expected_params=expected_params, expected_window=expected_window)
+    actor_guess = action.actor if isinstance(action, ActionRef) else (action.get("actor") if isinstance(action, Mapping) else None)
+    ar = validate_binding(action, subject_id=actor_guess, binding=binding,
+                          expected_params=expected_params, expected_window=expected_window)
     params = ar.params_dict()
     if binding.kind == "message":
         message_id = f"pm-{digest(['pr09-message-id', command_id])[:32]}"

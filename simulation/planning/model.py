@@ -439,6 +439,35 @@ def resolve_template_param_source(src, *, view, owner_id: str, request_code: str
     raise PlanningInputError(f"未知模板参数来源类型：{kind!r}")
 
 
+def public_request_code_for(subject_id: str, public_seq: int) -> str:
+    """公开请求关联码：只含发件人本地可见 ID 与发件人自己的公开序号，不含历史/世界/审计摘要。"""
+    return f"{subject_id}-rq-{public_seq}"
+
+
+def compute_plan_id(owner_id: str, goal_id: str, template_id: str, template_version: int,
+                    public_seq: int, supersedes: str | None = None) -> str:
+    """确定性的计划实例 ID（由公开主体/目标/模板与本地序号决定，跨预览稳定可复现）。"""
+    return f"pl-{digest(['pr09-plan-id', owner_id, goal_id, template_id, template_version, public_seq, supersedes or ''])[:24]}"
+
+
+def instantiate_plan_params(template: PlanTemplate, *, view, owner_id: str,
+                            request_code: str) -> tuple[dict, tuple, bool]:
+    """按声明 param_sources 解析冻结实参，返回 `(params_dict, unresolved_keys, ambiguous_flag)`。"""
+    out = {}
+    unresolved = []
+    for pname, src in template.param_sources:
+        ok, val = resolve_template_param_source(src, view=view, owner_id=owner_id, request_code=request_code)
+        if ok and val is not None:
+            out[pname] = thaw(freeze_strict(val, f"plan_params.{pname}"))
+        else:
+            unresolved.append(pname)
+    missing = sorted(set(template.param_keys) - set(out))
+    for k in missing:
+        if k not in unresolved:
+            unresolved.append(k)
+    return out, tuple(sorted(unresolved)), False
+
+
 @dataclass(frozen=True)
 class PlanInstance:
     """单份计划实例：记录走到哪一步及公开请求码；不保存目标完成事实。"""
@@ -487,6 +516,9 @@ class PlanInstance:
             if k == name:
                 return v
         return default
+
+    def params_dict(self) -> dict:
+        return {k: thaw(v) for k, v in self.params}
 
     def to_dict(self) -> dict:
         return {

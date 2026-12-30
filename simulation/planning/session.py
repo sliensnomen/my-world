@@ -18,8 +18,10 @@ from simulation.opportunity import KnownMethod, build_subject_input
 from .bindings import EffectBinding, build_effect, coerce_action_ref, param_token_name, validate_binding
 from .errors import (PendingReconciliationError, PlanningCrossBranchError, PlanningInputError,
                      PlanningStaleError, SessionFrozenError, TemplateCompileError)
-from .model import (PlanBook, PlanInstance, PlanTemplate, StepReceipt, canon, digest, thaw,
+from .model import (PlanBook, PlanInstance, PlanTemplate, StepReceipt, canon, compute_plan_id,
+                    digest, instantiate_plan_params, public_request_code_for, thaw,
                     resolve_template_param_source)
+from .policy import choose_step
 from .subject import (public_goal_projection, public_intention_projection, project_subject)
 from .templates import TemplateRegistry
 
@@ -540,5 +542,269 @@ class PlanSession:
         self._assert_session_current()
         return self._verified_intention_dict(subject_id)
 
+    # ---- 纯预览束构造与 preview_step（不写世界、不发号落账、不动游标） -----------
 
-__all__ = ["SessionConfig", "ReviewResult", "PlanSession"]
+    def _execution_prefix_digest(self) -> str:
+        return digest([[r.event_id.value, r.proposal_digest] for r in self._branch.runtime.execution_records()])
+
+    def _rule_version_for(self, event_type: str) -> int:
+        for r in self._branch.execution_rules:
+            if getattr(r, "event_type", None) == event_type:
+                return int(r.version)
+        return 1
+
+    def _project_subject_and_meta(self, subject_id: str, *, goal_id=None, plan_id=None):
+        branch = self._branch
+        view = branch.cognition.view_for(subject_id)
+        ledger = self._goal_book.ledger_for(subject_id)
+        if ledger is None:
+            raise PlanningInputError(f"会话目标书缺少主体 {subject_id} 的账本")
+        profile = self.config.profile_for(subject_id)
+
+        inst = None
+        if plan_id is not None:
+            inst = self._plan_book.instance(plan_id)
+            if inst is None:
+                raise PlanningInputError(f"plan_id={plan_id!r} 不在当前计划书中（跨支或未知计划）")
+            if inst.owner_id != subject_id:
+                raise PlanningInputError(f"plan_id={plan_id!r} 属于主体 {inst.owner_id}，不属于 {subject_id}")
+            if goal_id is not None and inst.goal_id != goal_id:
+                raise PlanningInputError("plan_id 与 goal_id 参数指向不同计划")
+            goal_id = inst.goal_id
+        elif goal_id is not None:
+            inst = self._plan_book.active_for_goal(subject_id, goal_id)
+        else:
+            acts = [i for i in self._plan_book.instances if i.owner_id == subject_id and i.status in ("active", "pending_review")]
+            if len(acts) > 1:
+                raise PlanningInputError(f"主体 {subject_id} 有多份活跃计划，preview_step 须显式指定 goal_id 或 plan_id")
+            inst = acts[0] if acts else None
+
+        target_goal_id = goal_id or (inst.goal_id if inst is not None else None)
+        inten = self._verified_intention_dict(subject_id, target_goal_id=target_goal_id)
+        if target_goal_id is None and inten is not None:
+            target_goal_id = inten["for_goal_id"]
+        if target_goal_id is None:
+            adopted_ids = [e.goal_id for e in ledger.entries if e.state == "adopted" and e.pursuing]
+            if len(adopted_ids) == 1:
+                target_goal_id = adopted_ids[0]
+
+        goals_proj = [public_goal_projection(e, pending_review=(e.goal_id in ledger.pending_review_keys))
+                      for e in ledger.entries]
+        tpl_entries = [{"template": self.config.plan_registry.get(tid, ver).to_dict(),
+                        "source": src, "source_ref": sref}
+                       for _, tid, ver, src, sref in self.config.repertoire_for(subject_id)]
+        _, _, menu = self._resolved_methods_and_menu(subject_id, view)
+        pub_seq = _next_public_seq(self._plan_book, subject_id)
+        subj_in = project_subject(
+            subject_id=subject_id, view=view, menu=menu, goals=goals_proj,
+            intention=inten, plan=inst, templates=tpl_entries, roles=profile.roles,
+            public_seq_hint=pub_seq,
+        )
+        return subj_in, {"stored_inst": inst, "view": view, "ledger": ledger, "menu": menu, "public_seq": pub_seq}
+
+    def _compute_preview_bundle(self, subject_id: str, *, goal_id=None, plan_id=None):
+        """纯函数式构造 `(step, ticket_or_None)`：不修改目标书/计划书/已应用记录/世界/统计。"""
+        subj_in, meta = self._project_subject_and_meta(subject_id, goal_id=goal_id, plan_id=plan_id)
+        step = choose_step(subj_in)
+
+        stored = meta["stored_inst"]
+        inst_eff = stored if stored is not None and subj_in.plan is not None else None
+        is_new = inst_eff is None
+        if inst_eff is None and step.template_id is not None and step.goal_id is not None:
+            tpl = self.config.plan_registry.get(step.template_id, step.template_version)
+            learned = any(tid == tpl.template_id and ver == tpl.version
+                          for _, tid, ver, _, _ in self.config.repertoire_for(subject_id))
+            if learned:
+                req_code = step.request_code or public_request_code_for(subject_id, meta["public_seq"])
+                params_d, _, _ = instantiate_plan_params(tpl, view=meta["view"], owner_id=subject_id,
+                                                         request_code=req_code)
+                pid = compute_plan_id(subject_id, step.goal_id, tpl.template_id, tpl.version, meta["public_seq"])
+                if step.plan_id == pid:
+                    inst_eff = PlanInstance(
+                        plan_id=pid, owner_id=subject_id, goal_id=step.goal_id,
+                        template_id=tpl.template_id, template_version=tpl.version,
+                        template_digest=tpl.digest(), params=tuple(params_d.items()),
+                        node_id=(step.base_node_id or tpl.entry), progress_version=1,
+                        request_code=req_code, used_attempts=0, end_reason=None, status="active",
+                        supersedes=None, step_seq=0, public_seq=meta["public_seq"],
+                        template_source=step.template_source or "initial-knowledge",
+                    )
+                    is_new = True
+
+        ticket = None
+        effect = None
+        committable = step.selection_type in ("send", "attempt", "end", "progress", "conflict")
+        if committable and inst_eff is not None:
+            tpl_for_plan = self.config.plan_registry.get(inst_eff.template_id, inst_eff.template_version)
+            unres = [k for k in tpl_for_plan.param_keys if k not in inst_eff.params_dict()]
+            if not unres:
+                branch = self._branch
+                logical_step = inst_eff.step_seq + 1
+                command_id = f"pcmd-{digest(['pr09-cmd', branch_instance_key(branch), inst_eff.plan_id, step.node_id, logical_step])[:32]}"
+                clock_now = branch.runtime.clock().now
+                method_digest = ""
+                method_id_val = ""
+                effect = None
+                if step.selection_type in ("send", "attempt"):
+                    node = tpl_for_plan.node(step.node_id)
+                    ar_rec = self._applied.get(subject_id)
+                    mi = next((m for m in (ar_rec.methods if ar_rec else ()) if m.method_id == node.method_id), None)
+                    if mi is None:
+                        raise PlanningInputError(f"已应用审议的方法列表中找不到节点方法 {node.method_id!r}")
+                    binding = self.config.binding_for(node.action_type)
+                    ar = validate_binding(step.action, subject_id=subject_id, binding=binding,
+                                          expected_params=mi.params, expected_window=mi.window)
+                    rule_version = self._rule_version_for(node.action_type) if node.kind == "attempt" else 1
+                    effect = build_effect(ar, binding=binding, command_id=command_id, clock_now=clock_now,
+                                          expected_params=mi.params, expected_window=mi.window,
+                                          rule_version=rule_version)
+                    effect_digest = effect.digest()
+                    method_digest = digest(mi.to_dict())
+                    method_id_val = node.method_id
+                else:
+                    effect_digest = digest({"kind": "progress", "selection_type": step.selection_type,
+                                            "node_id": step.node_id, "end_reason": step.end_reason,
+                                            "guard_status": step.guard_status})
+                goal_entry = next((e for e in meta["ledger"].entries if e.goal_id == inst_eff.goal_id), None)
+                seed_dict = inst_eff.to_dict()
+                ticket = StepTicket(
+                    ticket_id="",
+                    command_id=command_id, subject_id=subject_id, plan_id=inst_eff.plan_id,
+                    node_id=step.node_id, base_node_id=inst_eff.node_id,
+                    session_generation=self._generation, history_id=self._history_id,
+                    branch_runtime_id=str(branch.runtime.runtime_id),
+                    branch_instance_key=branch_instance_key(branch),
+                    logical_step=logical_step, plan_version=inst_eff.progress_version,
+                    plan_book_version=self._plan_book.book_version,
+                    goal_version=(goal_entry.entry_version if goal_entry else 0),
+                    ledger_version=meta["ledger"].ledger_version,
+                    ledger_digest=meta["ledger"].content_digest(),
+                    view_fingerprint=meta["view"].fingerprint(),
+                    menu_fingerprint=meta["menu"].fingerprint(),
+                    method_id=method_id_val, method_digest=method_digest,
+                    template_id=inst_eff.template_id, template_version=inst_eff.template_version,
+                    template_digest=tpl_for_plan.digest(),
+                    clock_now=clock_now, runtime_state_version=branch.runtime.state_version,
+                    execution_count=branch.runtime.execution_count(),
+                    execution_prefix_digest=self._execution_prefix_digest(),
+                    effect_digest=effect_digest, step_json=step.to_json(),
+                    inst_seed=seed_dict, ticket_digest="",
+                )
+        return step, ticket, effect, inst_eff
+
+    def preview_step(self, subject_id: str, *, goal_id=None, plan_id=None) -> "StepPreview":
+        """从当前已应用决定和已知模板做纯预览；允许跨过无副作用判断节点，最多停在一个写入节点。"""
+        self._assert_session_current()
+        self._assert_branch_active()
+        step, ticket, _, _ = self._compute_preview_bundle(subject_id, goal_id=goal_id, plan_id=plan_id)
+        self._stats["preview_calls"] += 1
+        if step.selection_type in ("wait", "need_review"):
+            self._stats["waits"] += 1
+        return StepPreview(step=step, ticket=ticket)
+
+
+@dataclass(frozen=True)
+class StepTicket:
+    """后台提交凭据（绝不回填 SubjectPlanInput 或 SubjectStep）：绑定会话代次、版本、视图、前缀与效果摘要。"""
+
+    ticket_id: str
+    command_id: str
+    subject_id: str
+    plan_id: str
+    node_id: str
+    base_node_id: str
+    session_generation: int
+    history_id: str
+    branch_runtime_id: str
+    branch_instance_key: str
+    logical_step: int
+    plan_version: int
+    plan_book_version: int
+    goal_version: int
+    ledger_version: int
+    ledger_digest: str
+    view_fingerprint: str
+    menu_fingerprint: str
+    method_id: str
+    method_digest: str
+    template_id: str
+    template_version: int
+    template_digest: str
+    clock_now: object
+    runtime_state_version: int
+    execution_count: int
+    execution_prefix_digest: str
+    effect_digest: str
+    step_json: str
+    inst_seed: dict
+    ticket_digest: str = ""
+
+    def __post_init__(self):
+        object.__setattr__(self, "inst_seed", dict(self.inst_seed))
+        if not self.ticket_id:
+            object.__setattr__(self, "ticket_id", f"ptk-{digest(['pr09-ticket', self.command_id, self.step_json])[:32]}")
+        expected = self.compute_digest()
+        if self.ticket_digest and self.ticket_digest != expected:
+            raise PlanningInputError("StepTicket 的 ticket_digest 与内容不符（凭据被篡改）")
+        object.__setattr__(self, "ticket_digest", expected)
+
+    def compute_digest(self) -> str:
+        d = self.to_dict()
+        d["ticket_digest"] = ""
+        return digest(d)
+
+    def subject_step(self):
+        import json
+        from .subject import SubjectStep
+        return SubjectStep.from_dict(json.loads(self.step_json))
+
+    def to_dict(self) -> dict:
+        return {
+            "ticket_id": self.ticket_id, "command_id": self.command_id, "subject_id": self.subject_id,
+            "plan_id": self.plan_id, "node_id": self.node_id, "base_node_id": self.base_node_id,
+            "session_generation": self.session_generation, "history_id": self.history_id,
+            "branch_runtime_id": self.branch_runtime_id, "branch_instance_key": self.branch_instance_key,
+            "logical_step": self.logical_step, "plan_version": self.plan_version,
+            "plan_book_version": self.plan_book_version, "goal_version": self.goal_version,
+            "ledger_version": self.ledger_version, "ledger_digest": self.ledger_digest,
+            "view_fingerprint": self.view_fingerprint, "menu_fingerprint": self.menu_fingerprint,
+            "method_id": self.method_id, "method_digest": self.method_digest,
+            "template_id": self.template_id, "template_version": self.template_version,
+            "template_digest": self.template_digest, "clock_now": self.clock_now,
+            "runtime_state_version": self.runtime_state_version, "execution_count": self.execution_count,
+            "execution_prefix_digest": self.execution_prefix_digest, "effect_digest": self.effect_digest,
+            "step_json": self.step_json, "inst_seed": thaw(dict(self.inst_seed)),
+            "ticket_digest": self.ticket_digest,
+        }
+
+    @classmethod
+    def from_dict(cls, data) -> "StepTicket":
+        if not isinstance(data, dict):
+            raise PlanningInputError("StepTicket.from_dict 输入必须是对象")
+        allowed = set(cls.__dataclass_fields__)
+        extra = set(data) - allowed
+        if extra:
+            raise PlanningInputError(f"StepTicket 未知字段：{sorted(extra)}")
+        try:
+            return cls(**{k: data[k] for k in allowed if k in data})
+        except TypeError as e:
+            raise PlanningInputError(f"StepTicket 缺字段：{e}") from e
+
+
+@dataclass(frozen=True)
+class StepPreview:
+    """一次纯预览的返回：主体侧 SubjectStep 与后台 StepTicket 分开存放。"""
+
+    step: object
+    ticket: StepTicket | None
+
+    def to_dict(self) -> dict:
+        return {"step": self.step.to_dict(),
+                "ticket": self.ticket.to_dict() if self.ticket is not None else None}
+
+    def to_json(self) -> str:
+        from simulation.runtime.serde import canonical_json
+        return canonical_json(self.to_dict())
+
+
+__all__ = ["SessionConfig", "ReviewResult", "PlanSession", "StepTicket", "StepPreview"]

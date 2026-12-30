@@ -4,7 +4,8 @@ from .errors import (PlanCheckpointError, PendingReconciliationError, PlanningCr
                      PlanningError, PlanningInputError, PlanningStaleError, SessionFrozenError,
                      StepBudgetExhaustedError, TemplateCompileError)
 from .model import (Guard, Node, PlanBook, PlanInstance, PlanTemplate, StepReceipt)
-from .session import PlanSession, ReviewResult, SessionConfig
+from .policy import choose_step
+from .session import PlanSession, ReviewResult, SessionConfig, StepPreview, StepTicket
 from .subject import SubjectPlanInput, SubjectStep, project_subject
 from .templates import TemplateLimits, TemplateRegistry, compile_template
 
@@ -13,7 +14,7 @@ __all__ = [
     "TemplateLimits", "TemplateRegistry", "compile_template",
     "EffectBinding", "validate_binding", "build_effect", "coerce_action_ref",
     "SubjectPlanInput", "project_subject", "SubjectStep",
-    "PlanSession", "SessionConfig", "ReviewResult",
+    "PlanSession", "SessionConfig", "ReviewResult", "choose_step", "StepPreview", "StepTicket",
     "PlanningError", "PlanningInputError", "TemplateCompileError", "PlanningStaleError",
     "PlanningCrossBranchError", "PendingReconciliationError", "SessionFrozenError",
     "StepBudgetExhaustedError", "PlanCheckpointError",

@@ -23,6 +23,7 @@ _FORBIDDEN_ALL = frozenset(_FORBIDDEN_JSON_KEYS) | _EXTRA_FORBIDDEN_KEYS
 GOAL_PROJECTION_KEYS = (
     "goal_id", "state", "pursuing", "subjective_satisfied", "progress_status",
     "has_commitment", "deadline", "object_id", "axis", "expected_value", "method_ids", "pending_review",
+    "template_id",
 )
 INTENTION_PUBLIC_KEYS = ("for_goal_id", "method_id", "action_type", "action_key", "action")
 PLAN_PUBLIC_KEYS = (
@@ -38,7 +39,7 @@ PUBLIC_WAIT_REASONS = (
     "intention_mismatch", "window_closed_at_perceived_time", "template_params_unresolved",
     "template_tie", "no_learned_template", "entry_guard_unknown", "conflict_guard",
     "ambiguous_guards", "review_required", "plan_already_ended", "plan_superseded",
-    "goal_not_adopted", "goal_pending_review",
+    "goal_not_adopted", "goal_pending_review", "role_not_eligible",
 )
 
 
@@ -75,7 +76,7 @@ def public_goal_projection(entry, *, pending_review: bool = False) -> dict:
         "has_commitment": entry.commitment is not None,
         "deadline": entry.goal.deadline, "object_id": g.object_id, "axis": g.axis,
         "expected_value": g.expected_value, "method_ids": sorted(g.method_ids),
-        "pending_review": bool(pending_review),
+        "pending_review": bool(pending_review), "template_id": g.template_id,
     }
 
 
@@ -127,10 +128,13 @@ class SubjectPlanInput:
     plan: dict | None = None
     templates: tuple = ()
     roles: tuple = ()
+    public_seq_hint: int = 1
 
     def __post_init__(self):
         if not isinstance(self.subject_id, str) or not self.subject_id:
             raise PlanningInputError("SubjectPlanInput.subject_id 必须非空")
+        if isinstance(self.public_seq_hint, bool) or not isinstance(self.public_seq_hint, int) or self.public_seq_hint < 1:
+            raise PlanningInputError("SubjectPlanInput.public_seq_hint 必须是 >= 1 的整数")
         roles = tuple(sorted(set(self.roles)))
         for r in roles:
             if not isinstance(r, str) or not r:
@@ -232,6 +236,7 @@ class SubjectPlanInput:
             "intention": thaw(self.intention) if self.intention is not None else None,
             "plan": thaw(self.plan) if self.plan is not None else None,
             "templates": [thaw(t) for t in self.templates], "roles": list(self.roles),
+            "public_seq_hint": self.public_seq_hint,
         }
 
     def to_json(self) -> str:
@@ -246,7 +251,10 @@ class SubjectPlanInput:
         if not isinstance(data, dict):
             raise PlanningInputError("SubjectPlanInput.from_dict 输入必须是对象")
         expected = {"subject_id", "view", "menu", "goals", "intention", "plan", "templates", "roles"}
-        extra = set(data) - expected
+        got = set(data)
+        if "public_seq_hint" in got and len(got - {"public_seq_hint"}) == len(expected):
+            return cls(**data)
+        extra = got - expected
         missing = expected - set(data)
         if extra or missing:
             raise PlanningInputError(f"SubjectPlanInput 拒绝未知字段或缺字段：未知 {sorted(extra)}，缺少 {sorted(missing)}")
@@ -254,7 +262,7 @@ class SubjectPlanInput:
 
 
 def project_subject(*, subject_id: str, view, menu, goals, intention=None, plan=None,
-                    templates=(), roles=()) -> SubjectPlanInput:
+                    templates=(), roles=(), public_seq_hint=1) -> SubjectPlanInput:
     """白名单构造主体计划输入。拒绝直接传入 GoalLedger / GoalEntry / DecisionPreview / Branch 等后台对象。"""
     if not isinstance(view, SubjectView):
         raise PlanningInputError(f"project_subject 的 view 必须是 PR04 SubjectView，得到 {type(view).__name__}")
@@ -309,6 +317,7 @@ def project_subject(*, subject_id: str, view, menu, goals, intention=None, plan=
     return SubjectPlanInput(
         subject_id=subject_id, view=vdict, menu=menu_d, goals=goal_dicts,
         intention=int_d, plan=plan_d, templates=tpl_entries, roles=tuple(roles or ()),
+        public_seq_hint=public_seq_hint,
     )
 
 
@@ -340,6 +349,10 @@ class SubjectStep:
             raise PlanningInputError(f"SubjectStep.selection_type 非法：{self.selection_type!r}（可选 {SELECTION_TYPES}）")
         if self.guard_status is not None and self.guard_status not in ("True", "False", "Unknown", "Both"):
             raise PlanningInputError(f"SubjectStep.guard_status 非法：{self.guard_status!r}")
+        if self.wait_reason is not None and self.wait_reason not in PUBLIC_WAIT_REASONS:
+            raise PlanningInputError(f"SubjectStep.wait_reason 不在公开原因白名单：{self.wait_reason!r}")
+        if self.action is not None and self.selection_type not in ("send", "attempt"):
+            raise PlanningInputError("非 send/attempt 选择不得携带可执行 action")
         if self.action is not None:
             ar = _check_action_dict(self.action, self.subject_id, "SubjectStep.action")
             object.__setattr__(self, "action", freeze_strict(ar.to_dict(), "SubjectStep.action"))

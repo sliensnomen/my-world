@@ -293,7 +293,8 @@ def check_p06_subject_projection_whitelist_and_leaks():
     led = initial_ledger("a", str(br.history_id))
     goals = [{"goal_id": "g-1", "state": "adopted", "pursuing": True, "subjective_satisfied": "Unknown",
               "progress_status": "Unknown", "has_commitment": True, "deadline": 4, "object_id": "lamp",
-              "axis": "custodian", "expected_value": "c", "method_ids": ["request_lamp"], "pending_review": False}]
+              "axis": "custodian", "expected_value": "c", "method_ids": ["request_lamp"], "pending_review": False,
+              "template_id": "gt-lamp-deliver-c"}]
     si = project_subject(subject_id="a", view=view, menu=menu, goals=goals, roles=("requester",))
     assert isinstance(si, SubjectPlanInput) and si.subject_id == "a"
     si_json = si.to_json()
@@ -427,6 +428,301 @@ def check_p10_review_zero_budget_and_unchanged_reapply():
     _expect_exc(PlanningInputError, lambda: sess.review("a", review_budget=-1), "P10_negative_budget_rejected")
 
 
+def _choose(si):
+    from simulation.planning.policy import choose_step
+    return choose_step(si)
+
+
+def _mk_plan_pub(node_id, *, goal_id="g-goal", template_id="t-route", template_version=1, status="active",
+                 params=None, request_code="rc-1", progress_version=1):
+    return {
+        "plan_id": "pl-unit-" + node_id, "template_id": template_id, "template_version": template_version,
+        "goal_id": goal_id, "node_id": node_id, "progress_version": progress_version,
+        "request_code": request_code, "used_attempts": 0, "status": status, "end_reason": None,
+        "supersedes": None, "params": [list(x) for x in (params or ())], "public_seq": 1,
+        "subject_progress": None, "template_source": "test-repertoire",
+    }
+
+
+def _si_for_view(view, *, plan=None, templates=(), roles=("r",), goals=None, intention=None, pub_seq=1):
+    menu = build_subject_input(view, ())
+    return project_subject(subject_id=view.subject_id, view=view, menu=menu,
+                           goals=(goals if goals is not None else []), intention=intention,
+                           plan=plan, templates=templates, roles=roles, public_seq_hint=pub_seq)
+
+
+def check_p11_four_value_choose_and_order_invariance():
+    from simulation.cognition import BeliefClaim
+    mgr, br, _ = fx.make_lamp_world()
+    base_tpl = PlanTemplate(
+        template_id="t-route", version=1, owner_role="r", goal_template_id="gt-r", entry="c0",
+        nodes=(
+            Node(
+                "c0", "choose",
+                cases=(
+                    (Guard("gA", "belief_is", (("axis", "flag_a"), ("subject", "obj"), ("value", "yes"))), "e_a"),
+                    (Guard("gB", "belief_is", (("axis", "flag_b"), ("subject", "obj"), ("value", "yes"))), "e_b"),
+                ),
+                else_target="e_else",
+            ),
+            Node("e_a", "end", end_reason="reason-a"), Node("e_b", "end", end_reason="reason-b"),
+            Node("e_else", "end", end_reason="reason-else"),
+        ),
+    )
+
+    def view_for_tag(tag, claims_a, claims_b):
+        at = {"flag_a": claims_a, "flag_b": claims_b}
+        sid = "u_" + tag
+        for ax, cl in at.items():
+            if cl is not None:
+                br.grant_initial(sid, cl, at_time=1, visible_origin=f"src-{tag}-{ax}", update_mode="keep_conflict")
+        return br.cognition.view_for(sid)
+
+    C = BeliefClaim
+    # 1) 唯一 True + 其余 False -> 前进
+    v1 = view_for_tag("tf", [C("flag_a", "obj", "yes", False, 1)], [C("flag_b", "obj", "yes", True, 1)])
+    lt = [{"template": base_tpl.to_dict(), "source": "test", "source_ref": "s1"}]
+    s1 = _choose(_si_for_view(v1, plan=_mk_plan_pub("c0"), templates=lt))
+    assert s1.selection_type == "end" and s1.end_reason == "reason-a", f"字段 P11_true_advances 结果 {s1.to_dict()}"
+
+    # 2) 唯一 True + 竞争 Unknown -> 等待；声明互斥组时才排除 Unknown
+    v2 = view_for_tag("tu", [C("flag_a", "obj", "yes", False, 1)], None)
+    s2 = _choose(_si_for_view(v2, plan=_mk_plan_pub("c0"), templates=lt))
+    assert s2.selection_type == "wait" and s2.guard_status == "Unknown" and s2.wait_reason == "guard_unknown", "字段 P11_unknown_waits Unknown 竞争须等待"
+    tpl_mutex = replace(base_tpl, nodes=tuple(
+        replace(n, exclusive_group="grp") if n.node_id == "c0" else n for n in base_tpl.nodes))
+    s2m = _choose(_si_for_view(v2, plan=_mk_plan_pub("c0"), templates=[{"template": tpl_mutex.to_dict(), "source": "t", "source_ref": "s"}]))
+    assert s2m.selection_type == "end" and s2m.end_reason == "reason-a"
+
+    # 3) 两个 True -> ambiguous，不看列表先后
+    v3 = view_for_tag("tt", [C("flag_a", "obj", "yes", False, 1)], [C("flag_b", "obj", "yes", False, 1)])
+    s3 = _choose(_si_for_view(v3, plan=_mk_plan_pub("c0"), templates=lt))
+    assert s3.selection_type == "ambiguous" and s3.node_id == "c0", f"字段 P11_two_true_ambiguous 两个 True 必须 ambiguous：{s3.selection_type}"
+    t_rev = json.loads(json.dumps(base_tpl.to_dict()))
+    t_rev["nodes"] = list(reversed(t_rev["nodes"]))
+    for n in t_rev["nodes"]:
+        if n["kind"] == "choose":
+            n["cases"] = list(reversed(n["cases"]))
+    s3b = _choose(_si_for_view(v3, plan=_mk_plan_pub("c0"), templates=[{"template": t_rev, "source": "test", "source_ref": "s1"}]))
+    assert s3b.to_json() == s3.to_json(), "字段 P11_case_order_invariant 交换 cases/节点顺序输出须一致"
+
+    # 4) Both 进冲突待审，绝不走 else，也不当拒绝
+    v4 = view_for_tag("both", [C("flag_a", "obj", "yes", False, 1), C("flag_a", "obj", "yes", True, 1)],
+                      [C("flag_b", "obj", "yes", True, 1)])
+    s4 = _choose(_si_for_view(v4, plan=_mk_plan_pub("c0"), templates=lt))
+    assert s4.selection_type == "conflict" and s4.guard_status == "Both" and s4.wait_reason == "conflict_guard" and \
+        s4.end_reason is None, f"字段 P11_both_conflict Both 必须冲突待审：{s4.to_dict()}"
+
+    # 5) 全 False 仅允许显式 else；无 else 保持等待
+    v5 = view_for_tag("ff", [C("flag_a", "obj", "yes", True, 1)], [C("flag_b", "obj", "yes", True, 1)])
+    s5 = _choose(_si_for_view(v5, plan=_mk_plan_pub("c0"), templates=lt))
+    assert s5.selection_type == "end" and s5.end_reason == "reason-else"
+    tpl_no_else = replace(base_tpl, nodes=tuple(
+        replace(n, else_target=None) if n.node_id == "c0" else n for n in base_tpl.nodes))
+    s5b = _choose(_si_for_view(v5, plan=_mk_plan_pub("c0"), templates=[{"template": tpl_no_else.to_dict(), "source": "t", "source_ref": "s"}]))
+    assert s5b.selection_type == "wait" and s5b.wait_reason == "all_false_no_else" and s5b.node_id == "c0"
+
+    # 同视图重复 choose_step 等选择
+    outs = {_choose(_si_for_view(v1, plan=_mk_plan_pub("c0"), templates=lt)).to_json() for _ in range(10)}
+    assert len(outs) == 1, "字段 P11_same_view_same_choice 同视图须等选择"
+
+
+def check_p12_template_selection_repertoire_tie_priority_role():
+    from simulation.cognition import BeliefClaim
+    mgr, br, _ = fx.make_lamp_world()
+    br.grant_initial("u1", [BeliefClaim("bg", "obj", "yes", False, 1)], at_time=1)
+    view = br.cognition.view_for("u1")
+    goal = {"goal_id": "g-goal", "state": "adopted", "pursuing": True, "subjective_satisfied": "Unknown",
+            "progress_status": "Unknown", "has_commitment": True, "deadline": 5, "object_id": "lamp",
+            "axis": "custodian", "expected_value": "x", "method_ids": [], "pending_review": False,
+            "template_id": "gt-common"}
+    t1 = PlanTemplate("tpl-1", 1, "role-r", "gt-common", "e1", (Node("e1", "end", end_reason="end-t1"),), priority=None)
+    t2 = PlanTemplate("tpl-2", 1, "role-r", "gt-common", "e2", (Node("e2", "end", end_reason="end-t2"),), priority=None)
+
+    # M15 未学模板不使用（只给 t1 时即便环境有 t2 也只选 t1；什么都没学时不选任何模板）
+    s_only1 = _choose(_si_for_view(view, plan=None, templates=[{"template": t1.to_dict(), "source": "init", "source_ref": "src1"}],
+                                   roles=("role-r",), goals=[goal]))
+    assert s_only1.template_id == "tpl-1" and s_only1.selection_type == "end" and s_only1.end_reason == "end-t1"
+    s_none = _choose(_si_for_view(view, plan=None, templates=[], roles=("role-r",), goals=[goal]))
+    assert s_none.selection_type == "wait" and s_none.wait_reason == "no_learned_template" and s_none.template_id is None, \
+        "字段 repertoire_boundary 未学任何模板时不得选择"
+
+    # 两个相容无优先序 -> 平手未决不取首项，且换序不变
+    lt12 = [{"template": t1.to_dict(), "source": "init", "source_ref": "s1"},
+            {"template": t2.to_dict(), "source": "init", "source_ref": "s2"}]
+    stie = _choose(_si_for_view(view, plan=None, templates=lt12, roles=("role-r",), goals=[goal]))
+    assert stie.selection_type == "undecided" and stie.wait_reason == "template_tie" and stie.template_id is None, \
+        f"字段 P12_template_tie 平手须未决：{stie.to_dict()}"
+    stie_rev = _choose(_si_for_view(view, plan=None, templates=list(reversed(lt12)), roles=("role-r",), goals=[goal]))
+    assert stie_rev.to_json() == stie.to_json()
+
+    # 公开优先序生效；同优先仍平手
+    t1p = replace(t1, priority=5)
+    t2p = replace(t2, priority=2)
+    sprio = _choose(_si_for_view(view, plan=None, templates=[{"template": t2p.to_dict(), "source": "i", "source_ref": "2"},
+                                                             {"template": t1p.to_dict(), "source": "i", "source_ref": "1"}],
+                                 roles=("role-r",), goals=[goal]))
+    assert sprio.template_id == "tpl-1" and sprio.selection_type == "end"
+    stie2 = _choose(_si_for_view(view, plan=None,
+                                 templates=[{"template": t1p.to_dict(), "source": "i", "source_ref": "1"},
+                                            {"template": replace(t2, priority=5).to_dict(), "source": "i", "source_ref": "2"}],
+                                 roles=("role-r",), goals=[goal]))
+    assert stie2.selection_type == "undecided"
+
+    # 角色资格过滤与目标未采纳过滤
+    s_role = _choose(_si_for_view(view, plan=None, templates=lt12, roles=("other-role",), goals=[goal]))
+    assert s_role.wait_reason == "no_learned_template"
+    goal_cand = dict(goal, state="considered", pursuing=False, has_commitment=False)
+    s_cand = _choose(_si_for_view(view, plan=None, templates=lt12, roles=("role-r",), goals=[goal_cand]))
+    assert s_cand.wait_reason == "no_learned_template"
+
+
+def check_p13_preview_step_ten_times_zero_side_effects():
+    mgr, br, _ = fx.make_lamp_world()
+    sess = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config("cooperate"))
+    sess.review("a")
+    before = {
+        "msgs": len(br.cognition.messages()), "pend": br.cognition.pending_delivery_count(),
+        "exec": br.runtime.execution_count(), "clock": br.runtime.clock().now,
+        "ledger_v": sess.goal_book.ledger_for("a").ledger_version,
+        "plan_book_json": __import__("json").dumps(sess.plan_book.to_dict(), sort_keys=True),
+        "ledger_digest": sess.goal_book.ledger_for("a").content_digest(),
+    }
+    previews = [sess.preview_step("a") for _ in range(10)]
+    assert len({p.to_json() for p in previews}) == 1, "字段 preview_side_effects 十次预览输出必须一致"
+    sp = previews[0]
+    assert sp.step.selection_type == "send" and sp.step.action is not None and sp.ticket is not None
+    assert not hasattr(sp.step, "ticket") and "ticket" not in sp.step.to_dict() and "command_id" not in sp.step.to_dict()
+    for f in ("command_id", "branch_runtime_id", "session_generation", "ledger_digest", "view_fingerprint",
+              "menu_fingerprint", "template_digest", "effect_digest", "execution_prefix_digest", "step_json"):
+        assert getattr(sp.ticket, f) not in (None, ""), f"后台凭据字段 {f} 缺失"
+    assert sp.ticket.session_generation == sess.generation
+
+    after = {
+        "msgs": len(br.cognition.messages()), "pend": br.cognition.pending_delivery_count(),
+        "exec": br.runtime.execution_count(), "clock": br.runtime.clock().now,
+        "ledger_v": sess.goal_book.ledger_for("a").ledger_version,
+        "plan_book_json": __import__("json").dumps(sess.plan_book.to_dict(), sort_keys=True),
+        "ledger_digest": sess.goal_book.ledger_for("a").content_digest(),
+    }
+    assert before == after, f"字段 preview_side_effects 预览改变了世界/账本/计划书：{before} vs {after}"
+    assert sess.plan_book.instances == () and sess.plan_book.receipts == (), "预览不得新建计划落账或写回执"
+    assert sess.current_public_intention("a") is not None, "预览不得消耗已应用意向"
+
+    # 无已应用意向的乙 preview 不发写票
+    sp_b = sess.preview_step("b")
+    assert sp_b.ticket is None and sp_b.step.selection_type in ("wait", "need_review", "undecided")
+
+
+def check_p14_applied_intention_only_deferred_and_window_basis():
+    mgr, br, _ = fx.make_lamp_world()
+    sess = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config("cooperate"))
+    sp_no_review = sess.preview_step("a")
+    assert sp_no_review.ticket is None and sp_no_review.step.selection_type == "wait", \
+        "字段 applied_intention_only 未经过 session.review 不得发出写票"
+
+    r_def = sess.review("a", time_capacity=0)
+    assert r_def.preview.deferred_action_intention is not None and r_def.preview.next_step_intention is None, \
+        "本用例须先确认 PR08 确实只给出 deferred 意向"
+    assert sess.current_public_intention("a") is None and sess.preview_step("a").ticket is None, \
+        "字段 applied_intention_only deferred 意向不得启动写步骤"
+
+    # 视图变化未重审 -> 旧已应用意向失效（preview 不偷跑 PR08 新预览）
+    mgr2, br2, _ = fx.make_lamp_world()
+    sess2 = PlanSession.start(mgr2, str(br2.history_id), config=fx.build_session_config("cooperate"))
+    sess2.review("a")
+    assert sess2.preview_step("a").ticket is not None
+    fx.deliver_external_message(br2, sender="b", receiver="a",
+                                claims=(__import__("simulation.cognition", fromlist=["BeliefClaim"]).BeliefClaim("note_axis", "note_obj", "hello", fact_time=1),),
+                                deliver_at=1, update_mode="accept", tag="change-view")
+    br2.deliver_due()
+    assert sess2.preview_step("a").ticket is None, "字段 applied_intention_only 视图改变未重审后旧意向不得继续发出写票"
+
+    # M08 窗口判据：arrival basis 下到达超期拒绝、到达未超期放行（现场窗口用 Window.allows_start）
+    from simulation.cognition import BeliefClaim
+    mi_win = Window(10, 20, duration=5, deadline_basis="arrival")
+    node_a = Node("att", "attempt", next="e1", method_id="m-att", action_type="custody_transfer")
+    t_win = PlanTemplate("t-win", 1, "r", "gt-w", "att", (node_a, Node("e1", "end", end_reason="done")))
+    lt = [{"template": t_win.to_dict(), "source": "t", "source_ref": "s"}]
+    last_vw = None
+    last_ar = None
+    last_inten = None
+    for at_t, want in ((18, False), (15, True)):
+        _, b_w, _ = fx.make_lamp_world(history_id=f"hist-win-{at_t}")
+        b_w.advance_clock(at_t)
+        b_w.grant_initial("u-w", [BeliefClaim("tk", "o", "v", fact_time=at_t)], at_time=at_t)
+        vw = b_w.cognition.view_for("u-w")
+        assert vw.perceived_time == at_t
+        ar_win = ActionRef(vw.subject_id, "custody_transfer",
+                           (("receiver", "c"), ("item", "lamp"), ("location", "office")), "current", mi_win)
+        inten_w = {"for_goal_id": "g-goal", "method_id": "m-att", "action_type": "custody_transfer",
+                   "action_key": ar_win.key(), "action": ar_win.to_dict()}
+        pl = _mk_plan_pub("att", template_id="t-win")
+        si = _si_for_view(vw, plan=pl, templates=lt, goals=[{
+            "goal_id": "g-goal", "state": "adopted", "pursuing": True, "subjective_satisfied": "Unknown",
+            "progress_status": "Unknown", "has_commitment": True, "deadline": 30, "object_id": "lamp",
+            "axis": "custodian", "expected_value": "c", "method_ids": ["m-att"], "pending_review": False,
+            "template_id": "gt-w"}], intention=inten_w)
+        st = _choose(si)
+        assert (st.selection_type == "attempt") is want, f"字段 window_basis 在 t={at_t} arrival 窗口判定错误：{st.to_dict()}"
+        if not want:
+            assert st.wait_reason == "window_closed_at_perceived_time"
+        last_vw, last_ar, last_inten = vw, ar_win, inten_w
+
+    # 意向与当前节点办法不一致 -> need_review 不改写赢家
+    pl_t = _mk_plan_pub("att", template_id="t-win")
+    mismatch_inten = dict(last_inten, method_id="other-method", action_type="custody_transfer",
+                          action=ActionRef(last_vw.subject_id, "custody_transfer", last_ar.params, "current", mi_win).to_dict())
+    mismatch_inten["action_key"] = mismatch_inten["action"]["key"]
+    b3 = _choose(_si_for_view(last_vw, plan=pl_t, templates=lt, goals=[{
+        "goal_id": "g-goal", "state": "adopted", "pursuing": True, "subjective_satisfied": "Unknown",
+        "progress_status": "Unknown", "has_commitment": True, "deadline": 30, "object_id": "lamp",
+        "axis": "custodian", "expected_value": "c", "method_ids": ["m-att"], "pending_review": False,
+        "template_id": "gt-w"}], intention=mismatch_inten))
+    assert b3.selection_type == "need_review" and b3.wait_reason == "intention_mismatch" and b3.action is None
+
+
+def check_p15_role_policy_blocks_silent_b_via_real_pr08():
+    from simulation.cognition import BeliefClaim
+    mgr, br, _ = fx.make_lamp_world()
+    sess = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config("silent"))
+    fx.deliver_external_message(br, sender="a", receiver="b",
+                                claims=(BeliefClaim("lamp_request", "lamp", "open", fact_time=1),),
+                                deliver_at=1, update_mode="accept", tag="req-silent")
+    br.deliver_due()
+    assert br.cognition.view_for("b").belief_status("lamp_request", "lamp", "open") is Status.TRUE
+    rb = sess.review("b")
+    ma = [r for r in rb.preview.method_assessment if r["method_id"] == "hand_to_A"]
+    assert ma and ma[0]["reason"] == "role_not_eligible" and not ma[0]["schedulable_now"], \
+        f"字段 P15_silent_b_role_basis 沉默乙须由 PR08 角色不适格给出不可办理：{ma}"
+    assert sess.current_public_intention("b") is None and sess.preview_step("b").ticket is None, \
+        "沉默乙不得产生 hand_to_A 写票"
+
+
+def check_p16_choose_step_pure_signature_and_ast_boundary():
+    import inspect
+    from simulation.planning.policy import choose_step
+    sig = inspect.signature(choose_step)
+    params = list(sig.parameters.values())
+    assert len(params) == 1 and params[0].name == "subject_input", f"字段 P16_signature choose_step 只能收 1 个主体输入参数：{sig}"
+
+    src = (ROOT / "simulation" / "planning" / "policy.py").read_text(encoding="utf-8")
+    tree = __import__("ast").parse(src)
+    bad_mods = []
+    for n in __import__("ast").walk(tree):
+        names = []
+        if isinstance(n, __import__("ast").Import):
+            names = [a.name for a in n.names]
+        elif isinstance(n, __import__("ast").ImportFrom) and n.module:
+            names = [n.module]
+        for m in names:
+            if any(k in m for k in ("history", "runtime", "execution", "objective", "effective")):
+                bad_mods.append(m)
+    assert not bad_mods, f"字段 P16_policy_no_backend_import 纯策略禁止导入后台模块：{bad_mods}"
+
+    _expect_exc(PlanningInputError, lambda: _choose(object()), "P16_reject_non_subject_input")
+
+
 CHECKS = [
     ('P01 冻结值对象深冻结与外部引用隔离', check_p01_frozen_value_objects_deep_isolation),
     ('P02 模板编译正例与规模上限显式配置', check_p02_template_compile_positive_and_limits),
@@ -438,6 +734,12 @@ CHECKS = [
     ('P08 单分支唯一写会话与冻结分支拦截', check_p08_unique_session_and_frozen_guard),
     ('P09 意向公开白名单与拒绝外部 preview 注入', check_p09_public_intention_whitelist_and_no_user_preview),
     ('P10 审议零预算与无变化重审兼容', check_p10_review_zero_budget_and_unchanged_reapply),
+    ('P11 四值守卫选路与换序不变', check_p11_four_value_choose_and_order_invariance),
+    ('P12 模板选择已学边界与平手优先序', check_p12_template_selection_repertoire_tie_priority_role),
+    ('P13 预览十次零副作用与凭据字段', check_p13_preview_step_ten_times_zero_side_effects),
+    ('P14 已应用意向硬约束与窗口判据', check_p14_applied_intention_only_deferred_and_window_basis),
+    ('P15 沉默乙由 PR08 角色资格真实拦截', check_p15_role_policy_blocks_silent_b_via_real_pr08),
+    ('P16 纯选择器签名与后台依赖边界', check_p16_choose_step_pure_signature_and_ast_boundary),
 ]
 
 
