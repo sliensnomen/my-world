@@ -301,7 +301,6 @@ class DriveGap:
             "gap_id": self.gap_id, "subject_id": self.subject_id, "need_axis": self.need_axis,
             "beneficiary": self.beneficiary, "needed_state": self.needed_state, "deadline": self.deadline,
             "intensity": self.intensity, "fear_of_loss": self.fear_of_loss,
-            "object_override": self.object_override,
             "source_tags": list(self.source_tags), "evidence_refs": list(self.evidence_refs),
             "origin_groups": list(self.origin_groups), "independence_status": self.independence_status,
         }
@@ -378,8 +377,11 @@ class GoalSpec:
     wording: str = ""
     priority_tag: str = ""
     method_ids: tuple = ()
+    remedy_of_goal_id: str | None = None
 
     def __post_init__(self):
+        if self.remedy_of_goal_id is not None:
+            _nonempty(self.remedy_of_goal_id, "remedy_of_goal_id")
         for name in ("subject_id", "object_id", "axis", "expected_value"):
             _nonempty(getattr(self, name), f"GoalSpec.{name}")
         if self.goal_type not in GOAL_TYPES:
@@ -418,6 +420,7 @@ class GoalSpec:
             "sources": list(self.sources), "template_id": self.template_id,
             "template_version": self.template_version, "wording": self.wording,
             "priority_tag": self.priority_tag, "method_ids": list(self.method_ids),
+            "remedy_of_goal_id": self.remedy_of_goal_id,
         }
 
 

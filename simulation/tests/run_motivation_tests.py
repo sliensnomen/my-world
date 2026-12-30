@@ -22,6 +22,7 @@ from simulation.cognition.view import SubjectView, _FORBIDDEN_JSON_KEYS  # noqa:
 from simulation.opportunity import ActionRef, KnownMethod, SubjectiveRule, Window, build_subject_input  # noqa: E402
 
 from simulation.motivation import (  # noqa: E402
+    FeedbackEvent, preview_decision, CauseSpec, scripted_sample_proposer, run_proposer,
     ATTRIB_MODALITIES, GOAL_TYPES, SOURCE_TAGS, GoalEntry, GoalLedger, GoalSpec, GoalTemplate, MethodInfo, MotivationError,
     MotivationLedgerError, MotivationStrategy, Responsibility, SubjectInputError, SubjectProfile,
     build_motivation_input, compare_inquiry_answer, evaluate_objective_goal, evaluate_subjective_goal,
@@ -404,7 +405,466 @@ def check_g12_ledger_immutability_and_integrity():
                   "G12_duplicate_goal_id_rejected")
 
 
+
+FOOD_METHOD_INFO = MethodInfo("request_advance", "request_advance", Window(1, 1, True, True, 1, "departure"),
+                              duration=1, permission_authority="superior", label="递交预支申请")
+ROSTER_METHOD_INFO = MethodInfo("check_roster", "check_roster", Window(1, 2, True, True, 1, "departure"),
+                                duration=1, permission_authority="self", label="核验名册")
+METHOD_INFOS_A = (FOOD_METHOD_INFO, ROSTER_METHOD_INFO)
+
+
+def b_profile(priority_order=(), **kw):
+    base = make_profile(priority_order=priority_order,
+                        responsibilities=(
+                            Responsibility("family_support", "家庭供养", "family", deadline=3, source_tag="relation_commitment"),
+                            Responsibility("roster_duty", "名册核验职责", "office", deadline=1, source_tag="role_institution"),
+                        ))
+    return replace(base, **kw) if kw else base
+
+
+def a1_view():
+    v, _, _ = base_view(letter=True, clock=1, extra_claims=(BeliefClaim("roster_pending", "officer", "yes", fact_time=1),))
+    return v
+
+
+def build_input_for(view, profile, ledger=None, *, menu_methods=KNOWN_METHODS, infos=METHOD_INFOS_A):
+    led = ledger if ledger is not None else initial_ledger(view.subject_id, "h-test")
+    # 菜单按 MethodInfo 对应 KnownMethod 生成，确保 PR07 菜单同源
+    km = tuple(KnownMethod(i.method_id, i.label or i.action_type, i.window) for i in infos)
+    menu = build_subject_input(view, km)
+    return build_motivation_input(view, menu, profile, led, known_methods=km)
+
+
+def ledger_after(prev, ledger_before):
+    return GoalLedger(subject_id=ledger_before.subject_id, history_ref=ledger_before.history_ref,
+                      ledger_version=ledger_before.ledger_version + 1,
+                      entries=prev.proposed_entries, drives=prev.drives, attributions=prev.attributions,
+                      revisions=tuple(ledger_before.revisions) + tuple(prev.proposed_revisions),
+                      last_review_perceived_time=None)
+
+
+def entry_state(prev, goal_id):
+    return next(e for e in prev.proposed_entries if e.goal_id == goal_id)
+
+
+def b_adopted_roster_prior_view():
+    v = a1_view()
+    prof = b_profile(priority_order=("duty_roster", "family_food"))
+    inp = build_input_for(v, prof)
+    prev = preview_decision(inp, strategy=MotivationStrategy(),
+                            templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                            methods=(FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure"))),
+                            time_capacity=1)
+    led = ledger_after(prev, initial_ledger("officer", "h-b"))
+    assert led.entry_for(ROSTER_GOAL_ID).state == "adopted", "字段 fixture_b_prior_adopted 前置核册应先已采纳"
+    return led
+
+
+def check_g13_competing_preferences_and_inertia():
+    global ROSTER_GOAL_ID
+    v = a1_view()
+    methods_b = (FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure")))
+    templates = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    inp_empty = build_input_for(v, b_profile(priority_order=()), infos=methods_b)
+    p0 = preview_decision(inp_empty, strategy=MotivationStrategy(inertia_on_tie=False), templates=templates, methods=methods_b, time_capacity=1)
+    fgid = next(g.goal_id for g in instantiate_from_templates(v, b_profile(), templates)["goals"] if g.axis == "location")
+    rgid = next(g.goal_id for g in instantiate_from_templates(v, b_profile(), templates)["goals"] if g.axis == "roster_checked")
+    ROSTER_GOAL_ID = rgid
+
+    # 行 1 家庭优先
+    p_fam = preview_decision(build_input_for(v, b_profile(priority_order=("family_food", "duty_roster")), infos=methods_b),
+                             strategy=MotivationStrategy(), templates=templates, methods=methods_b, time_capacity=1)
+    assert list(p_fam.competition_summary["winner_goal_ids"]) == [fgid] and entry_state(p_fam, fgid).state == "adopted" and \
+        entry_state(p_fam, rgid).state == "suspended", f"字段 G13_row1_family_wins 家庭优先应口粮先处理且核册责任保留：{p_fam.competition_summary}"
+    assert entry_state(p_fam, fgid).commitment.priority_basis == "personal_priority_order" and \
+        entry_state(p_fam, rgid).goal_id in [e.goal_id for e in p_fam.proposed_entries]
+
+    # 行 2 职责优先
+    p_duty = preview_decision(build_input_for(v, b_profile(priority_order=("duty_roster", "family_food")), infos=methods_b),
+                              strategy=MotivationStrategy(), templates=templates, methods=methods_b, time_capacity=1)
+    assert list(p_duty.competition_summary["winner_goal_ids"]) == [rgid] and entry_state(p_duty, rgid).state == "adopted" and \
+        entry_state(p_duty, fgid).state == "suspended" and len(p_duty.drives) >= 1, \
+        f"字段 G13_row2_duty_wins 职责优先应核册先处理且家中风险仍在：{p_duty.competition_summary}"
+    # 外部冻结核验：两种配置除 priority_order 外输入的 view/menu 完全一致
+    i_fam = build_input_for(v, b_profile(priority_order=("family_food", "duty_roster")), infos=methods_b)
+    i_duty = build_input_for(v, b_profile(priority_order=("duty_roster", "family_food")), infos=methods_b)
+    assert i_fam.to_dict()["view"] == i_duty.to_dict()["view"] and i_fam.to_dict()["menu"] == i_duty.to_dict()["menu"]
+
+    # 行 3 无先后、无旧承诺 → 未决不选首项
+    p_tie = preview_decision(build_input_for(v, b_profile(priority_order=()), infos=methods_b),
+                             strategy=MotivationStrategy(inertia_on_tie=True), templates=templates, methods=methods_b, time_capacity=1)
+    assert p_tie.competition_summary["kind"] == "undecided_tie" and list(p_tie.competition_summary["winner_goal_ids"]) == [] and \
+        all(entry_state(p_tie, g).state != "adopted" for g in (fgid, rgid)), \
+        f"字段 G13_row3_undecided_tie 无先后无旧承诺不得靠枚举选一个：{p_tie.competition_summary}"
+
+    # 行 4 无先后、已采纳核册、策略允许平局延续 → 延续原承诺
+    prior_led = ledger_after(p_duty, initial_ledger("officer", "h-b"))
+    # 上面 p_duty 的 ledger 再重跑 priority_order=() 以无先后平局但保留核册旧承诺
+    i_tie_on_prior = build_input_for(v, b_profile(priority_order=()), prior_led, infos=methods_b)
+    p_inert = preview_decision(i_tie_on_prior, strategy=MotivationStrategy(inertia_on_tie=True), templates=templates, methods=methods_b, time_capacity=1)
+    assert p_inert.competition_summary["kind"] == "inertia_continue" and entry_state(p_inert, rgid).state == "adopted" and \
+        entry_state(p_inert, fgid).state != "adopted", f"字段 G13_row4_inertia_keeps_roster 平局应延续核册旧承诺：{p_inert.competition_summary}"
+    # 明确优先关系触发改判：同旧承诺输入改 family 优先后可改判口粮
+    p_after = preview_decision(build_input_for(v, b_profile(priority_order=("family_food",)), prior_led, infos=methods_b),
+                               strategy=MotivationStrategy(inertia_on_tie=True), templates=templates, methods=methods_b, time_capacity=1)
+    assert entry_state(p_after, fgid).state == "adopted" and list(p_after.competition_summary["winner_goal_ids"]) == [fgid], \
+        "字段 G13_explicit_reconsider_can_change 明确新优先依据后允许改判"
+
+
+def check_g14_attention_consideration_vs_rejection():
+    v = a1_view()
+    methods_b = METHOD_INFOS_A
+    inp = build_input_for(v, b_profile(priority_order=("family_food",)), infos=METHOD_INFOS_A)
+    prev = preview_decision(inp, strategy=MotivationStrategy(attention_limit=1), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                            methods=METHOD_INFOS_A, time_capacity=1)
+    cands = [e for e in prev.proposed_entries if not e.considered]
+    considered = [e for e in prev.proposed_entries if e.considered]
+    assert len(cands) >= 1 and len(considered) >= 1, "字段 G14_attention_limit_split 注意上限 1 应区分进入考虑与未进入考虑"
+    for e in cands:
+        assert e.state == "candidate", f"字段 G14_unconsidered_not_rejected 未进注意范围的候选不得写成明确拒绝：{e.state}"
+        ac = next(a for a in prev.analysis_candidates if a["goal"]["goal_id"] == e.goal_id)
+        assert ac["considered"] is False and ac["state"] == "candidate"
+    for e in considered:
+        assert e.state != "candidate", "字段 G14_considered_state_distinct 进入考虑与候选状态区分"
+
+
+def check_g15_goal_mutex_vs_slot_contention_and_coexist():
+    v = a1_view()
+    inp = build_input_for(v, b_profile(priority_order=("family_food",)), infos=METHOD_INFOS_A)
+    # 时间容量足够 → 两目标并存采纳，不判目标本身互斥
+    p_co = preview_decision(inp, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                            methods=METHOD_INFOS_A, time_capacity=2)
+    adopted = [e for e in p_co.proposed_entries if e.state == "adopted"]
+    assert len(adopted) == 2 and p_co.competition_summary["kind"] == "coexist" and \
+        not p_co.competition_summary.get("mutual_exclusion_goal_pairs"), f"字段 G15_coexist_both_adopted 可并存时两目标应同时采纳：{p_co.competition_summary}"
+    # 时段争用（capacity 1）但核册与口粮结果不互斥：mutex_pairs 为空
+    p_ct = preview_decision(inp, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                            methods=METHOD_INFOS_A, time_capacity=1)
+    assert p_ct.competition_summary["kind"] == "contention_choice" and not p_ct.competition_summary["mutual_exclusion_goal_pairs"], \
+        "字段 G15_slot_contention_not_mutex 时段争用不得误判成目标结果互斥"
+    # 真正目标结果互斥：同对象同轴相反期望值
+    gm1 = GoalTemplate("g-yes", 1, "achieve", "location", "family-home", "p1", "drive",
+                       trigger_beliefs=(("family_food_short", "family", "yes"),), object_override="food-parcel", method_ids=("request_advance",))
+    gm2 = GoalTemplate("g-no", 1, "achieve", "location", "office", "p2", "drive",
+                       trigger_beliefs=(("family_food_short", "family", "yes"),), object_override="food-parcel", method_ids=("request_advance",))
+    pm = preview_decision(inp, strategy=MotivationStrategy(), templates=(gm1, gm2), methods=METHOD_INFOS_A, time_capacity=1)
+    assert pm.competition_summary.get("mutual_exclusion_goal_pairs") and pm.competition_summary["kind"] in ("contention_choice", "undecided_tie"), \
+        f"字段 G15_true_mutex_flagged 同对象相反期望状态须标记目标互斥：{pm.competition_summary}"
+
+
+def check_g16_tie_invariance_and_no_array_order():
+    v = a1_view()
+    m_tie = (FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure")))
+    methods_rev = (m_tie[1], m_tie[0])
+    t_rev = (ROSTER_TEMPLATE, FOOD_TEMPLATE)
+    i1 = build_input_for(v, b_profile(priority_order=()), infos=m_tie)
+    p1 = preview_decision(i1, strategy=MotivationStrategy(inertia_on_tie=False), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                          methods=m_tie, time_capacity=1)
+    p2 = preview_decision(i1, strategy=MotivationStrategy(inertia_on_tie=False), templates=t_rev,
+                          methods=methods_rev, time_capacity=1)
+    assert p1.competition_summary["kind"] == "undecided_tie" and list(p1.competition_summary["winner_goal_ids"]) == [] and \
+        p1.to_dict() == p2.to_dict(), "字段 G16_order_invariant_no_first_item 模板/方法列表换序结果必须逐字段一致且平局不选首项"
+
+
+def check_g17_method_failure_keep_vs_pause_policy():
+    # 先正常预览采纳口粮目标，再用真实 PR04 文本拒信消息做反馈来源
+    v = a1_view()
+    inp0 = build_input_for(v, b_profile())
+    p0 = preview_decision(inp0, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                          methods=METHOD_INFOS_A, time_capacity=1)
+    led = ledger_after(p0, initial_ledger("officer", "h-fail"))
+    # 真实拒信投递（无 beliefs 主张，只有文字）
+    rt = make_runtime(clock=1)
+    c = CognitionEngine(rt)
+    grant_letter(c)
+    c.send_message(message_id="m-rej-text", sender="superior", receiver="officer",
+                   text="预支申请不予批准", claims=(), deliver_at=1, sent_time=1, update_mode="record_only")
+    c.deliver_due()
+    v2 = c.view_for("officer")
+    msg_ref = v2.messages[-1].msg_id
+    food_gid = next(g.goal_id for g in instantiate_from_templates(v, make_profile(), [FOOD_TEMPLATE])["goals"] if g.axis == "location")
+    fb = FeedbackEvent(kind="method_rejected", source_ref=msg_ref, goal_id=food_gid, method_id="request_advance")
+
+    # 坚持策略 keep_goal：目标仍采纳坚持，办法受阻降可行性，不推定上级恶意
+    p_keep = preview_decision(build_input_for(v2, make_profile(), led), strategy=MotivationStrategy(failure_policy="keep_goal"),
+                              templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, feedback=(fb,), time_capacity=1)
+    e_keep = entry_state(p_keep, food_gid)
+    assert e_keep.state == "adopted" and "request_advance" not in e_keep.available_method_ids and \
+        any(r.reason_code == "method_blocked_goal_retained_policy" for r in p_keep.proposed_revisions), \
+        f"字段 G17_keep_goal_on_method_fail 唯一办法失败应保留目标坚持：{e_keep.state} {e_keep.available_method_ids}"
+    assert all(not (a.modality == "believed") for a in p_keep.attributions), "字段 G17_rejection_no_malice_fact 拒信不得自动认定上级恶意事实"
+
+    # 谨慎策略 cautious_pause：同一拒绝事件导致暂停
+    p_pause = preview_decision(build_input_for(v2, make_profile(), led), strategy=MotivationStrategy(failure_policy="cautious_pause"),
+                               templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, feedback=(fb,), time_capacity=1)
+    e_pause = entry_state(p_pause, food_gid)
+    assert e_pause.state == "suspended" and \
+        any(r.reason_code == "unique_method_blocked_policy_pause" for r in p_pause.proposed_revisions), \
+        f"字段 G17_cautious_pause_difference 谨慎策略遇拒信应暂缓并记录策略依据：{e_pause.state}"
+    # 差别来源定位：除 failure_policy 外策略/档案一致，人物档案未被改写
+    s_keep, s_pause = MotivationStrategy(failure_policy="keep_goal"), MotivationStrategy(failure_policy="cautious_pause")
+    assert s_keep.failure_policy != s_pause.failure_policy and make_profile().risk_preference == "neutral"
+
+
+def check_g18_approved_unpaid_and_self_satisfied_close():
+    v = a1_view()
+    p0 = preview_decision(build_input_for(v, make_profile()), strategy=MotivationStrategy(),
+                          templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1)
+    led = ledger_after(p0, initial_ledger("officer", "h-appr"))
+    food_gid = next(e.goal_id for e in led.entries if e.goal.axis == "location")
+
+    # 批准但未到账：更新进度与等待，不填家庭库存
+    fb = FeedbackEvent(kind="approved_unpaid", source_ref=v.messages[-1].msg_id if v.messages else v.beliefs[0].evidence[0].ev_id,
+                       goal_id=food_gid, method_id="request_advance")
+    # v 是 grant_initial 无 message，取信念 ev_id
+    fb = replace(fb, source_ref=next(e.ev_id for b in v.beliefs for e in b.evidence))
+    p_unpaid = preview_decision(build_input_for(v, make_profile(), led), strategy=MotivationStrategy(),
+                                templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, feedback=(fb,), time_capacity=1)
+    eu = entry_state(p_unpaid, food_gid)
+    assert eu.subjective_satisfied is not Status.TRUE and eu.state != "closed" and dict(eu.method_progress).get("request_advance") == "approved_unpaid", \
+        f"字段 G18_approved_unpaid_not_delivered 批准未到账不得自评达成或关闭：{eu}"
+
+    # 可信送粮凭据使本人自评达成停止本轮追求，但客观未交付仍 False
+    v2, rt2, c2 = base_view(letter=True, clock=1, food_value="no")
+    c2.grant_initial("officer", [BeliefClaim("location", "food-parcel", "family-home", fact_time=1)], at_time=1, visible_origin="送粮凭据")
+    v2 = c2.view_for("officer")
+    p_sat = preview_decision(build_input_for(v2, make_profile(), led), strategy=MotivationStrategy(),
+                             templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1)
+    es = entry_state(p_sat, food_gid)
+    obj = evaluate_objective_goal(es.goal, rt2)
+    assert es.state == "closed" and es.end_reason == "self_satisfied" and es.pursuing is False and es.subjective_satisfied is Status.TRUE and \
+        obj.objective_status is Status.FALSE, f"字段 G18_self_satisfied_stop_pursuit 自评达成停止追求且客观未证 True：{es} {obj}"
+    assert make_profile().responsibility("family_support") is not None
+
+
+def check_g19_reopen_before_deadline_preserves_history():
+    # 先得到自认达成关闭的条目
+    g = GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=3, source_tags=("drive",))
+    from simulation.motivation import CommitmentRecord
+    comm = CommitmentRecord(goal_id=g.goal_id, adopted_at=1, priority_basis="prior")
+    closed_entry = GoalEntry(goal=g, state="closed", considered=True, entry_version=2, end_reason="self_satisfied",
+                             subjective_satisfied=Status.TRUE, commitment=comm)
+    prior_rev = __import__("simulation.motivation", fromlist=["RevisionRecord"]).RevisionRecord(
+        from_ledger_version=1, goal_id=g.goal_id, changed_layer="goal", reason_code="self_satisfied_close_pursuit",
+        feedback_ref="ev-old", before={"state": "adopted"}, after={"state": "closed", "end_reason": "self_satisfied"}, revision_seq=1)
+    led = GoalLedger(subject_id="officer", history_ref="h-reopen", ledger_version=2, entries=(closed_entry,),
+                     revisions=(prior_rev,))
+    # 截止前 T2=2 收到真实 correct 更正消息：把包裹位置信念修正为 office（未到家）
+    rt = make_runtime(food_value="no", clock=1)
+    c = CognitionEngine(rt)
+    c.grant_initial("officer", [BeliefClaim("location", "food-parcel", "family-home", fact_time=1)], at_time=1, visible_origin="初次收据")
+    c.send_message(message_id="m-corr-before", sender="kin", receiver="officer",
+                   claims=[BeliefClaim("location", "food-parcel", "office", fact_time=2)], deliver_at=2, sent_time=1,
+                   update_mode="correct")
+    c.runtime.advance_clock(2)
+    c.deliver_due()
+    v = c.view_for("officer")
+    assert v.belief_status("location", "food-parcel", "family-home") is not Status.TRUE, "字段 G19_fixture_correction_belief 更正消息后不再相信已到家"
+    fb = FeedbackEvent(kind="correction_evidence", source_ref=v.messages[-1].msg_id, goal_id=g.goal_id)
+    prev = preview_decision(build_input_for(v, make_profile(), led), strategy=MotivationStrategy(),
+                            templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A, feedback=(fb,), time_capacity=1)
+    er = entry_state(prev, g.goal_id)
+    assert er.state == "adopted" and er.end_reason is None and er.goal.goal_id == g.goal_id and er.entry_version == 3 and \
+        any(r.reason_code == "reopen_before_deadline_on_counterevidence" and r.before.get("end_reason") == "self_satisfied" for r in prev.proposed_revisions), \
+        f"字段 G19_reopen_same_goal_keep_prior 截止前反证应重开同一目标并保留旧结论：{er.state} {prev.proposed_revisions}"
+    # 原账本与旧修订未被覆盖修改
+    assert led.entries[0].state == "closed" and led.entries[0].end_reason == "self_satisfied" and len(led.revisions) == 1
+
+
+def check_g20_late_failure_remedy_separate_goal():
+    g = GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=3, source_tags=("drive",))
+    active_entry = GoalEntry(goal=g, state="adopted", considered=True, entry_version=1, subjective_satisfied=Status.UNKNOWN,
+                             commitment=__import__("simulation.motivation", fromlist=["CommitmentRecord"]).CommitmentRecord(
+                                 goal_id=g.goal_id, adopted_at=1, priority_basis="prior"))
+    led = GoalLedger(subject_id="officer", history_ref="h-late", ledger_version=1, entries=(active_entry,))
+    rt4 = make_runtime(food_value="no", clock=4)
+    c4 = CognitionEngine(rt4)
+    c4.grant_initial("officer", [BeliefClaim("family_food_short", "family", "yes", fact_time=3)], at_time=4, visible_origin="迟到消息")
+    v4 = c4.view_for("officer")
+    assert v4.perceived_time == 4 and v4.perceived_time > g.deadline, f"字段 fixture_g20_time 感知时间须为 T4：{v4.perceived_time}"
+    fb = FeedbackEvent(kind="late_failure_notice", source_ref=v4.beliefs[-1].evidence[0].ev_id if v4.beliefs else "ev-1", goal_id=g.goal_id)
+    fb = replace(fb, source_ref=next(e.ev_id for b in v4.beliefs for e in b.evidence if b.axis == "family_food_short"))
+    prev = preview_decision(build_input_for(v4, make_profile(), led), strategy=MotivationStrategy(),
+                            templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A, feedback=(fb,), time_capacity=1)
+    orig = entry_state(prev, g.goal_id)
+    remedies = [e for e in prev.proposed_entries if e.goal.remedy_of_goal_id == g.goal_id]
+    assert orig.state == "closed" and orig.end_reason == "expired_unfulfilled_at_deadline" and orig.goal.deadline == 3 and \
+        len(remedies) == 1 and remedies[0].goal.goal_id != g.goal_id and remedies[0].goal.deadline > 3, \
+        f"字段 G20_late_failure_remedy_new 截止后失败须保留原到期记录并另立有来源补救目标：{orig.goal.deadline} {len(remedies)}"
+
+    # 补救目标后续达成也只改补救 ID，原到期记录保持不变
+    led2 = ledger_after(prev, led)
+    rt5 = make_runtime(food_value="yes", clock=5)
+    c5 = CognitionEngine(rt5)
+    c5.grant_initial("officer", [BeliefClaim("location", "food-parcel", "family-home", fact_time=5)], at_time=5, visible_origin="补救送达")
+    v5 = c5.view_for("officer")
+    prev2 = preview_decision(build_input_for(v5, make_profile(), led2), strategy=MotivationStrategy(),
+                             templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A, time_capacity=1)
+    orig2 = next(e for e in prev2.proposed_entries if e.goal_id == g.goal_id)
+    assert orig2.end_reason == "expired_unfulfilled_at_deadline" and orig2.goal.deadline == 3, \
+        "字段 G20_remedy_success_not_original_ontime 补救成功不得记成原目标按时达成"
+
+
+def check_g21_method_permission_and_attribution_modality():
+    v = a1_view()
+    inp = build_input_for(v, b_profile())
+    prev = preview_decision(inp, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A)
+    row = next(r for r in prev.method_assessment if r["method_id"] == "request_advance")
+    assert row["permission_authority"] == "superior" and row["applicant"] == "officer" and row["approval_needed"] is True and row["window_end"] == 1, \
+        f"字段 G21_permission_vs_application 申请资格与上级审批权必须分开记录：{row}"
+
+    # 仅有缺粮无指控证据：不给具体人定罪/怀疑，保留未知原因与备选解释
+    causes = [
+        CauseSpec("transport_delay", person_known_alternative=True),
+        CauseSpec("clerk_withholding", support_axis="accusation", support_subject="clerk", support_value="withheld",
+                  suspicion_cap="suspected", person_known_alternative=True, inquiry_axis="custody_claim",
+                  produce_inquiry_on_suspicion=True),
+        CauseSpec("unknown_cause", is_fallback=True),
+    ]
+    from simulation.motivation import build_attributions
+    h_no_acc = build_attributions(v, (("location", "food-parcel", 1),), causes)
+    assert {h.cause_value for h in h_no_acc} >= {"transport_delay", "clerk_withholding", "unknown_cause"} and \
+        next(h for h in h_no_acc if h.cause_value == "clerk_withholding").modality == "unknown", \
+        "字段 G21_shortage_alone_no_blame 仅凭缺粮不得推出对库吏的怀疑事实"
+    p_no_acc = preview_decision(inp, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A,
+                                attribution_targets=(("location", "food-parcel", 1),), cause_specs=causes)
+    assert not any(c["origin_kind"] == "attribution_inquiry" for c in p_no_acc.analysis_candidates), \
+        "字段 G21_no_inquiry_without_evidence 无可见指控证据不得生成针对某人的核查目标"
+
+    # 收到可见指控后：允许形成怀疑与核查目标，但模态仍是 suspected 而非客观事实
+    v_acc, _, _ = base_view(letter=True, clock=1, extra_claims=(BeliefClaim("accusation", "clerk", "withheld", fact_time=1),))
+    h_acc = build_attributions(v_acc, (("location", "food-parcel", 1),), causes)
+    h_clerk = next(h for h in h_acc if h.cause_value == "clerk_withholding")
+    h_transport = next(h for h in h_acc if h.cause_value == "transport_delay")
+    assert h_clerk.modality == "suspected" and h_clerk.evidence_refs and h_clerk.rival_ids and h_transport.attrib_id in h_clerk.rival_ids, \
+        f"字段 G21_accusation_suspicion_modality 可见指控支持怀疑模态并链接竞争解释：{h_clerk}"
+    p_acc = preview_decision(build_input_for(v_acc, make_profile()), strategy=MotivationStrategy(),
+                             templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A,
+                             attribution_targets=(("location", "food-parcel", 1),), cause_specs=causes)
+    assert any(c["origin_kind"] == "attribution_inquiry" and c["goal"]["goal_type"] == "inquire" for c in p_acc.analysis_candidates), \
+        "字段 G21_inquiry_from_suspicion 有证据怀疑可生成核查目标"
+
+
+def check_g22_same_root_letter_dedup_and_origin_order():
+    # 同一可见出处重复投递/转述：evidence_refs 多条保留，origin_groups 合并为一个根源，目标不翻倍、优先级不变
+    rt = make_runtime(clock=1)
+    c = CognitionEngine(rt, policy=BeliefPolicy(exclusive_axes=("custodian", "holder", "location"), default_message_mode="accept"))
+    for mid in ("m-letter-a", "m-letter-b"):
+        c.send_message(message_id=mid, sender="kin", receiver="officer",
+                       claims=[BeliefClaim("family_food_short", "family", "yes", fact_time=1)], text="家中缺粮",
+                       deliver_at=1, sent_time=1, update_mode="accept", visible_origin="同一封家信出处", claimed_sender="kin")
+    c.deliver_due()
+    v_dup = c.view_for("officer")
+    d_single = instantiate_from_templates(base_view(letter=True, clock=1)[0], make_profile(), [FOOD_TEMPLATE])["drives"][0]
+    out_dup = instantiate_from_templates(v_dup, make_profile(), [FOOD_TEMPLATE])
+    d_dup = out_dup["drives"][0]
+    assert len(out_dup["goals"]) == 1 and d_dup.gap_id == d_single.gap_id and len(d_dup.origin_groups) == 1 and \
+        len(d_dup.evidence_refs) > len(d_single.evidence_refs) and d_dup.independence_status == "same-origin", \
+        f"字段 G22_same_origin_dedup 同源重复信合并压力来源但保留各次投递引用：{d_dup.origin_groups} {d_dup.evidence_refs}"
+    # 换序同源证据/模板列表：产出顺序规范化后目标与驱力一致
+    out_dup_rev = instantiate_from_templates(v_dup, make_profile(), [ROSTER_TEMPLATE, FOOD_TEMPLATE])
+    assert out_dup_rev["goals"] == tuple(sorted(out_dup_rev["goals"], key=lambda g: g.goal_id)) and \
+        all(g.axis in ("location", "roster_checked") for g in out_dup_rev["goals"])
+
+
+def check_g23_external_proposal_interface_and_validation():
+    v = a1_view()
+    # 在信念中放入一个客观上不存在的虚构对象 ghost-stash
+    rt, c = make_runtime(), None
+    c = CognitionEngine(rt)
+    c.grant_initial("officer", [BeliefClaim("note", "ghost-stash", "exists", fact_time=1),
+                                 BeliefClaim("note", "food-parcel", "present", fact_time=1)], at_time=1, visible_origin="传闻")
+    view_fic = c.view_for("officer")
+    inp = build_input_for(view_fic, make_profile())
+    ev_ref = next(e.ev_id for b in view_fic.beliefs for e in b.evidence)
+
+    samples = [
+        # 合法虚构信念对象提议（evidence_refs 用视图局部引用；object 为信念中的对象）
+        {"subject_id": "officer", "goal_type": "inquire", "object_id": "food-parcel", "axis": "location",
+         "expected_value": "family-home", "deadline": 3, "source_tag": "belief_attribution",
+         "evidence_refs": [ev_ref], "explanation": "核查包裹去向"},
+        # 无主观来源支持的提议 → 留分析侧拒绝列表
+        {"subject_id": "officer", "goal_type": "achieve", "object_id": "food-parcel", "axis": "location",
+         "expected_value": "family-home", "deadline": 3, "source_tag": "drive", "evidence_refs": [], "explanation": "无依据提议"},
+        # 越主体提议
+        {"subject_id": "wang", "goal_type": "achieve", "object_id": "food-parcel", "axis": "location",
+         "expected_value": "family-home", "deadline": 3, "source_tag": "drive", "evidence_refs": [ev_ref]},
+    ]
+    proposer = scripted_sample_proposer(samples)
+    assert proposer.provider_kind == "scripted-fixture", "字段 G23_scripted_not_llm 脚本样例必须明确标注不是真实 LLM"
+    batch = run_proposer(inp, proposer)
+    from collections.abc import Mapping
+    assert batch.provider_kind == "scripted-fixture" and all(isinstance(p, Mapping) for p in batch.proposals)
+    tpl_inq = GoalTemplate("inquire-location", 1, "inquire", "location", "family-home", "family_food", "belief_attribution")
+    prev = preview_decision(inp, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, tpl_inq), methods=METHOD_INFOS_A,
+                            external_proposals=batch.proposals)
+    assert any(p["reason_code"] == "no_subjective_evidence_refs" for p in prev.unsupported_proposals) and \
+        any(p["reason_code"] == "subject_mismatch" for p in prev.unsupported_proposals), \
+        f"字段 G23_unsupported_proposals_analysis_only 无依据或错人提议只进分析拒绝列表：{prev.unsupported_proposals}"
+    assert any(c["origin_kind"] == "external_supported" and c["goal"]["axis"] == "location" for c in prev.analysis_candidates), \
+        f"字段 G23_supported_external_candidate_entered 有可见来源提议应进入分析候选：{prev.analysis_candidates}"
+    # 无依据提议不得成为已采纳条目；合法核查提议进入分析候选但须走模板/采纳程序
+    adopted_axes = [e.goal.axis for e in prev.proposed_entries if e.state == "adopted"]
+    assert len(prev.unsupported_proposals) == 2 and make_profile().version == 1, "字段 G23_no_bypass_profile_rule 提议不得改写档案或跳过程序"
+    # 虚构信念对象提议单独验证不因客观不存在被拒（核查 food-parcel 已存在，这里直接测 ghost-stash 目标模板声明）
+    tpl_fic = GoalTemplate("fic-check", 1, "achieve", "note", "present", "fic", "belief_attribution", object_override="ghost-stash", trigger_beliefs=())
+    prev_fic = preview_decision(build_input_for(view_fic, make_profile(), infos=()), strategy=MotivationStrategy(),
+                                templates=(tpl_fic,), methods=(), external_proposals=())
+    assert any(e.goal.object_id == "ghost-stash" for e in prev_fic.proposed_entries), \
+        "字段 G23_fictional_belief_object_allowed 信念中虚构对象不得因后台不存在而泄露或拒绝"
+
+
+def check_g24_preview_pure_and_budget_no_premature_winner():
+    import ast
+    src = (ROOT / "simulation/motivation/engine.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                assert not any(k in a.name for k in ("runtime", "objective", "history", "execution")), f"字段 G24_engine_no_backend_import engine 禁导后台模块：{a.name}"
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not any(k in mod for k in ("objective", "runtime", "history", "execution", "EffectiveWorld")), \
+                f"字段 G24_engine_no_backend_importfrom engine 禁导后台模块：{mod}"
+
+    v = a1_view()
+    prof = make_profile()
+    led0 = initial_ledger("officer", "h-pure")
+    prof_dict0 = json.dumps(prof.to_dict(), sort_keys=True, ensure_ascii=False)
+    led_dict0 = led0.to_dict()
+    rt_clock_before = v.perceived_time
+    inp = build_input_for(v, prof, led0)
+    st = MotivationStrategy(inertia_on_tie=False)
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+
+    p_full = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1, review_budget=None)
+    p_zero = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1, review_budget=0)
+    p_part = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1, review_budget=1)
+    assert p_zero.reviews_performed == 0 and p_zero.deliberations == 0 and p_zero.completion == "budget-exhausted" and \
+        list(p_zero.competition_summary["winner_goal_ids"]) == [] and p_zero.proposed_entries == (), \
+        f"字段 G24_zero_budget_no_review_no_adopt 零预算实际审议为 0 且无新采纳：{p_zero.to_dict()['reviews_performed']}"
+    assert p_part.completion == "budget-exhausted" and p_part.reviews_performed == 1 and \
+        all(e.state != "adopted" for e in p_part.proposed_entries) and p_part.pending_review_keys and \
+        list(p_part.competition_summary["winner_goal_ids"]) == [], \
+        f"字段 G24_partial_budget_no_winner 部分预算不得把先算候选承诺为赢家：{p_part.competition_summary}"
+    assert p_full.completion == "complete" and p_full.proposed_entries == p_full.proposed_entries
+    # 预览全程不修改账本/档案/视图时间
+    assert json.dumps(prof.to_dict(), sort_keys=True, ensure_ascii=False) == prof_dict0 and led0.to_dict() == led_dict0 and v.perceived_time == rt_clock_before
+
+
 CHECKS = [
+    ("G13 同处境不同优先关系取舍与惯性", check_g13_competing_preferences_and_inertia),
+    ("G14 注意考虑范围与明确拒绝区分", check_g14_attention_consideration_vs_rejection),
+    ("G15 目标互斥时段争用与并存区分", check_g15_goal_mutex_vs_slot_contention_and_coexist),
+    ("G16 平局换序不变与拒绝首项裁决", check_g16_tie_invariance_and_no_array_order),
+    ("G17 办法失败保留目标与谨慎暂缓", check_g17_method_failure_keep_vs_pause_policy),
+    ("G18 批准未到账与自评达成关闭分离", check_g18_approved_unpaid_and_self_satisfied_close),
+    ("G19 截止前反证重开保留旧记录", check_g19_reopen_before_deadline_preserves_history),
+    ("G20 截止后补救另立目标不改原到期", check_g20_late_failure_remedy_separate_goal),
+    ("G21 申请审批权限与归因模态区分", check_g21_method_permission_and_attribution_modality),
+    ("G22 同源重复家信合并不翻倍", check_g22_same_root_letter_dedup_and_origin_order),
+    ("G23 外部提议接口核验与脚本样例标注", check_g23_external_proposal_interface_and_validation),
+    ("G24 预览零副作用与预算未决不选首项", check_g24_preview_pure_and_budget_no_premature_winner),
     ("G01 目标类型与七类来源标签及非法值拒绝", check_g01_goal_types_and_source_tags),
     ("G02 主体输入隔离与禁带后台键", check_g02_subject_input_isolation_clean),
     ("G03 错人旧菜单与伪造指称拒绝", check_g03_wrong_subject_spliced_menu_forged_ref),

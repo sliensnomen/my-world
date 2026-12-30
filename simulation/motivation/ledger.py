@@ -21,6 +21,7 @@ def _entry_from_dict(d: dict) -> GoalEntry:
         source_tags=tuple(g["source_tags"]), sources=tuple(g["sources"]),
         template_id=g["template_id"], template_version=g["template_version"],
         wording=g["wording"], priority_tag=g["priority_tag"], method_ids=tuple(g["method_ids"]),
+        remedy_of_goal_id=g.get("remedy_of_goal_id"),
     )
     c = d["commitment"]
     comm = None
@@ -153,6 +154,9 @@ class GoalLedger:
             )
         except (KeyError, TypeError, ValueError) as e:
             raise MotivationLedgerError(f"ledger 文档字段非法：{e}") from e
+
+
+entry_from_dict = _entry_from_dict
 
 
 def initial_ledger(subject_id: str, history_ref: str) -> GoalLedger:
