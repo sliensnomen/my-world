@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from simulation import Status
+
 from .errors import SubjectInputError
 from .proposal import describe_visible_ref
 from .templates import resolve_ref_token
@@ -177,18 +179,35 @@ def validate_feedback_events(view, fb_list, *, vis_refs, rules_by_kind, entry_fo
                 p[0] == goal_e.goal.axis and p[1] == goal_e.goal.object_id and _time_ok(p[4], view.perceived_time)
                 for p in match_props))
         elif rule.match_trigger_belief_proposition and goal_e is not None:
-            allowed_pairs = {(goal_e.goal.axis, goal_e.goal.object_id)}
+            # late_failure_notice：同时核对极性（否定命题不当失败）、取值（触发缺粮值或目标非达成值）、
+            # 事实时间不早于目标截止时点、不晚于本人感知时间，且该事实时点上当前信念仍支持该命题为 True（旧信被更正不算）。
+            trigger_vals = {}
             for t in templates:
                 if t.axis != goal_e.goal.axis or not t.trigger_beliefs:
                     continue
                 if goal_e.goal.template_id and t.template_id != goal_e.goal.template_id:
                     continue
                 resp = profile.responsibility(t.required_responsibility_tag) if t.required_responsibility_tag else None
-                for t_ax, subj_tok, _val in t.trigger_beliefs:
+                for t_ax, subj_tok, t_val in t.trigger_beliefs:
                     subj = resolve_ref_token(subj_tok, subject_id=view.subject_id, resp=resp)
                     if subj:
-                        allowed_pairs.add((t_ax, subj))
-            claim_ok = any((p[0], p[1]) in allowed_pairs and _time_ok(p[4], view.perceived_time) for p in match_props)
+                        trigger_vals.setdefault((t_ax, subj), set()).add(t_val)
+            dl = goal_e.goal.deadline
+            for p in match_props:
+                ax, subj, val, neg, ft = p
+                if neg or ft is None or not _time_ok(ft, view.perceived_time):
+                    continue
+                if dl is not None and ft < dl:
+                    continue
+                pair_ok = False
+                if (ax, subj) in trigger_vals and val in trigger_vals[(ax, subj)]:
+                    pair_ok = (view.belief_status(ax, subj, val, fact_time=ft) is Status.TRUE)
+                elif ax == goal_e.goal.axis and subj == goal_e.goal.object_id and val != goal_e.goal.expected_value and ax in view.exclusive_axes:
+                    pair_ok = (view.belief_status(ax, subj, val, fact_time=ft) is Status.TRUE and
+                               view.belief_status(goal_e.goal.axis, goal_e.goal.object_id, goal_e.goal.expected_value, fact_time=ft) is Status.FALSE)
+                if pair_ok:
+                    claim_ok = True
+                    break
         elif rule.allowed_claim_axes:
             claim_ok = any(
                 (not p[3]) and  # 结构化命题极性必须为肯定断言；negate=True（“未被拒绝”）不得当拒绝

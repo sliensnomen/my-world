@@ -272,14 +272,14 @@ def restore_ledgers_for_branch(manager, pair: PairedCheckpoint, branch, *, subje
     missing = [s for s in wanted if s not in base]
     if missing:
         raise CheckpointPairError(f"配套记录缺少主体 {missing} 的目标账本：目标历史不可恢复，不能默认没有承诺")
+    # 无论是子支分叉恢复，还是同支冻结/归档 resume（PR05 会换新运行时实例）或直接恢复：
+    # 经完整配套核验的恢复都绑定到目标分支当前运行时实例，并显式保留恢复来源字段。
     out = {}
     for s in wanted:
         led = base[s]
-        if same_branch:
-            out[s] = led
-        else:
-            out[s] = replace(led, history_ref=branch_id, parent_ledger_digest=led.content_digest(),
-                             branch_runtime_id=str(branch.runtime.runtime_id),
-                             restored_from_checkpoint_id=pair.world_checkpoint_id,
-                             restored_pair_digest=pair.pair_digest, restored_world_state_digest=target_ws)
+        out[s] = replace(led, history_ref=branch_id,
+                         parent_ledger_digest=(led.parent_ledger_digest if same_branch else led.content_digest()),
+                         branch_runtime_id=str(branch.runtime.runtime_id),
+                         restored_from_checkpoint_id=pair.world_checkpoint_id,
+                         restored_pair_digest=pair.pair_digest, restored_world_state_digest=target_ws)
     return out

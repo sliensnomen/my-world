@@ -5,12 +5,12 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from simulation.cognition.view import SubjectView, _FORBIDDEN_JSON_KEYS
-from simulation.opportunity import SubjectDecisionInput, build_subject_input
+from simulation.opportunity import ActionRef, SubjectDecisionInput, build_subject_input
 
 from .errors import SubjectInputError
 from .ledger import GoalLedger
 from .model import SubjectProfile
-from .util import digest, freeze_json, thaw_json
+from .util import canon, digest, freeze_json, thaw_json
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,19 @@ class SubjectMotivationInput:
         object.__setattr__(self, "review_progress", tuple(sorted((str(k), str(v)) for k, v in self.review_progress)))
         object.__setattr__(self, "review_cache", tuple(sorted(
             (freeze_json(dict(item)) for item in self.review_cache), key=lambda d: d["goal_id"])))
+        # R16 菜单每个 ActionRef 的 key 必须与内容字段重算一致，拒绝把申请内容配成核验名册的键
+        for item in thaw_json(self.menu_payload).get("menu", ()):
+            act_d = item.get("action") if isinstance(item, dict) else None
+            if not isinstance(act_d, dict):
+                raise SubjectInputError("PR07 菜单项缺少 action 字典")
+            try:
+                ar = ActionRef.from_dict(act_d)
+            except Exception as e:
+                raise SubjectInputError(f"菜单项 action 不是合法 PR07 ActionRef：{e}") from e
+            if ar.actor != self.subject_id or ar.key() != act_d.get("key") or canon(ar.to_dict()) != canon(act_d):
+                raise SubjectInputError(
+                    f"菜单项行动身份与内容不一致：key={act_d.get('key')!r}，按内容重算 key={ar.key()!r}，"
+                    f"action_type={ar.action_type!r}，拒绝身份错配")
 
     def subject_view(self) -> SubjectView:
         return SubjectView.from_dict(thaw_json(self.view_payload))

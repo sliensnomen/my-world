@@ -166,7 +166,9 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
         material_change = (new_pending != tuple(ledger.pending_review_keys) or
                            new_review_progress != tuple(ledger.review_progress) or
                            new_review_ctx != ledger.review_context_digest or
-                           canon(new_review_cache) != canon(ledger.review_cache))
+                           canon(new_review_cache) != canon(ledger.review_cache) or
+                           preview.proposed_entries != ledger.entries or
+                           bool(preview.proposed_revisions))
     else:
         new_pending = ()
         material_change = (
@@ -179,7 +181,7 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
             bool(preview.proposed_revisions) or new_pending != tuple(ledger.pending_review_keys)
         )
 
-    new_revs = _finalize_revisions(ledger, preview) if preview.completion == "complete" else ()
+    new_revs = _finalize_revisions(ledger, preview) if (preview.completion == "complete" or preview.proposed_revisions) else ()
     if not material_change:
         new_ledger = ledger
         changed = False
@@ -188,7 +190,7 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
         new_ledger = GoalLedger(
             subject_id=ledger.subject_id, history_ref=ledger.history_ref,
             ledger_version=ledger.ledger_version + 1,
-            entries=tuple(preview.proposed_entries) if preview.completion == "complete" else ledger.entries,
+            entries=tuple(preview.proposed_entries),
             drives=tuple(preview.drives) if preview.completion == "complete" else ledger.drives,
             attributions=tuple(preview.attributions) if preview.completion == "complete" else ledger.attributions,
             revisions=tuple(ledger.revisions) + new_revs,

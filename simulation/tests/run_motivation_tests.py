@@ -1031,7 +1031,7 @@ def check_g29_paired_checkpoint_integrity_and_missing_subject():
     # 缺少某主体配套账本：恢复该主体时明确报错而不是默认空承诺
     pair_only_o = save_paired_checkpoint(mgr, br, [led_o], reason="仅一人的配套")
     restored = restore_ledgers_for_branch(mgr, pair_only_o, br, subjects=("officer",))
-    assert restored["officer"].content_digest() == led_o.content_digest()
+    assert restored["officer"].entries == led_o.entries and restored["officer"].ledger_version == led_o.ledger_version
     expect_raises(CheckpointPairError,
                   lambda: restore_ledgers_for_branch(mgr, pair_only_o, br, subjects=("officer", "wang")),
                   "G29_missing_subject_no_default_empty")
@@ -4192,6 +4192,237 @@ def check_g92_r12_incremental_resume_real_criteria_call_savings():
         "字段 G92_cached_resume_business_equal 缓存续跑最终完整业务条目与满预算一致"
 
 
+def _r3_run_on(b, led, data=None, feedback=(), review_budget=None, strategy=None):
+    prof = make_profile()
+    st = strategy or MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    ms = METHOD_INFOS_A
+    inp = data if data is not None else build_input_for(b.cognition.view_for("officer"), prof, led, infos=ms)
+    prev = preview_decision(inp, strategy=st, templates=ts, methods=ms, time_capacity=1, feedback=feedback,
+                            review_budget=review_budget, trigger_kind="explicit_review")
+    out = apply_decision(b, inp, prev, led, profile=prof, strategy=st, templates=ts, methods=ms)
+    return prev, out, inp
+
+
+def _r3_deliver(b, name, place, ft, tick, mode):
+    b.send_message(message_id=name, sender="kin", receiver="officer",
+                   claims=[BeliefClaim("location", "food-parcel", place, fact_time=ft)],
+                   deliver_at=tick, sent_time=1, update_mode=mode)
+    b.advance_clock(tick)
+    b.deliver_due()
+    return b.cognition.view_for("officer").messages[-1].msg_id
+
+
+def check_g93_r13_freeze_archive_resume_verified_restore_can_apply():
+    for mode in ("direct", "fork", "freeze", "archive"):
+        m, b, l = _start_initial_adopted()
+        pair = save_paired_checkpoint(m, b, [l], reason=f"R13 {mode}")
+        if mode == "fork":
+            b = m.fork(b.history_id, at_checkpoint_id=pair.world_checkpoint_id, history_id=f"child-{mode}")
+        elif mode != "direct":
+            getattr(m, mode)(b.history_id)
+            m.resume(b.history_id)
+        restored = restore_ledgers_for_branch(m, pair, b)["officer"]
+        assert restored.entries == l.entries and restored.ledger_version == l.ledger_version and \
+            restored.branch_runtime_id == str(b.runtime.runtime_id) and restored.restored_from_checkpoint_id, \
+            f"字段 G93_restored_bound_to_current_runtime_{mode} 核验恢复须绑定当前运行时并保留恢复来源：{mode}"
+        _close_parcel_at_home(b, msg_id=f"home-{mode}")
+        prev, out, _ = _r3_run_on(b, restored)
+        fe = next(e for e in out.ledger.entries if e.goal.axis == "location")
+        assert fe.end_reason == "self_satisfied", f"字段 G93_apply_after_restore_{mode} {mode} 恢复后处理收据应成功：{fe.state} {fe.end_reason}"
+        save_paired_checkpoint(m, b, [out.ledger], reason=f"R13 {mode} 再保存")
+
+
+def _start_initial_adopted(prefix=None):
+    m, b = make_history_branch(prefix) if prefix else make_history_branch(letter=True)
+    prof = make_profile()
+    l0 = initial_ledger("officer", str(b.history_id))
+    inp = build_input_for(b.cognition.view_for("officer"), prof, l0)
+    prev = preview_decision(inp, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                            methods=METHOD_INFOS_A, time_capacity=1, trigger_kind="explicit_review")
+    out = apply_decision(b, inp, prev, l0, profile=prof, strategy=MotivationStrategy(),
+                         templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A)
+    assert out.ledger.entries and any(e.state == "adopted" for e in out.ledger.entries)
+    return m, b, out.ledger
+
+
+def _r3_revised_tuple(split=False, actual=5, learned=5, correction_ft=2, correction_lt=4):
+    _, b, l, gid = _start_food_closed_t2_helper("h-r3-rev")
+    ref = _r3_deliver(b, "correction", "office", correction_ft, correction_lt, "correct")
+    fb = (FeedbackEvent(kind="correction_evidence", source_ref=ref, goal_id=gid),)
+    if split:
+        _, out, _ = _r3_run_on(b, l, feedback=fb)
+        l = out.ledger
+        fb = ()
+    _r3_deliver(b, "actual", "family-home", actual, learned, "accept")
+    v = b.cognition.view_for("officer")
+    expected_t2 = Status.FALSE if correction_ft == 2 else Status.TRUE
+    assert v.belief_status("location", "food-parcel", "family-home", fact_time=2) is expected_t2 and \
+        v.belief_status("location", "food-parcel", "family-home") is Status.TRUE
+    _, out, _ = _r3_run_on(b, l, feedback=fb)
+    e = next(x for x in out.ledger.entries if x.goal_id == gid)
+    return (e.state, e.end_reason, e.subjective_satisfied.value, e.progress_status.value, e.satisfied_fact_time)
+
+
+def _start_food_closed_t2_helper(prefix):
+    mgr, br, prof, closed_led, gid = _r2_closed_food_at_t2(prefix)
+    return mgr, br, closed_led, gid
+
+
+def check_g94_r14_same_evidence_history_same_completion_regardless_reviews():
+    merged = _r3_revised_tuple(split=False)
+    split_once = _r3_revised_tuple(split=True)
+    assert merged == ("closed", "satisfied_after_deadline_late", "False", "True", 5) and split_once == merged, \
+        f"字段 G94_review_frequency_invariance 一次性审议与分次审议完成事实须一致：merged={merged} split={split_once}"
+    # 再对比三轮审议（T4 反证、额外无反证重审、T5 到货）与合并审议五元组一致
+    _, b, l, gid = _start_food_closed_t2_helper("h-r3-three-step")
+    ref = _r3_deliver(b, "corr-a", "office", 2, 4, "correct")
+    fb = (FeedbackEvent(kind="correction_evidence", source_ref=ref, goal_id=gid),)
+    _, o1, _ = _r3_run_on(b, l, feedback=fb)
+    l = o1.ledger
+    _, o2, _ = _r3_run_on(b, l)  # T4 无新反馈额外重审一次
+    l = o2.ledger
+    _r3_deliver(b, "act-a", "family-home", 5, 5, "accept")
+    _, o3, _ = _r3_run_on(b, l)
+    e3 = next(e for e in o3.ledger.entries if e.goal_id == gid)
+    t3 = (e3.state, e3.end_reason, e3.subjective_satisfied.value, e3.progress_status.value, e3.satisfied_fact_time)
+    assert t3 == merged, f"字段 G94_three_reviews_same_fact 三次审议完成事实仍须与一次审议一致：{t3} vs {merged}"
+
+    # 7 种审议频率与预算批次日程（含零预算中途簿记与部分预算中途簿记）对三类场景均只产出一个业务结论
+    schedules = ([], [(None, True)], [(None, False), (None, True)], [(0, True)], [(1, True)], [(1, True), (1, False)], [(2, True)])
+    for label, kw, expected in (
+            ("arrival-late", {}, ("closed", "satisfied_after_deadline_late", "False", "True", 5)),
+            ("t3-arrive-t5-learn", {"actual": 3}, ("closed", "self_satisfied", "True", "True", 3)),
+            ("old-ft1-not-overturn-t2", {"correction_ft": 1}, ("closed", "self_satisfied", "True", "True", 2))):
+        seen_results = set()
+        for s_idx, sched in enumerate(schedules):
+            _, sb, sl, sgid = _start_food_closed_t2_helper(f"h-r3-matrix-{label}-{s_idx}")
+            ref_s = _r3_deliver(sb, "corr-s", "office", kw.get("correction_ft", 2), kw.get("correction_lt", 4), "correct")
+            for rb_s, use_fb_s in sched:
+                fbs_s = (FeedbackEvent(kind="correction_evidence", source_ref=ref_s, goal_id=sgid),) if use_fb_s else ()
+                _, os_s, _ = _r3_run_on(sb, sl, feedback=fbs_s, review_budget=rb_s)
+                sl = os_s.ledger
+            _r3_deliver(sb, "act-s", "family-home", kw.get("actual", 5), kw.get("learned", 5), "accept")
+            _, os_f, _ = _r3_run_on(sb, sl)
+            es_f = next(e for e in os_f.ledger.entries if e.goal_id == sgid)
+            seen_results.add((es_f.state, es_f.end_reason, es_f.subjective_satisfied.value, es_f.progress_status.value, es_f.satisfied_fact_time))
+        assert seen_results == {expected}, f"字段 G94_multi_schedule_matrix_invariant 7 种审议/预算日程须收敛同一业务结论 {label}：{seen_results}"
+
+
+def check_g95_r14_three_timely_and_unrelated_old_correction_cases():
+    cases = [
+        (dict(actual=3, learned=5, correction_ft=2, correction_lt=4), 3, "T3到T5知"),
+        (dict(actual=3, learned=3, correction_lt=3), 3, "截止日更正并到货"),
+        (dict(correction_ft=1), 2, "T1位置更正不推翻T2"),
+    ]
+    for kw, ft, label in cases:
+        r = _r3_revised_tuple(**kw)
+        assert r[0] == "closed" and r[1] != "satisfied_after_deadline_late" and r[2:] == ("True", "True", ft), \
+            f"字段 G95_timely_case_{label} {label} 应为按时完成且满足时点 {ft}：{r}"
+
+
+def check_g96_r15_late_failure_requires_polarity_value_time_and_current_truth():
+    for kind in ("positive", "negated", "old", "before_deadline_ft"):
+        _, b, l = _start_initial_adopted("h-g96-" + kind)
+        if kind == "old":
+            claim = BeliefClaim("weather", "office", "rain", fact_time=4)
+        elif kind == "before_deadline_ft":
+            claim = BeliefClaim("family_food_short", "family", "yes", fact_time=1)
+        else:
+            claim = BeliefClaim("family_food_short", "family", "yes", fact_time=3, negate=(kind == "negated"))
+        b.send_message(message_id="late-" + kind, sender="kin", receiver="officer", claims=[claim],
+                       deliver_at=4, sent_time=1, update_mode="accept")
+        b.advance_clock(4)
+        b.deliver_due()
+        v = b.cognition.view_for("officer")
+        if kind == "old":
+            ref = next(e.ev_id for g in v.beliefs if g.axis == "family_food_short" for e in g.evidence if e.fact_time == 1)
+        else:
+            ref = v.messages[-1].msg_id
+        fb = FeedbackEvent("late_failure_notice", source_ref=ref, goal_id=next(e.goal_id for e in l.entries if e.goal.axis == "location"))
+        if kind == "positive":
+            _, out, _ = _r3_run_on(b, l, feedback=(fb,))
+            after = next(e for e in out.ledger.entries if e.goal_id == fb.goal_id)
+            assert after.end_reason == "expired_unfulfilled_at_deadline", \
+                f"字段 G96_positive_late_failure_ok 截止 T3 缺粮正对照允许判到期失败：{after.end_reason}"
+        else:
+            try:
+                _, out, _ = _r3_run_on(b, l, feedback=(fb,))
+            except SubjectInputError:
+                continue
+            after = next(e for e in out.ledger.entries if e.goal_id == fb.goal_id)
+            raise AssertionError(f"字段 G96_{kind}_must_not_expire 情形 {kind} 不得判到期失败，实际 {after.end_reason}")
+
+
+def check_g97_r16_menu_action_key_and_content_cannot_mismatch():
+    from simulation.opportunity import ActionRef
+    _, b, _ = _start_initial_adopted()
+    # 用空账本在干净分支构造菜单输入，与审计 action_integrity 一致
+    _, blank = make_history_branch("h-r16-blank")
+    led = initial_ledger("officer", str(blank.history_id))
+    data = build_input_for(blank.cognition.view_for("officer"), make_profile(), led)
+    clean_menu = data.to_dict()["menu"]
+    import copy
+
+    # 1. 换 key 为另一动作 key（内容仍是申请预支）→ 构造或预览/应用须抛 MotivationError
+    bad = copy.deepcopy(clean_menu)
+    bmap = {x["action"]["action_type"]: x["action"] for x in bad["menu"]}
+    bmap["request_advance"]["key"] = bmap["check_roster"]["key"]
+    try:
+        preview_decision(replace(data, menu_payload=bad), strategy=MotivationStrategy(),
+                         templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1)
+    except MotivationError:
+        pass
+    else:
+        raise AssertionError("字段 G97_swapped_key_must_reject 错配行动 key 必须被拒绝")
+
+    # 2. 改 params 内容不改 key → 同样拒绝
+    bad2 = copy.deepcopy(clean_menu)
+    amap = {x["action"]["action_type"]: x["action"] for x in bad2["menu"]}
+    amap["request_advance"]["params"] = [["target", "forged-target"]]
+    try:
+        preview_decision(replace(data, menu_payload=bad2), strategy=MotivationStrategy(),
+                         templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1)
+    except MotivationError:
+        pass
+    else:
+        raise AssertionError("字段 G97_tampered_params_old_key_reject 改内容不改 key 必须被拒绝")
+
+    # 3. 正对照：正常输入的 next_step_intention.action_key 与 ActionRef 重算一致
+    inp_ok = build_input_for(blank.cognition.view_for("officer"), make_profile(), led)
+    p_ok = preview_decision(inp_ok, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,),
+                            methods=METHOD_INFOS_A, time_capacity=1)
+    act = p_ok.next_step_intention
+    assert act and act["action_type"] == "request_advance" and \
+        act["action_key"] == ActionRef.from_dict(act["action"]).key() == act["action"]["key"], \
+        f"字段 G97_clean_action_key_consistent 正对照 key 三重一致：{act}"
+
+
+def check_g98_zero_budget_invalidate_basis_without_new_commitment():
+    # 审计第三节预算语义建议：零预算允许撤销失效依据与标待重审，不允许重新作出追求承诺或生成行动意向
+    _, b, l, gid = _start_food_closed_t2_helper("h-g98-zero")
+    ref = _r3_deliver(b, "corr-z", "office", 2, 3, "correct")
+    fb = FeedbackEvent("correction_evidence", source_ref=ref, goal_id=gid)
+    before_s = next(e for e in l.entries if e.goal_id == gid).state
+    assert before_s == "closed"
+    prev, out, _ = _r3_run_on(b, l, feedback=(fb,), review_budget=0)
+    after = next(e for e in out.ledger.entries if e.goal_id == gid)
+    assert prev.reviews_performed == 0 and prev.next_step_intention is None and \
+        prev.completion == "budget-exhausted" and list(prev.competition_summary.get("winner_goal_ids", ())) == [], \
+        f"字段 G98_zero_budget_no_new_pursuit_no_intent 零预算纠错不得选胜者或给行动意向：{prev.completion} {prev.reviews_performed}"
+    assert after.state != "adopted" and after.end_reason != "self_satisfied" and gid in out.ledger.pending_review_keys, \
+        f"字段 G98_basis_invalidated_marked_pending 零预算应撤销失效达成并标待重审而非重新采纳：{after.state} {after.end_reason} pending={out.ledger.pending_review_keys}"
+
+    # 给预算正常重审后收敛到与一次性审议一致的业务结论
+    _, out_b, _ = _r3_run_on(b, out.ledger, feedback=(fb,), review_budget=5)
+    _, out_once, _ = _r3_run_on(b, l, feedback=(fb,), review_budget=5)
+    ea = next(e for e in out_b.ledger.entries if e.goal_id == gid)
+    eo = next(e for e in out_once.ledger.entries if e.goal_id == gid)
+    assert (ea.state, ea.end_reason, ea.subjective_satisfied, ea.satisfied_fact_time) == \
+        (eo.state, eo.end_reason, eo.subjective_satisfied, eo.satisfied_fact_time), \
+        f"字段 G98_after_budget_matches_direct_review 给预算后结论须与一次性重审一致：{ea.to_dict()} vs {eo.to_dict()}"
+
+
 CHECKS = [
     ('G01 目标类型与七类来源标签及非法值拒绝', check_g01_goal_types_and_source_tags),
     ('G02 主体输入隔离与禁带后台键', check_g02_subject_input_isolation_clean),
@@ -4285,6 +4516,12 @@ CHECKS = [
     ('G90 R10 命题极性与自然语言候选边界', check_g90_r10_polarity_and_natural_language_candidate_boundary),
     ('G91 R12 菜单变化后零预算不改选与进度失效', check_g91_r12_menu_change_zero_budget_cannot_switch_decision),
     ('G92 R12 续跑真实判据调用节省可测', check_g92_r12_incremental_resume_real_criteria_call_savings),
+    ('G93 R13 冻结归档恢复后核验绑定可继续提交', check_g93_r13_freeze_archive_resume_verified_restore_can_apply),
+    ('G94 R14 审议频率不影响完成事实判断', check_g94_r14_same_evidence_history_same_completion_regardless_reviews),
+    ('G95 R14 按时迟到知悉与旧时点不推翻边界', check_g95_r14_three_timely_and_unrelated_old_correction_cases),
+    ('G96 R15 迟到失败反馈极性取值时点核验', check_g96_r15_late_failure_requires_polarity_value_time_and_current_truth),
+    ('G97 R16 菜单行动键与内容一致性核验', check_g97_r16_menu_action_key_and_content_cannot_mismatch),
+    ('G98 零预算撤销失效依据与重承诺分离', check_g98_zero_budget_invalidate_basis_without_new_commitment),
 ]
 
 

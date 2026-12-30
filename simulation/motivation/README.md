@@ -58,7 +58,8 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 
 ### 目标、来源、触发与归因
 
-- **方法机会绑定 PR07 菜单（`MethodInfo` 与菜单 `ActionRef`）**：`MethodInfo` 除 `method_id`、`action_type`、`window`、`duration`、`permission_authority` 外，可声明 `stage`（默认 `"current"`）与 `params`（参数名值对，用于指定具体接收者/物品等）。预览时按主体 `actor`、`action_type`、`stage`、窗口内容以及 `params` 在 `SubjectMotivationInput` 已核验的 PR07 菜单项中匹配：恰好匹配一个行动标识 `ActionRef.key()` 才记 `bound=True` 并可进入 `available_method_ids`；菜单为空（未声明该方法）标 `bound=False, reason="method_not_in_pr07_menu"`，多接收者/多物品等导致匹配多个不同 `ActionRef.key()` 而未由 `params` 消歧标 `bound=False, reason="method_action_ambiguous"`，均不把辅助表里的办法塞进可用清单或下一步意向（空菜单允许想解决问题，但不能凭辅助表加已知办法）。已关窗口或办法窗口不匹配时 `timely=False` 同样不可用；主观未知（菜单项 `subjective_status` 非 `True`）不筛掉已知尝试。`next_step_intention` 与 `deferred_action_intention` 附带 `action_key` 和完整 `action` 字典，可直接 `ActionRef.from_dict(...)` 还原并与菜单 key 核对（G76–G78，G39 也用主观意向还原出的 `ActionRef` 直接过 PR07 机会核验得出与后台一致的一允一拒）。
+- **方法机会绑定 PR07 菜单（`MethodInfo` 与菜单 `ActionRef`）**：`MethodInfo` 除 `method_id`、`action_type`、`window`、`duration`、`permission_authority` 外，可声明 `stage`（默认 `"current"`）与 `params`（参数名值对，用于指定具体接收者/物品等）。预览时按主体 `actor`、`action_type`、`stage`、窗口内容以及 `params` 在 `SubjectMotivationInput` 已核验的 PR07 菜单项中匹配：恰好匹配一个行动标识 `ActionRef.key()` 才记 `bound=True` 并可进入 `available_method_ids`；菜单为空（未声明该方法）标 `bound=False, reason="method_not_in_pr07_menu"`，多接收者/多物品等导致匹配多个不同 `ActionRef.key()` 而未由 `params` 消歧标 `bound=False, reason="method_action_ambiguous"`，均不把辅助表里的办法塞进可用清单或下一步意向（空菜单允许想解决问题，但不能凭辅助表加已知办法）。已关窗口或办法窗口不匹配时 `timely=False` 同样不可用；主观未知（菜单项 `subjective_status` 非 `True`）不筛掉已知尝试。菜单内每个 `ActionRef` 的 `key` 都由 `ActionRef.from_dict(act).key()` 按内容字段重算并核对相等且 `actor == subject_id`：在 `SubjectMotivationInput` 构造（含 `dataclasses.replace` 构造路径）和引擎菜单绑定两处核验，凡把预支申请内容的 `key` 换成核验名册的键、或改参数不改键一律抛 `SubjectInputError`，绑定层也不信任未通过重算的 key（G97）。
+  `next_step_intention` 与 `deferred_action_intention` 附带 `action_key` 和完整 `action` 字典，可直接 `ActionRef.from_dict(...)` 还原并与菜单 key 核对（G76–G78，G39 也用主观意向还原出的 `ActionRef` 直接过 PR07 机会核验得出与后台一致的一允一拒）。
 
 - **目标类型 `GOAL_TYPES`（4 类）**：`achieve`（达成）、`maintain`（维持）、`avoid`（避免）、`inquire`（查明）。
 - **来源标签 `SOURCE_TAGS`（7 类）**：`drive`（驱力/需要）、`value_identity`（价值/认同）、`role_institution`（角色/制度职责）、`relation_commitment`（关系/承诺）、`belief_attribution`（信念/归因引发）、`resource_opportunity`（资源/机会）、`social_influence`（社会影响）。
@@ -75,11 +76,13 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 - **反馈 `FeedbackEvent`（7 类）**：`application_submitted`、`approved_unpaid`、`method_rejected`、`window_closed`、`late_failure_notice`、`mind_changed`、`correction_evidence`。除 `kind`、`source_ref`、`goal_id`、`method_id` 外支持显式 `claim`（`(axis, subject, value[, negate])`）与 `origin_kind`（`perception` / `intrinsic` / `intervention`）。
   - **显式可编辑反馈映射**：`DEFAULT_FEEDBACK_MAPPING` 为每种类型给出 `FeedbackRule`（允许的引用证据种类 `allowed_ref_types`、允许命题轴/取值 `allowed_claim_axes`/`allowed_claim_values`、是否核对目标命题/触发命题/办法匹配、允许 `origin_kind` 等）。调用方可传 `feedback_mapping` 按 `kind` 覆盖修改（G81 实测自定义结构化取值白名单默认拒绝、自定义映射放行），映射内容纳入 `preview_context` 与决定绑定，应用重算核验一致。
   - **外部结构化信息（`origin_kind="perception"`）**：`source_ref` 必须在本人当前 `SubjectView` 可见引用中；按 `FeedbackRule` 核对引用证据种类、**命题极性（`negate=True` 的否定命题不得当肯定结果——如“没有被拒绝”绝不会变成“被拒”）**、命题轴与取值、对象、关联申请 `method_id`（须在目标声明办法内，结构化命题的主体须为该 `method_id`）、时间（引用证据 `fact_time` 不得晚于当前感知时间）与目标主体/接收人一致；给了显式 `claim` 时必须与出处实际命题完全一致。不匹配时抛 `SubjectInputError`（G79、G80、G90）。
+  - **迟到失败反馈 `late_failure_notice` 的严格来源核验**：除可见引用外，命题必须同时满足——极性为肯定（`negate=False`，“仍缺粮”的否定命题不算失败证据）、取值匹配模板触发值（或目标轴上确证的非达成值）、**事实时点 `fact_time` 不早于目标截止时点 `deadline`**（T1 旧家信 `fact_time=1` 不能用来证明 T3 到期失败）且不晚于当前感知时间、并且在该 `fact_time` 上当前信念仍认为该命题为 `True`（已被更正撤回的旧信念不作数）。合法正对照 T3 仍缺粮仍可判 `expired_unfulfilled_at_deadline`（G96）。
   - **自然语言反馈的神经符号边界**：无结构化 `claims` 的纯文本消息/观察**永不直接产生正式拒绝、批准、关闭或放弃效果，任何单个关键词都不能直接改目标或扣办法**（“主管说没有拒绝，请等待答复”含“拒”字也不会误判被拒，G90）。这类反馈只作为候选解释放进 `DecisionPreview.unverified_feedback_candidates`（`mode="natural_language_candidate"`）供后续模型或核验器解读，不把关键词匹配当成事实理解。若模板设置了 `allow_text_candidate=False` 则纯文本直接拒收。
   - **主动改意（`mind_changed`）**：默认只允许 `origin_kind="intrinsic"`（`source_ref` 为 `intrinsic:...` 内在决定标识）或 `origin_kind="intervention"`（`source_ref` 为 `intervention:...` 且 `reason_label` 非空的明确外部干预）；拿外部家信 `ev-1` 包装成主动放弃会在输入核验被拒绝（G79、G81）。原有 G18/G37/G46/G48 正对照已改用真实投递的批准未到账/拒信消息，G53 主动改意改用内在来源。
   - 办法受阻（申请被拒/窗口关闭）：`failure_policy="keep_goal"` 保留目标与采纳状态继续追（只把受阻办法移出可用列表）；`"cautious_pause"` 在唯一办法且无未受阻替代办法时暂缓。一次受挫不改变人格或长期责任，也不把拒信等同于放弃口粮目标（G17、M06）。
   - 批准未到账：`approved_unpaid` 只更新办法进度 `method_progress`，自评不因此变 `True`，不关闭目标；本人自评达成关闭（`self_satisfied`）与客观交付分离（G18）。
-  - 达成时点与三判断分离：`achieve` 的按时满足看满足证据的**事实时点 `fact_time`** 是否不晚于截止，首次满足的事实/获知时点记入 `satisfied_fact_time`、`satisfied_learned_time`。先前自认达成关闭（`self_satisfied`）的目标改判时**分开判断①原完成依据是否仍有效（查 `satisfied_fact_time` 事实时点上的信念状态、原满足证据是否被撤回、反证是否针对原时点或更早）、②原期限是否满足、③当前状态是否满足（用 `prior_entry=None` 重算当前窗口的满足事实时点，不继承旧 T2 时点）**，三者不互相覆盖：
+  - **R14 完成事实与审议频率无关原则**：在没有新增人物行动、干预或其他因果差异的前提下，相同证据历史必须产生相同的目标完成事实判断；允许修订日志、审议次数和账本版本不同，但业务完成结论不能随审议批次改变。`evaluate_subjective_goal` 对 `achieve` 按**纯证据**计算：在当前信念满足目标值（`belief_status` 为 `True`）的前提下，取所有「当前仍相信在该 `fact_time` 成立」的事实窗口中最早的 `fact_time` 作为 `satisfied_fact_time`（不继承旧账本里已被推翻的时点，也不看旧 `end_reason`）；`progress_status` 反映当前状态是否满足，`subjective_satisfied`/`met_on_time` 反映按 `goal.deadline` 对照是否按时满足。引擎对 `achieve` 的生命周期分支按同一组纯证据规则统一收敛：当前满足且按时→`closed`/`self_satisfied`（`True`/`True`/满足时点）；当前满足但满足时点晚于截止→`closed`/`satisfied_after_deadline_late`（`False`/`True`/实际迟到满足时点，已是 `expired_unfulfilled_at_deadline` 的原到期记录保留原到期口径）；当前不再满足→只有有效反证才撤销完成型关闭并按截止前后分派。因此 T2 错收据→T4 更正→T5 真到货在「T5 一次审议」「T4、T5 分次审议」以及 7 种不同审议/预算中途日程下都得到同一个业务五元组（`closed, satisfied_after_deadline_late, False, True, 5`）；T3 到货 T5 获知得到 `satisfied_fact_time=3` 且按时 `True/True`；T1 位置更正不推翻仍成立的 T2 满足（保持 `2` 按时）（G94、G95）。
+  - 达成时点与三判断补充（与 R14 纯证据规则配合）：先前自认达成关闭（`self_satisfied`）的目标改判时**分开判断①原完成依据是否仍有效（查 `satisfied_fact_time` 事实时点上的信念状态、原满足证据是否被撤回、反证是否针对原时点或更早）、②原期限是否满足、③当前状态是否满足（用 `prior_entry=None` 重算当前窗口的满足事实时点，不继承旧 T2 时点）**，三者不互相覆盖：
     - 原依据有效且无后来丧失 → 保持原关闭与满足时点不动（无关天气或后续确认不篡改首次达成）；
     - 原依据有效但出现更晚事实时点的状态丧失证据且当前不再满足 → `fulfillment_lost_after_satisfaction`（保留原 `satisfied_fact_time`，曾经按时达成）；
     - 原依据被推翻且截止前 → 重开同一 `goal_id`（`reopen_before_deadline_on_counterevidence`）；
@@ -109,7 +112,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 ### 账本、前缀与配套检查点
 
 - `GoalLedger` 为冻结不可变数据类，`content_digest()` 对规范化内容求摘要；`export_ledger` / `load_ledger` 带 `integrity_digest`（完整性摘要）校验，篡改导出内容会抛 `MotivationLedgerError`（G12）。
-- 账本通过 `history_ref` 绑定分支名，并通过 `branch_runtime_id` 绑定**生产它的分支运行时实例**：经 `apply_decision` 应用时还会盖上 `world_state_digest`（纯内容世界+认知前缀摘要）与 `last_applied_clock_now`（应用时的世界时钟）。正式应用 `apply_decision`、保存配套 `save_paired_checkpoint`、捕获关联凭据 `capture_world_ledger_link` 与事后配对 `pair_existing_checkpoint` 都要求账本非空的 `branch_runtime_id` 与目标分支当前运行时一致——两个管理器下的同名分支运行时 ID 不同，因此同名异源账本无法经新建配套混入（G86）。`rebind_ledger_for_branch` 只是工作副本换名工具：保留原 `branch_runtime_id` 与首次应用时点戳，清除恢复标记，既不赋予“已核验恢复”身份，也不能把未来账本拿到过去子支正式应用（G85）。只有经 `restore_ledgers_for_branch` 核验配套恢复的账本才会合法改绑 `history_ref` 与目标子支的 `branch_runtime_id`。
+- 账本通过 `history_ref` 绑定分支名，并通过 `branch_runtime_id` 绑定**生产它的分支运行时实例**：经 `apply_decision` 应用时还会盖上 `world_state_digest`（纯内容世界+认知前缀摘要）与 `last_applied_clock_now`（应用时的世界时钟）。正式应用 `apply_decision`、保存配套 `save_paired_checkpoint`、捕获关联凭据 `capture_world_ledger_link` 与事后配对 `pair_existing_checkpoint` 都要求账本非空的 `branch_runtime_id` 与目标分支当前运行时一致——两个管理器下的同名分支运行时 ID 不同，因此同名异源账本无法经新建配套混入（G86）。`rebind_ledger_for_branch` 只是工作副本换名工具：保留原 `branch_runtime_id` 与首次应用时点戳，清除恢复标记，既不赋予“已核验恢复”身份，也不能把未来账本拿到过去子支正式应用（G85）。只有经 `restore_ledgers_for_branch` 核验配套恢复的账本才会合法改绑 `history_ref` 与目标分支的 `branch_runtime_id`——**无论是子支分叉恢复，还是同支在冻结 `freeze` / 归档 `archive` 后 `resume`（PR05 会换新运行时实例）或直接同支恢复**，都重新绑定当前 `branch.runtime.runtime_id` 并保留 `restored_from_checkpoint_id`/`restored_pair_digest`/`restored_world_state_digest` 恢复来源字段，使恢复后可以继续正式提交与再次建配套（G93，旧 G29 对账断言改为核对业务 `entries` 与 `ledger_version`）。
 - `PairedCheckpoint`（配套检查点）把真实 PR05 世界检查点与一组主体账本导出配对，包含 `world_state_digest` 并纳入 `pair_digest` 计算。核验规则：
   - `save_paired_checkpoint` 只接受属于同一管理器分支对象且 `history_ref` 等于该分支 ID 的账本，并要求账本的重审/最近应用时钟不晚于当前世界时钟（早检查点拒绝未来账本）；
   - `pair_existing_checkpoint` 事后配对**必须提供当时记录的关联凭据 `RecordedWorldLink`**（由 `capture_world_ledger_link` 在当时世界状态保存检查点并生成）；无凭据、字典伪凭据、账本摘要不符、凭据属于其他世界检查点或不同分支实例一律抛 `CheckpointPairError`；
@@ -167,6 +170,14 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | R10 否定语义与文本关键词 | G90；调整 G17/G37/demo 拒信为正结构化 claim+文本、G80 纯文本断言改为候选解释、G81 自定义映射改测结构化取值白名单 | `negate=True` 结构化命题不生效；含“拒/关闭/未到账”但否定语义的文本不产生正式效果且只进 `unverified_feedback_candidates`；肯定极性正对照正常生效 |
 | R11 干预被记自发 | G88（含双声明正对照与内在对照、篡改 `decision_origin` 拒绝） | `intervention` 反馈在策略开关 False 与 True（双声明）下均贯穿 `record.decision_origin`、`last_decision_origin`、修订 `origin` 与回放；`intrinsic` 保持 `spontaneous` |
 | R12 零预算改选与重复判据调用 | G91、G92 | 菜单变化（视图不变）后零预算不改选且不选首项、旧进度失效；外部 monkeypatch 统计真实 `evaluate_subjective_goal` 调用证明续跑第二轮真实判据调用为 0 且业务结果与满预算一致 |
+
+### 第三轮审计修复覆盖与预算语义拆分（G93–G98）
+
+- **R13 冻结/归档 resume 恢复后续提交**：见上「账本、前缀与配套检查点」中 `restore_ledgers_for_branch` 对同支与子支统一绑定当前运行时并保留恢复来源的规则（G93 四模式 direct/fork/freeze/archive 全部「恢复成功 → 后续处理收据提交成功 → 再保存配套成功」，且 `restored.entries == l.entries`）。
+- **R14 审议频率不变性**：已作为正式架构原则写入上面「达成时点」规则——无新因果差异（行动/干预等）时相同证据历史产生相同完成事实。G94 用 7 种审议/预算中途日程对 3 组场景逐一核对只有 1 个业务五元组结果（审计探针的合并审议与 T4/T5 分次审议反例收敛一致）。
+- **预算语义拆分（审计第三节建议已采纳实现）**：「发现自己以前判断错了（撤销失效的完成依据）」与「决定继续投入资源追求（重新作出承诺）」拆开：
+  - **零预算允许**：接收消息、更新证据信念（经 PR04 正式投递）、对已被有效反证推翻的 `self_satisfied` 条目撤销其有效完成标记（`end_reason="satisfaction_basis_invalidated_pending_review"`）、写入修订 `before`/`after` 并把该目标列入 `pending_review_keys` 等待重审。
+  - **零预算不允许**：重新把目标改回 `adopted` 追求承诺、选出竞争赢家、生成下一步行动意向或记实际竞争审议次数——此时返回 `completion="budget-exhausted"`、`reviews_performed=0`、`next_step_intention=None`、`winner_goal_ids=[]`，目标保持非 `adopted`（G98，官方探针末尾 `INFO 零预算纠错` 实测为 `budget-exhausted 0 closed -> closed`）。待给到审议预算正常重审后，业务结论与一次性审议一致。
 
 ### 四组实验实测摘要（G35–G40）
 
@@ -275,7 +286,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | SM-R2-21 | `apply.py:153` | `if recomputed.to_dict() != preview.to_dict():` → `if False:` | G61 | `G61_drop_all_entries_rejected` | 0→1 |
 | SM-R2-22 | `org.py:143` | `if not granted:` → `if False:` | G31 | `G31_unauthorized_self_approve_blocked` | 0→1 |
 
-结果与还原：22/22 全部按预定标签命中（14/14 针对 R7–R12 新守卫 + 8/8 核心回归守卫）。还原由「临时副本用完即删」保证，仓库内无残留差异；最终干净 HEAD 下套件 G01–G92 共 **92** 项全通过。一点补充观察：SM-R2-12（把 `menu_digest` 换成固定值）在第一小问中未改变零预算结果，因为引擎另有严格的「零预算有候选时不做新承诺」兜底闸口挡住了切换；但同一测试的第二小问（部分已审进度遇到菜单变化须标失效）立即以 `G91_menu_change_invalidates_partial_progress` 抓出了上下文摘要缺菜单的错误——两层守卫各司其职，第一层挡直接零预算切换、第二层抓已审进度污染。
+结果与还原：22/22 全部按预定标签命中（14/14 针对 R7–R12 新守卫 + 8/8 核心回归守卫）。还原由「临时副本用完即删」保证，仓库内无残留差异；最终干净 HEAD 下套件 G01–G98 共 **98** 项全通过。一点补充观察：SM-R2-12（把 `menu_digest` 换成固定值）在第一小问中未改变零预算结果，因为引擎另有严格的「零预算有候选时不做新承诺」兜底闸口挡住了切换；但同一测试的第二小问（部分已审进度遇到菜单变化须标失效）立即以 `G91_menu_change_invalidates_partial_progress` 抓出了上下文摘要缺菜单的错误——两层守卫各司其职，第一层挡直接零预算切换、第二层抓已审进度污染。
 
 ## 现在明确做不到的事
 
@@ -306,6 +317,8 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | 组织提议/审批/撤权/授权核验（`scenario-adapter`） | `org.py` | G31、G32、D3（G38）、G49；源码变异 SM16、SM17 |
 | 世界前缀摘要与账本生产实例血统 | `binding.py`、`ledger.py`（`GoalLedger.branch_runtime_id`）、`apply.py` / `checkpoint.py` 血统核验 | G55–G59、G63、G85–G87 |
 | 可见反馈映射规则与极性/文本候选边界 | `feedback.py`（`FeedbackRule`、`DEFAULT_FEEDBACK_MAPPING`、`validate_feedback_events`）、`engine.py`（`FeedbackEvent`、`unverified_feedback_candidates`） | G79–G81、G90、G24 |
+| 完成事实纯证据判据与审议频率无关收敛 | `criteria.py`（`evaluate_subjective_goal`）、`engine.py`（`achieve` 统一生命周期分支） | G66、G67、G89、G94（7 日程矩阵）、G95 |
+| 菜单 `ActionRef` 键与内容一致性核验 | `input.py`（`SubjectMotivationInput.__post_init__`）、`engine.py`（`_bind_method_to_menu`） | G97、G76–G78、G39 |
 | 外部提议严格绑定与可见引用解析 | `proposal.py`（`validate_external_proposals`、`describe_visible_ref`） | G23、G44、G82–G84 |
 | 多主体账本簿、初始/事件计数分离与按视图变化唤醒 | `book.py`（`MotivationBook`、`woken_subjects_by_view_change`） | G33、G34、D4（G40）、G53 |
 | 实验 A–D 独立参照表与规则 | `simulation/tests/motivation_reference.py`（禁止导入 `simulation.motivation`，G53 AST 核对） | G35–G40、G53 |
