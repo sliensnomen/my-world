@@ -170,6 +170,8 @@ class MethodInfo:
     label: str = ""
     controller: str | None = None
     required_role: str | None = None
+    stage: str = "current"
+    params: tuple = ()
 
     def __post_init__(self):
         _nonempty(self.method_id, "MethodInfo.method_id")
@@ -182,12 +184,23 @@ class MethodInfo:
             raise MotivationError("MethodInfo.duration 必须为正数")
         if self.required_role is not None:
             _nonempty(self.required_role, "MethodInfo.required_role")
+        _nonempty(self.stage, "MethodInfo.stage")
+        ps = []
+        for kv in self.params:
+            if len(kv) != 2:
+                raise MotivationError(f"MethodInfo.params 项必须是 (参数名, 值)：{kv!r}")
+            ps.append((_nonempty(kv[0], "param name"), kv[1]))
+        keys = [k for k, _ in ps]
+        if len(set(keys)) != len(keys):
+            raise MotivationError("MethodInfo.params 参数名不得重复")
+        object.__setattr__(self, "params", tuple(sorted(ps, key=lambda x: x[0])))
 
     def to_dict(self) -> dict:
         return {"method_id": self.method_id, "action_type": self.action_type,
                 "window": self.window.to_dict(), "duration": self.duration,
                 "permission_authority": self.permission_authority, "label": self.label or self.action_type,
-                "controller": self.controller, "required_role": self.required_role}
+                "controller": self.controller, "required_role": self.required_role,
+                "stage": self.stage, "params": [[k, v] for k, v in self.params]}
 
 
 @dataclass(frozen=True)

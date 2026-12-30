@@ -13,6 +13,7 @@ from simulation import Status
 from .attribution import CauseSpec, build_attributions, supported_inquiry_proposals_from_attributions
 from .criteria import evaluate_subjective_goal
 from .errors import MotivationError, SubjectInputError
+from .feedback import FeedbackRule, normalize_feedback_mapping, validate_feedback_events
 from .ledger import entry_from_dict
 from .model import (CommitmentRecord, GoalEntry, GoalSpec, GoalTemplate, MethodInfo,
                     MotivationStrategy, RevisionRecord)
@@ -41,12 +42,21 @@ class FeedbackEvent:
     method_id: str | None = None
     value: str = ""
     reason_label: str = ""
+    claim: tuple | None = None
+    origin_kind: str = "perception"
 
     def __post_init__(self):
         if self.kind not in FEEDBACK_KINDS:
             raise MotivationError(f"未知反馈类型 {self.kind!r}")
         if not isinstance(self.source_ref, str) or not self.source_ref:
             raise MotivationError("FeedbackEvent.source_ref 必须非空（必须能追溯到本人已收到的信息）")
+        if self.origin_kind not in ("perception", "intrinsic", "intervention"):
+            raise MotivationError(f"非法 FeedbackEvent.origin_kind：{self.origin_kind!r}")
+        if self.claim is not None:
+            c = tuple(self.claim)
+            if len(c) not in (3, 4):
+                raise MotivationError("FeedbackEvent.claim 必须是 (axis, subject, value[, negate])")
+            object.__setattr__(self, "claim", c)
 
 
 @dataclass(frozen=True)
@@ -137,16 +147,19 @@ def feedback_to_dict(fb: FeedbackEvent) -> dict:
     return {
         "kind": fb.kind, "source_ref": fb.source_ref, "goal_id": fb.goal_id,
         "method_id": fb.method_id, "value": fb.value, "reason_label": fb.reason_label,
+        "claim": list(fb.claim) if fb.claim is not None else None, "origin_kind": fb.origin_kind,
     }
 
 
 def feedback_from_dict(d: dict) -> FeedbackEvent:
     return FeedbackEvent(kind=d["kind"], source_ref=d["source_ref"], goal_id=d.get("goal_id"),
-                         method_id=d.get("method_id"), value=d.get("value", ""), reason_label=d.get("reason_label", ""))
+                         method_id=d.get("method_id"), value=d.get("value", ""), reason_label=d.get("reason_label", ""),
+                         claim=tuple(d["claim"]) if d.get("claim") is not None else None,
+                         origin_kind=d.get("origin_kind", "perception"))
 
 
 def _build_preview_context(*, feedback, review_budget, time_capacity, external_proposals,
-                           attribution_targets, cause_specs, default_reconsider_after, trigger_kind) -> dict:
+                           attribution_targets, cause_specs, default_reconsider_after, trigger_kind, feedback_mapping=None) -> dict:
     return {
         "feedback": [feedback_to_dict(fb) for fb in feedback],
         "review_budget": review_budget, "time_capacity": time_capacity,
@@ -154,6 +167,7 @@ def _build_preview_context(*, feedback, review_budget, time_capacity, external_p
         "attribution_targets": [list(t) for t in attribution_targets],
         "cause_specs": [asdict(c) for c in cause_specs],
         "default_reconsider_after": default_reconsider_after, "trigger_kind": trigger_kind,
+        "feedback_mapping": [r.public_dict() for r in sorted((feedback_mapping or ()), key=lambda r: r.kind)],
     }
 
 
@@ -168,6 +182,7 @@ def preview_kwargs_from_context(ctx) -> dict:
         "cause_specs": tuple(CauseSpec(**d) for d in c.get("cause_specs", ())),
         "default_reconsider_after": c.get("default_reconsider_after"),
         "trigger_kind": c.get("trigger_kind", "review"),
+        "feedback_mapping": ([FeedbackRule(**d) for d in c["feedback_mapping"]] if c.get("feedback_mapping") else None),
     }
 
 
@@ -181,15 +196,52 @@ def _visible_feedback_refs(view) -> tuple:
     return visible_local_refs(view)
 
 
-def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map, profile, time_capacity=None):
-    """计算一个目标各已知办法的窗口、权限与当前可及时办理状态。"""
+def _bind_method_to_menu(mi: MethodInfo, view, menu_items) -> tuple:
+    """按 PR07 菜单中的 ActionRef（主体、动作类型、参数、阶段与窗口）绑定 MethodInfo；多候选歧义不取第一个。"""
+    matches = []
+    by_key = {}
+    for item in menu_items:
+        act = item.get("action") if isinstance(item, dict) else None
+        if not isinstance(act, dict):
+            continue
+        if act.get("actor") != view.subject_id or act.get("action_type") != mi.action_type:
+            continue
+        if act.get("stage", "current") != mi.stage:
+            continue
+        if dict(act.get("window") or {}) != mi.window.to_dict():
+            continue
+        act_params = dict(tuple(act.get("params") or ()))
+        if any(k not in act_params or act_params[k] != v for k, v in mi.params):
+            continue
+        matches.append(act)
+        by_key[act["key"]] = act
+    if not matches:
+        return False, None, "method_not_in_pr07_menu", []
+    if len(by_key) != 1:
+        return False, None, "method_action_ambiguous", sorted(by_key)
+    only_key = next(iter(by_key))
+    return True, by_key[only_key], "ok", [only_key]
+
+
+def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map, profile, time_capacity=None, method_bindings=None):
+    """计算一个目标各已知办法的菜单绑定、窗口、权限与当前可及时/可办理状态。"""
     rows = []
     viable_ids = []
     for mid in e.goal.method_ids:
         mi = methods_by_id.get(mid)
         if mi is None:
-            rows.append({"goal_id": e.goal_id, "method_id": mid, "declared": False, "timely": False,
-                         "viable": False, "reason": "method-not-declared"})
+            rows.append({"goal_id": e.goal_id, "method_id": mid, "declared": False, "bound": False, "timely": False,
+                         "viable": False, "schedulable_now": False, "reason": "method-not-declared"})
+            continue
+        bound_info = (method_bindings or {}).get(mid)
+        if bound_info is not None and not bound_info[0]:
+            rows.append({
+                "goal_id": e.goal_id, "method_id": mid, "declared": True, "bound": False,
+                "timely": False, "viable": False, "schedulable_now": False, "reason": bound_info[2],
+                "candidate_action_keys": list(bound_info[3]), "action_key": None, "action": None,
+                "window": mi.window.to_dict(), "window_end": mi.window.end, "duration": mi.duration,
+                "method_progress": mp_map.get(mid, "") or "none",
+            })
             continue
         win = mi.window
         open_at_view = bool(win.allows_start(view.perceived_time)) if view.perceived_time is not None else False
@@ -212,7 +264,9 @@ def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map, profile, t
         schedulable_now = bool(timely and dur_ok)
         unsched_reason = ("insufficient_time_capacity_now" if (timely and not dur_ok) else (None if timely else reason))
         rows.append({
-            "goal_id": e.goal_id, "method_id": mid, "declared": True,
+            "goal_id": e.goal_id, "method_id": mid, "declared": True, "bound": True, "bound_reason": "ok",
+            "action_key": bound_info[1]["key"] if (bound_info and bound_info[1]) else None,
+            "action": thaw_json(bound_info[1]) if (bound_info and bound_info[1]) else None,
             "window": win.to_dict(), "window_end": win.end,
             "timely": timely, "viable": timely, "reason": reason,
             "duration": mi.duration, "schedulable_now": schedulable_now, "unschedulable_reason": unsched_reason,
@@ -242,7 +296,7 @@ def _goal_min_duration(e: GoalEntry, methods_by_id) -> float | int:
 def preview_decision(subject_input, *, strategy, templates, methods=(), feedback=(),
                      review_budget=None, time_capacity=None, external_proposals=(),
                      attribution_targets=(), cause_specs=(), default_reconsider_after=None,
-                     trigger_kind="review") -> DecisionPreview:
+                     trigger_kind="review", feedback_mapping=None) -> DecisionPreview:
     """纯预览一次目标重审。只读主体输入与声明规则/策略，不产生任何副作用。
 
     预算说明：`review_budget` 限制本轮进入竞争审议的候选数；`review_budget=0` 或不足覆盖全部候选时，
@@ -270,20 +324,22 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     profile = subject_input.profile
     prior_entries = {e.goal_id: e for e in (entry_from_dict(thaw_json(d)) for d in subject_input.prior_goals)}
     methods_by_id = {m.method_id: m for m in methods}
+    menu_items = list(thaw_json(subject_input.menu_payload).get("menu", ()))
+    method_bindings = {m.method_id: _bind_method_to_menu(m, view, menu_items) for m in methods}
     cfg_digest = config_digest_of(templates, methods)
     strat_digest = strategy_digest_of(strategy)
+    rules_map = normalize_feedback_mapping(feedback_mapping)
     p_ctx = _build_preview_context(
         feedback=feedback, review_budget=review_budget, time_capacity=time_capacity,
         external_proposals=external_proposals, attribution_targets=attribution_targets,
-        cause_specs=cause_specs, default_reconsider_after=default_reconsider_after, trigger_kind=trigger_kind)
+        cause_specs=cause_specs, default_reconsider_after=default_reconsider_after, trigger_kind=trigger_kind,
+        feedback_mapping=tuple(rules_map.values()))
 
     vis_refs = set(_visible_feedback_refs(view))
     fb_list = list(feedback)
     for fb in fb_list:
         if not isinstance(fb, FeedbackEvent):
             raise MotivationError("feedback 元素必须是 FeedbackEvent")
-        if fb.source_ref not in vis_refs:
-            raise SubjectInputError(f"反馈出处 {fb.source_ref!r} 不在本人当前可见引用中，不能把未获知结果当反馈")
 
     inst = instantiate_from_templates(view, profile, templates)
     rule_checks = int(inst["rule_checks"])
@@ -308,7 +364,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         if evaluate_subjective_goal(pe.goal, view)["status"] != pe.subjective_satisfied:
             status_changed = True
         mp_now = dict(pe.method_progress)
-        _, viable_now = _method_rows_for_entry(pe, view, methods_by_id, mp_now, profile, time_capacity=time_capacity)
+        _, viable_now = _method_rows_for_entry(pe, view, methods_by_id, mp_now, profile, time_capacity=time_capacity, method_bindings=method_bindings)
         if tuple(viable_now) != tuple(pe.available_method_ids):
             method_avail_changed = True
     is_initial = subject_input.ledger_version == 0 or (subject_input.ledger_version == 1 and not prior_entries)
@@ -353,6 +409,9 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     accepted_ext, rejected_ext = validate_external_proposals(external_proposals, subject_input, templates=templates)
     for g in accepted_ext:
         _add_or_merge_candidate(g, "external_supported")
+
+    validate_feedback_events(view, fb_list, vis_refs=vis_refs, rules_by_kind=rules_map,
+                             entry_for_fn=lambda gid: cur.get(gid), profile=profile, templates=templates)
 
     # 若未触发（例如无新信息的 tick 心跳），复用既有承诺，不生成新目标或重审
     if not triggered:
@@ -485,7 +544,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         # 方法可用性与主观自评刷新
         e2 = cur[gid]
         mp_map2 = dict(e2.method_progress)
-        method_rows, viable_ids = _method_rows_for_entry(e2, view, methods_by_id, mp_map2, profile, time_capacity=time_capacity)
+        method_rows, viable_ids = _method_rows_for_entry(e2, view, methods_by_id, mp_map2, profile, time_capacity=time_capacity, method_bindings=method_bindings)
         all_method_rows.extend(method_rows)
         prior_e_loop = prior_entries.get(gid)
         se = evaluate_subjective_goal(e2.goal, view, prior_entry=prior_e_loop or e2)
@@ -742,20 +801,26 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             cand_sched = [m for m in cand_all if m.method_id in sched_now_set] if (time_capacity is None or time_capacity > 0) else []
             if cand_sched:
                 chosen_m = sorted(cand_sched, key=lambda m: (m.window.end if m.window.end is not None else 10 ** 9, m.method_id))[0]
+                row_for_c = next((r for r in all_method_rows if r["goal_id"] == we.goal_id and r["method_id"] == chosen_m.method_id), {})
                 next_intent = {
                     "method_id": chosen_m.method_id, "action_type": chosen_m.action_type,
                     "window": chosen_m.window.to_dict(), "window_end": chosen_m.window.end,
                     "permission_authority": chosen_m.permission_authority, "for_goal_id": we.goal_id,
                     "is_proposal_only": True, "executed": False, "schedulable_now": True,
+                    "action_key": row_for_c.get("action_key"),
+                    "action": thaw_json(row_for_c["action"]) if row_for_c.get("action") is not None else None,
                 }
             elif cand_all:
                 later_m = sorted(cand_all, key=lambda m: (m.window.end if m.window.end is not None else 10 ** 9, m.method_id))[0]
+                row_for_d = next((r for r in all_method_rows if r["goal_id"] == we.goal_id and r["method_id"] == later_m.method_id), {})
                 deferred_intent = {
                     "method_id": later_m.method_id, "action_type": later_m.action_type,
                     "window": later_m.window.to_dict(), "window_end": later_m.window.end,
                     "permission_authority": later_m.permission_authority, "for_goal_id": we.goal_id,
                     "reason": "insufficient_time_capacity_now", "schedulable_now": False,
                     "is_future_intention_only": True, "is_proposal_only": True, "executed": False,
+                    "action_key": row_for_d.get("action_key"),
+                    "action": thaw_json(row_for_d["action"]) if row_for_d.get("action") is not None else None,
                 }
 
     return DecisionPreview(

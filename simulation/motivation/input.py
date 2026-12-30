@@ -17,7 +17,7 @@ from .util import digest, freeze_json, thaw_json
 class SubjectMotivationInput:
     """交给 `preview_decision` 与候选提议器的纯主体侧输入；不含分支 ID、后台事件编号或客观核验结论。
 
-    用于 apply 绑定的指纹（`ledger_digest`）保存在字段上但不进入 `to_dict()`，避免后台身份串进策略比较。
+    用于 apply 绑定的指纹（`ledger_digest`）保存在字段与 `binding_dict()` 中，不进入交给提议器的 `to_dict()`。
     """
 
     subject_id: str
@@ -48,7 +48,7 @@ class SubjectMotivationInput:
             "view_local_version": self.view_local_version, "view_fingerprint": self.view_fingerprint,
             "view": thaw_json(self.view_payload), "menu": thaw_json(self.menu_payload),
             "profile": self.profile.to_dict(), "prior_goals": thaw_json(self.prior_goals),
-            "ledger_version": self.ledger_version, "ledger_digest": self.ledger_digest,
+            "ledger_version": self.ledger_version,
             "review_progress": [[k, v] for k, v in self.review_progress],
             "review_context_digest": self.review_context_digest,
         }
@@ -71,15 +71,19 @@ class SubjectMotivationInput:
             subject_id=d["subject_id"], perceived_time=d["perceived_time"],
             view_local_version=d["view_local_version"], view_fingerprint=d["view_fingerprint"],
             view_payload=d["view"], menu_payload=d["menu"], profile=prof,
-            prior_goals=tuple(d["prior_goals"]), ledger_version=d["ledger_version"], ledger_digest=d["ledger_digest"],
+            prior_goals=tuple(d["prior_goals"]), ledger_version=d["ledger_version"], ledger_digest=d.get("ledger_digest", ""),
             review_progress=tuple(tuple(x) for x in d.get("review_progress", ())),
             review_context_digest=d.get("review_context_digest", ""),
         )
         _assert_clean_subject_payload(obj.to_dict())
         return obj
 
+    def binding_dict(self) -> dict:
+        """后台提交绑定凭据字典（含 `ledger_digest`），只用于预览/应用绑定，不交给提议器或外部策略回调。"""
+        return {**self.to_dict(), "ledger_digest": self.ledger_digest}
+
     def input_digest(self) -> str:
-        return digest(self.to_dict())
+        return digest(self.binding_dict())
 
 
 def build_motivation_input(view: SubjectView, pr07_menu: SubjectDecisionInput,

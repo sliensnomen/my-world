@@ -14,6 +14,7 @@ from .criteria import evaluate_subjective_goal, origin_groups_for_claims
 from .objective import ObjectiveAssessment, compare_inquiry_answer, evaluate_objective_goal
 from .attribution import CauseSpec, build_attributions, supported_inquiry_proposals_from_attributions
 from .engine import FEEDBACK_KINDS, DecisionPreview, FeedbackEvent, preview_decision
+from .feedback import DEFAULT_FEEDBACK_MAPPING, FeedbackRule
 from .proposal import (ProposalBatch, run_proposer, scripted_sample_proposer,
                        validate_external_proposals)
 from .apply import AppliedDecision, ApplyOutcome, apply_decision, rebind_ledger_for_branch, replay_decisions
@@ -35,7 +36,7 @@ __all__ = [
     "evaluate_objective_goal", "evaluate_subjective_goal", "evaluate_template",
     "export_ledger", "initial_ledger", "instantiate_from_templates", "load_ledger",
     "origin_groups_for_claims", "CauseSpec", "build_attributions", "supported_inquiry_proposals_from_attributions",
-    "FEEDBACK_KINDS", "DecisionPreview", "FeedbackEvent", "preview_decision", "ProposalBatch",
+    "FEEDBACK_KINDS", "DecisionPreview", "FeedbackEvent", "preview_decision", "FeedbackRule", "DEFAULT_FEEDBACK_MAPPING", "ProposalBatch",
     "run_proposer", "scripted_sample_proposer", "validate_external_proposals",
     "AppliedDecision", "ApplyOutcome", "apply_decision", "rebind_ledger_for_branch", "replay_decisions",
     "PairedCheckpoint", "pair_existing_checkpoint", "restore_ledgers_for_branch", "save_paired_checkpoint",
