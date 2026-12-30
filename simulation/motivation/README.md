@@ -69,9 +69,11 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 - **反馈 `FeedbackEvent`（7 类）**：`application_submitted`、`approved_unpaid`、`method_rejected`、`window_closed`、`late_failure_notice`、`mind_changed`、`correction_evidence`。所有反馈的 `source_ref` 必须存在于本人当前视图的可见证据/观察/消息引用中，否则抛 `SubjectInputError`——未获知的后台结果不能当反馈。
   - 办法受阻（申请被拒/窗口关闭）：`failure_policy="keep_goal"` 保留目标与采纳状态继续追（只把受阻办法移出可用列表）；`"cautious_pause"` 在唯一办法且无未受阻替代办法时暂缓。一次受挫不改变人格或长期责任，也不把拒信等同于放弃口粮目标（G17、M06）。
   - 批准未到账：`approved_unpaid` 只更新办法进度 `method_progress`，自评不因此变 `True`，不关闭目标；本人自评达成关闭（`self_satisfied`）与客观交付分离（G18）。
-  - 截止前反证：先前自认达成关闭的目标在截止前收到反证且当前自评不再满足时，重开**同一个 `goal_id`**，保留旧结束原因于修订历史（`reopen_before_deadline_on_counterevidence`）；截止后得知失败则保留原到期关闭记录（`expired_unfulfilled_at_deadline`），另立 `remedy_of_goal_id` 指向原目标的新补救目标，补救成功也不把原目标改写成按时达成（G19、G20）。
+  - 达成时点与反证：`achieve` 的按时满足看满足证据的**事实时点 `fact_time`** 是否不晚于截止，首次满足的事实/获知时点记入 `satisfied_fact_time`、`satisfied_learned_time`（当前重审时间只作本次检查参考，不会把已在截止前满足的成功改判成到期失败）。先前自认达成关闭（`self_satisfied`）的目标只有在收到针对目标命题（同轴同对象）或原满足证据的有效反证（`correction_evidence` 命题或视图 `revisions` 撤回原满足证据）且当前自评不再为 `True` 时才改判：截止前重开**同一个 `goal_id`**（`reopen_before_deadline_on_counterevidence`）；截止后区分原依据被更正（`satisfaction_basis_corrected`，当初判断错误）与后来状态丧失（`fulfillment_lost_after_satisfaction`，保留曾经达成时点）——无关消息（如天气）或贴错标签的非目标命题反馈不会撤销成功（G65、G67）。
+  - 截止后到期与有来源补救：仍在采纳的目标在截止后收到本人可见的 `late_failure_notice` 且当前未自评达成时，才保留原到期关闭记录（`expired_unfulfilled_at_deadline`）；补救目标只在匹配模板显式声明 `remedy_deadline_offset`（正数）且目标/模板有办法来源时才生成，期限按规则 `当前感知时点 + offset` 计算，不再无条件派生固定「次日补救」（G20、G70）。
   - 主动改变主意：`mind_changed` 支持 `suspended`、`abandoned`、`rejected`，只作用于指定 `goal_id`（或全局未指定目标），不会波及兄弟目标（G53）。
-- **预算与续跑**：`review_budget=0` 实际审议次数为 0、零新采纳、不触发竞争赢家；部分预算只审议前 `review_budget` 个候选，返回 `completion="budget-exhausted"` 与 `pending_review_keys`（待审议清单），其余条目保持原承诺状态，不把预算耗尽写成人物自愿等待/暂缓或自动放弃。续跑剩余待办与一次性满预算结果逐字段一致（G24、G33、M11）。
+- **预算与增量续跑**：`review_budget=0` 实际新审议次数为 0、零新采纳、不选竞争赢家；部分预算只新审议 `remaining[:review_budget]` 个尚未审过的候选，返回 `completion="budget-exhausted"`、`reviews_performed=本轮实际新审议数`、`pending_review_keys` 和已审进度 `review_progress`。账本在 `budget-exhausted` 应用时持久化 `review_progress` 与绑定当前视图/配置/策略完整摘要/时间容量/反馈/候选集合的 `review_context_digest`；输入（如视图、`time_capacity`）变化时旧进度失效重算（`metrics.review_progress_invalidated=True`），不在部分进度上提前宣布胜者。累计实际新审议次数与一次性满预算相等，最终账本完整业务条目与满预算一致（`1+1`、`1+1+1`、`0` 后各种续跑均覆盖；G24、G33、G73、G74）。
+- **互斥先于时间容量与本轮办理安排**：同对象同排他轴且期望时间范围重叠的不同 `achieve` 值属于同刻单值互斥（`simultaneous_mutex`），即使 `time_capacity=2` 或 `None` 也进入竞争裁决而不并存采纳，互斥标记 `mutual_exclusion_goal_pairs` 始终保留；同排他轴但时间范围不重叠（可先后实现）或非排他多值轴不同取值不判同时互斥（G15、G71）。`MethodInfo.duration` 与 `time_capacity` 共同决定本轮能否办理：`time_capacity=0` 或 `duration > time_capacity` 时内在目标仍可成立（可 `adopted`），但 `next_step_intention`（本轮安排）为空，办法以后意向单独放在 `deferred_action_intention`（`reason="insufficient_time_capacity_now"`），区分本轮安排与以后意向（G72）。
 - **唤醒与分阶段计数**：`MotivationBook`（多主体账本集合）按 `phase="initial"`（初始化审议）与 `phase="event"`（事件后审议）分开累计 `initial_reviews` / `event_reviews`；`woken_subjects_by_view_change` 只比较前后 `SubjectView` 指纹找出视图真正变化的主体（单次定向投递只唤醒接收者本人，G34）。
 
 ### 组织授权与外部提议（明确标为适配器边界）
@@ -113,8 +115,8 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | 视角/字段 | 来源 | 含义与常见组合 |
 |---|---|---|
 | 意愿/承诺状态 `GoalEntry.state`（及 `pursuing`） | 竞争与承诺裁决 | 人物决定怎么分配追求；可 `adopted`（正在追）但自评仍 `Unknown`（还没送到） |
-| 主观自评 `subjective_satisfied` / `progress_status` / `interval_complete` | `evaluate_subjective_goal` | 只读人物信念与档案。`maintain`（维持）须时段完整（`interval_complete`）且状态为 `True` 才算维持完成；`avoid`（避免）时段未结束或未观察到违规但无法排除时不报 `True`；`inquire`（查明）只给人物自认的答案 `answer` 与自评状态（G11、G18） |
-| 客观满足 `ObjectiveAssessment.objective_status` | `evaluate_objective_goal` | 只读后台世界状态独立判断，不进入 `SubjectMotivationInput`。错误收据场景下 `subjective_satisfied=True`（关闭）而 `objective_status=False` 是预期结果（G10、A4） |
+| 主观自评 `subjective_satisfied` / `progress_status` / `interval_complete` | `evaluate_subjective_goal` | 只读人物信念与档案。`achieve` 用满足证据事实时点判按时满足并记录事实/获知时点；`maintain`/`avoid` 检查区间内各事实时点的违例、冲突（保留 `Both`）与覆盖（覆盖不足或时段未结束保留 `Unknown`，已证中断判 `False`）；`inquire` 只给人物自认答案 `answer` 与自评状态（G11、G18、G66、G68） |
+| 客观满足 `ObjectiveAssessment.objective_status` | `evaluate_objective_goal` | 只读后台世界状态独立判断，不进入 `SubjectMotivationInput`。错误收据场景下 `subjective_satisfied=True`（关闭）而 `objective_status=False` 是预期结果（G10、A4）。对非瞬时的 `maintain`/`avoid` 区间，在未定义历史截面查询时**不只凭当前值认证整个区间**：返回 `Unknown` 并标 `interval_verified=False`（瞬时同点区间允许用当前截面核验并标 `True`，G69） |
 
 补充规则：
 - **预算耗尽 `completion="budget-exhausted"`**：表示计算预算不足，不是人物主动不作为、不是世界失败，也不是目标过期；此时 `pending_review_keys` 非空且 `winner_goal_ids` 为空。
@@ -233,7 +235,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 - **不建通用制度/法律引擎**：`org.py` 的授权三元组表与审批四态是明确标注 `scenario-adapter` 的场景适配器；没有通用法人权限继承、合同违约法定推理或组织间制度演化。群体承诺只在存在一条有效 `approved` 授权记录时成立，不模拟群体内部协商。
 - **不证明真实人类偏好或普遍社会规律**：本轮只验证「在给定驱力、目标模板、策略和窗口参数下，目标形成、竞争与修订是否按声明语义运行且主观/客观隔离」，不能据此声称学得了真实人类偏好、发现普遍社会规律，或证明神经符号方案优于纯规则方案。
 - **不改变 PR05 快照格式，不支持只靠旧世界快照恢复目标**：目标账本独立于 PR05 检查点存储；若只拿到世界快照而没有配套 `PairedCheckpoint` 或账本导出/记录链，本模块无法恢复当时的目标承诺（也不会默认空承诺）。跨进程持久化需调用方自行保存 `export_ledger`/`PairedCheckpoint.to_dict()` 或 `AppliedDecision` 记录。
-- **有限域与简化判据**：目标状态谓词限于 `achieve`/`maintain`/`avoid`/`inquire` 及档案声明轴；时间离散且与 `SubjectView.perceived_time` 对齐，未感知精确时间的条目以视图感知时间为参照；未做大规模调度、跨主体并发写入事务或海量分支性能矩阵。
+- **有限域与简化判据**：目标状态谓词限于 `achieve`/`maintain`/`avoid`/`inquire` 及档案声明轴；满足事实时点优先取当前信念窗口支持证据的 `fact_time`，`fact_time` 为 None（未知）时不伪造按时满足；PR04 `grant_initial` 会把缺省 `fact_time` 归一到授予时点，测试「事实时点未知」用 `fact_time=None` 的证据视图构造；客观 `maintain`/`avoid` 区间在未定义历史截面查询接口前只报 `Unknown` 而不做区间认证；未做大规模调度、跨主体并发写入事务或海量分支性能矩阵。
 - **个性化研究边界**：长期责任、底线、风险偏好在档案内为显式声明输入，一次受挫或单次更正不会自动演化人格参数（`profile.version` 不被引擎自改，G06）。
 
 ## 维护地图

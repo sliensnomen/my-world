@@ -39,6 +39,8 @@ def _entry_from_dict(d: dict) -> GoalEntry:
         end_reason=d["end_reason"], commitment=comm,
         available_method_ids=tuple(d["available_method_ids"]), method_progress=tuple(tuple(x) for x in d["method_progress"]),
         reject_reason=d.get("reject_reason"),
+        satisfied_fact_time=d.get("satisfied_fact_time"), satisfied_learned_time=d.get("satisfied_learned_time"),
+        satisfaction_ev_refs=tuple(d.get("satisfaction_ev_refs", ())),
     )
 
 
@@ -64,6 +66,8 @@ class GoalLedger:
     restored_pair_digest: str = ""
     restored_world_state_digest: str = ""
     last_decision_origin: str = ""
+    review_progress: tuple = ()
+    review_context_digest: str = ""
 
     def __post_init__(self):
         if not isinstance(self.subject_id, str) or not self.subject_id:
@@ -88,6 +92,8 @@ class GoalLedger:
         object.__setattr__(self, "pending_review_keys", tuple(sorted(set(self.pending_review_keys))))
         if self.last_decision_origin not in ("", "spontaneous", "external_intervention"):
             raise MotivationLedgerError(f"非法 last_decision_origin：{self.last_decision_origin!r}")
+        rp = tuple(sorted((str(k), str(v)) for k, v in self.review_progress))
+        object.__setattr__(self, "review_progress", rp)
 
     @property
     def version(self) -> int:
@@ -121,6 +127,8 @@ class GoalLedger:
             "restored_pair_digest": self.restored_pair_digest,
             "restored_world_state_digest": self.restored_world_state_digest,
             "last_decision_origin": self.last_decision_origin,
+            "review_progress": [[k, v] for k, v in self.review_progress],
+            "review_context_digest": self.review_context_digest,
         }
 
     @classmethod
@@ -171,6 +179,8 @@ class GoalLedger:
                 restored_pair_digest=d.get("restored_pair_digest", ""),
                 restored_world_state_digest=d.get("restored_world_state_digest", ""),
                 last_decision_origin=d.get("last_decision_origin", ""),
+                review_progress=tuple(tuple(x) for x in d.get("review_progress", ())),
+                review_context_digest=d.get("review_context_digest", ""),
             )
         except (KeyError, TypeError, ValueError) as e:
             raise MotivationLedgerError(f"ledger 文档字段非法：{e}") from e

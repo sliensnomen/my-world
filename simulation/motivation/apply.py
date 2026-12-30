@@ -140,12 +140,20 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
 
     origin = "external_intervention" if strategy.external_intervention else "spontaneous"
 
+    new_review_progress = tuple(preview.review_progress)
+    new_review_ctx = preview.review_context_digest
     if preview.completion == "budget-exhausted":
         new_pending = tuple(sorted(set(preview.pending_review_keys)))
-        material_change = new_pending != tuple(ledger.pending_review_keys)
+        if not new_review_progress:
+            new_review_ctx = ""  # 尚无已审候选时不写上下文标记，避免被后续续跑误判为已完成
+        material_change = (new_pending != tuple(ledger.pending_review_keys) or
+                           new_review_progress != tuple(ledger.review_progress) or
+                           new_review_ctx != ledger.review_context_digest)
     else:
         new_pending = ()
         material_change = (
+            new_review_progress != tuple(ledger.review_progress) or
+            new_review_ctx != ledger.review_context_digest or
             preview.proposed_entries != ledger.entries or
             preview.drives != ledger.drives or
             preview.attributions != ledger.attributions or
@@ -167,6 +175,7 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
             revisions=tuple(ledger.revisions) + new_revs,
             applied_decision_ids=tuple(ledger.applied_decision_ids) + (preview.decision_id,),
             pending_review_keys=new_pending, last_review_perceived_time=subject_input.perceived_time,
+            review_progress=new_review_progress, review_context_digest=new_review_ctx,
             parent_ledger_digest=ledger.content_digest(),
             review_round_count=ledger.review_round_count + (1 if preview.completion == "complete" and preview.triggered else 0),
             world_state_digest=branch_world_state_digest(branch),

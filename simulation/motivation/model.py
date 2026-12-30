@@ -219,9 +219,13 @@ class GoalTemplate:
     intensity: str = "medium"
     fear_of_loss: str = "目标所指保障缺失风险"
     object_override: str | None = None
+    remedy_deadline_offset: float | int | None = None
 
     def __post_init__(self):
         _nonempty(self.template_id, "GoalTemplate.template_id")
+        _num_or_none(self.remedy_deadline_offset, "remedy_deadline_offset")
+        if self.remedy_deadline_offset is not None and self.remedy_deadline_offset <= 0:
+            raise MotivationError("remedy_deadline_offset 为正数或 None（只有显式声明才允许派生补救目标）")
         _version(self.version, "GoalTemplate.version")
         if self.goal_type not in GOAL_TYPES:
             raise MotivationError(f"未知目标类型 {self.goal_type!r}，可选 {GOAL_TYPES}")
@@ -263,6 +267,7 @@ class GoalTemplate:
             "method_ids": list(self.method_ids), "source_refs": list(self.source_refs),
             "intensity": self.intensity, "fear_of_loss": self.fear_of_loss,
             "object_override": self.object_override,
+            "remedy_deadline_offset": self.remedy_deadline_offset,
         }
 
 
@@ -484,8 +489,14 @@ class GoalEntry:
     available_method_ids: tuple = ()
     method_progress: tuple = ()
     reject_reason: str | None = None
+    satisfied_fact_time: float | int | None = None
+    satisfied_learned_time: float | int | None = None
+    satisfaction_ev_refs: tuple = ()
 
     def __post_init__(self):
+        _num_or_none(self.satisfied_fact_time, "satisfied_fact_time")
+        _num_or_none(self.satisfied_learned_time, "satisfied_learned_time")
+        object.__setattr__(self, "satisfaction_ev_refs", _str_tuple(self.satisfaction_ev_refs, "satisfaction_ev_refs"))
         if not isinstance(self.goal, GoalSpec):
             raise MotivationError("GoalEntry.goal 必须是 GoalSpec")
         if self.state not in GOAL_STATES:
@@ -525,6 +536,8 @@ class GoalEntry:
             "commitment": self.commitment.to_dict() if self.commitment is not None else None,
             "available_method_ids": list(self.available_method_ids),
             "method_progress": [[k, v] for k, v in self.method_progress],
+            "satisfied_fact_time": self.satisfied_fact_time, "satisfied_learned_time": self.satisfied_learned_time,
+            "satisfaction_ev_refs": list(self.satisfaction_ev_refs),
         }
 
 

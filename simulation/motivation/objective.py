@@ -21,6 +21,8 @@ class ObjectiveAssessment:
     checked_time: float | int | None
     objective_value: str | None
     answer_correct: bool | None = None
+    interval_verified: bool | None = None
+    reason: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -29,6 +31,7 @@ class ObjectiveAssessment:
             "interval_complete": self.interval_complete, "met_on_time": self.met_on_time,
             "checked_time": self.checked_time, "objective_value": self.objective_value,
             "answer_correct": self.answer_correct,
+            "interval_verified": self.interval_verified, "reason": self.reason,
         }
 
 
@@ -60,6 +63,8 @@ def evaluate_objective_goal(goal: GoalSpec, runtime, *, checked_time=None) -> Ob
     met_on_time = None
     answer_correct = None
     objective_value = val
+    interval_verified = True
+    reason = "current_cross_section"
 
     if goal.goal_type == "achieve":
         status = prop_st
@@ -69,16 +74,22 @@ def evaluate_objective_goal(goal: GoalSpec, runtime, *, checked_time=None) -> Ob
         elif goal.deadline is not None and now is not None and now > goal.deadline:
             status = Status.BOTH if prop_st is Status.BOTH else Status.FALSE
             met_on_time = False
-    elif goal.goal_type == "maintain":
+    elif goal.goal_type in ("maintain", "avoid"):
+        start_t = goal.window_start
         end_t = goal.window_end if goal.window_end is not None else goal.deadline
         interval_complete = end_t is not None and now is not None and now >= end_t
-        status = prop_st if interval_complete else Status.UNKNOWN
-    elif goal.goal_type == "avoid":
-        progress_status = (Status.TRUE if prop_st is Status.FALSE else
-                           (Status.FALSE if prop_st is Status.TRUE else prop_st))
-        end_t = goal.window_end if goal.window_end is not None else goal.deadline
-        interval_complete = end_t is not None and now is not None and now >= end_t
-        status = progress_status if interval_complete else Status.UNKNOWN
+        is_point = (start_t is not None and end_t is not None and start_t == end_t and now == start_t)
+        progress_status = prop_st if goal.goal_type == "maintain" else (
+            Status.TRUE if prop_st is Status.FALSE else (Status.FALSE if prop_st is Status.TRUE else prop_st))
+        if is_point:
+            interval_verified = True
+            reason = "instantaneous_point_verified_by_current_value"
+            status = prop_st if goal.goal_type == "maintain" else progress_status
+        else:
+            # 未定义区间历史截面查询接口时，不得只凭当前截面值认证整个维持/避免区间
+            interval_verified = False
+            reason = "interval_history_not_queried_current_value_insufficient"
+            status = Status.UNKNOWN
     elif goal.goal_type == "inquire":
         objective_value = val if prop_st is not Status.BOTH else None
         status = Status.TRUE if objective_value is not None else Status.UNKNOWN
@@ -89,6 +100,7 @@ def evaluate_objective_goal(goal: GoalSpec, runtime, *, checked_time=None) -> Ob
         goal_id=goal.goal_id, objective_status=status, progress_status=progress_status,
         interval_complete=interval_complete, met_on_time=met_on_time, checked_time=now,
         objective_value=objective_value, answer_correct=answer_correct,
+        interval_verified=interval_verified, reason=reason,
     )
 
 

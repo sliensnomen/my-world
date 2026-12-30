@@ -7,48 +7,120 @@ from simulation.cognition.view import SubjectView
 from .model import GoalSpec
 
 
-def evaluate_subjective_goal(goal: GoalSpec, view: SubjectView) -> dict:
-    """返回 `status`（最终自评是否满足）、`progress_status`（当前状态）、`interval_complete`、`met_on_time` 与 `answer`。
+def _belief_window_items(group, axis: str, exclusive_axes) -> tuple:
+    if group is None or not group.evidence:
+        return ()
+    if axis not in exclusive_axes:
+        return tuple(group.evidence)
+    def k(ft):
+        return (ft is not None, ft if ft is not None else 0)
+    top = max(k(e.fact_time) for e in group.evidence)
+    return tuple(e for e in group.evidence if k(e.fact_time) == top)
 
-    - `achieve`：期限内人物相信目标状态成立（`belief_status` 为 True）即自评达成；一条错误收据也会使自评 True，
-      客观核验是否成立交给 `objective.py`，这里绝不读取后台事实。
-    - `maintain`：时段未结束只能报告 `progress_status`，`status` 不会提前报 True。
-    - `avoid`：`expected_value` 表示要避免的状态值；只有到时段结束且期间有明确否定证据（False）才判全程合规 True；
-      未知（Unknown）或冲突（Both）既不当作已违规也不当作全程合规证实。
-    - `inquire`：`answer` 为人物当前唯一为 True 的信念答案（`current_value`）；有确定答案时自认查明 `status=True`，
-      答案是否与客观事实一致由 `objective.py` 单独核验。
+
+def evaluate_subjective_goal(goal: GoalSpec, view: SubjectView, *, prior_entry=None) -> dict:
+    """只读主体视图评估目标：区分事实时点、获知时点、首次满足时点与当前重审时点。
+
+    - `achieve`：按时满足由满足证据的事实时点 `fact_time` 判定（非本次检查时间）；`prior_entry` 已记录的首次满足时点
+      保留不被覆盖；事实时点未知不报按时达成；截止前满足但事后才知通过 `known_on_time=False` 单独呈现。
+    - `maintain` / `avoid`：在区间内各事实时点逐项查违例与覆盖——已证违例判 `False`，冲突保留 `Both`，
+      覆盖不足或时段未结束保留 `Unknown`。
     """
     now = view.perceived_time
     st = view.belief_status(goal.axis, goal.object_id, goal.expected_value)
+    group = next((b for b in view.beliefs if b.axis == goal.axis and b.subject == goal.object_id), None)
     interval_complete = True
     progress_status = st
     answer = None
     met_on_time = None
+    known_on_time = None
+    satisfied_fact_time = None
+    satisfied_learned_time = None
+    satisfaction_ev_refs = ()
+    violation_fact_times = ()
+    coverage_complete = False
 
     if goal.goal_type == "achieve":
-        status = st
+        win = _belief_window_items(group, goal.axis, view.exclusive_axes)
+        sup = [e for e in win if e.support and e.value == goal.expected_value]
+        obs_learned = {o.obs_id: o.learned_time for o in view.observations}
+        fts = sorted({e.fact_time for e in sup if e.fact_time is not None})
+        lts = sorted({obs_learned[e.obs_id] for e in sup if e.obs_id in obs_learned and obs_learned[e.obs_id] is not None})
+        prior_s_ft = getattr(prior_entry, "satisfied_fact_time", None) if prior_entry is not None else None
+        prior_s_lt = getattr(prior_entry, "satisfied_learned_time", None) if prior_entry is not None else None
+        prior_refs = tuple(getattr(prior_entry, "satisfaction_ev_refs", ()) or ()) if prior_entry is not None else ()
+        satisfied_fact_time = prior_s_ft if prior_s_ft is not None else (fts[0] if fts else None)
+        satisfied_learned_time = prior_s_lt if prior_s_lt is not None else (lts[0] if lts else None)
+        satisfaction_ev_refs = prior_refs if prior_refs else tuple(sorted({e.ev_id for e in sup}))
+
         if st is Status.TRUE:
-            met_on_time = True if goal.deadline is None or now is None or now <= goal.deadline else False
-            status = Status.TRUE if (goal.deadline is None or now is None or now <= goal.deadline) else Status.FALSE
-        elif st in (Status.FALSE, Status.BOTH) and goal.deadline is not None and now is not None and now > goal.deadline:
-            met_on_time = False
+            progress_status = Status.TRUE
+            if goal.deadline is None:
+                status, met_on_time = Status.TRUE, True
+            elif satisfied_fact_time is None:
+                status, met_on_time = Status.UNKNOWN, None
+            elif satisfied_fact_time <= goal.deadline:
+                status, met_on_time = Status.TRUE, True
+            else:
+                status, met_on_time = Status.FALSE, False
+            known_on_time = (satisfied_learned_time <= goal.deadline
+                             if (goal.deadline is not None and satisfied_learned_time is not None) else None)
+        else:
+            status = st
+            progress_status = st
+            met_on_time = False if st is Status.FALSE else None
+            if st is not Status.TRUE:
+                satisfied_fact_time = None if prior_s_ft is None else prior_s_ft
+
     elif goal.goal_type == "maintain":
         end_t = goal.window_end if goal.window_end is not None else goal.deadline
+        start_t = goal.window_start
         interval_complete = end_t is not None and now is not None and now >= end_t
         progress_status = st
-        status = st if (interval_complete and st is Status.TRUE) else (
-            Status.FALSE if st is Status.FALSE else Status.UNKNOWN)
-    elif goal.goal_type == "avoid":
-        bad_st = st  # expected_value 为要避免的状态值
-        if bad_st is Status.FALSE:
-            progress_status = Status.TRUE
-        elif bad_st is Status.TRUE:
-            progress_status = Status.FALSE
+        pts = tuple(sorted({e.fact_time for e in group.evidence
+                            if e.fact_time is not None and (start_t is None or e.fact_time >= start_t)
+                            and (end_t is None or e.fact_time <= end_t)})) if group is not None else ()
+        pst = {ft: view.belief_status(goal.axis, goal.object_id, goal.expected_value, fact_time=ft) for ft in pts}
+        violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.FALSE)
+        both_fts = tuple(ft for ft in pts if pst[ft] is Status.BOTH)
+        start_covered = True if start_t is None else (bool(pts) and pts[0] <= start_t)
+        if violation_fact_times:
+            status = Status.FALSE
+        elif both_fts:
+            status = Status.BOTH
+        elif not interval_complete:
+            status = Status.UNKNOWN
+        elif not pts or not start_covered or any(pst[ft] is not Status.TRUE for ft in pts):
+            status = Status.UNKNOWN
         else:
-            progress_status = bad_st
+            status = Status.TRUE
+            coverage_complete = True
+
+    elif goal.goal_type == "avoid":
         end_t = goal.window_end if goal.window_end is not None else goal.deadline
+        start_t = goal.window_start
         interval_complete = end_t is not None and now is not None and now >= end_t
-        status = progress_status if interval_complete else Status.UNKNOWN
+        bad_now = view.belief_status(goal.axis, goal.object_id, goal.expected_value)
+        progress_status = Status.TRUE if bad_now is Status.FALSE else (Status.FALSE if bad_now is Status.TRUE else bad_now)
+        pts = tuple(sorted({e.fact_time for e in group.evidence
+                            if e.fact_time is not None and (start_t is None or e.fact_time >= start_t)
+                            and (end_t is None or e.fact_time <= end_t)})) if group is not None else ()
+        pst = {ft: view.belief_status(goal.axis, goal.object_id, goal.expected_value, fact_time=ft) for ft in pts}
+        violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.TRUE)
+        both_fts = tuple(ft for ft in pts if pst[ft] is Status.BOTH)
+        start_covered = True if start_t is None else (bool(pts) and pts[0] <= start_t)
+        if violation_fact_times:
+            status = Status.FALSE
+        elif both_fts:
+            status = Status.BOTH
+        elif not interval_complete:
+            status = Status.UNKNOWN
+        elif pts and start_covered and all(pst[ft] is Status.FALSE for ft in pts):
+            status = Status.TRUE
+            coverage_complete = True
+        else:
+            status = Status.UNKNOWN
+
     elif goal.goal_type == "inquire":
         answer = view.current_value(goal.axis, goal.object_id)
         status = Status.TRUE if answer is not None else Status.UNKNOWN
@@ -59,7 +131,10 @@ def evaluate_subjective_goal(goal: GoalSpec, view: SubjectView) -> dict:
     return {
         "status": status, "progress_status": progress_status,
         "interval_complete": interval_complete, "met_on_time": met_on_time, "answer": answer,
-        "raw_belief_status": st,
+        "raw_belief_status": st, "known_on_time": known_on_time,
+        "satisfied_fact_time": satisfied_fact_time, "satisfied_learned_time": satisfied_learned_time,
+        "satisfaction_evidence_refs": satisfaction_ev_refs,
+        "violation_fact_times": violation_fact_times, "coverage_complete": coverage_complete,
     }
 
 

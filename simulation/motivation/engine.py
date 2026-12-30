@@ -78,6 +78,9 @@ class DecisionPreview:
     next_step_intention: object = None
     strategy_digest: str = ""
     preview_context: object = None
+    review_progress: tuple = ()
+    review_context_digest: str = ""
+    deferred_action_intention: object = None
 
     def __post_init__(self):
         if self.completion not in ("complete", "budget-exhausted"):
@@ -90,6 +93,9 @@ class DecisionPreview:
             object.__setattr__(self, "next_step_intention", freeze_json(thaw_json(self.next_step_intention)))
         if self.preview_context is not None:
             object.__setattr__(self, "preview_context", freeze_json(dict(self.preview_context)))
+        object.__setattr__(self, "review_progress", tuple(sorted((str(k), str(v)) for k, v in self.review_progress)))
+        if self.deferred_action_intention is not None:
+            object.__setattr__(self, "deferred_action_intention", freeze_json(thaw_json(self.deferred_action_intention)))
 
     @property
     def decision_id(self) -> str:
@@ -116,6 +122,9 @@ class DecisionPreview:
             "metrics": thaw_json(self.metrics), "strategy_version": self.strategy_version, "next_step_intention": thaw_json(self.next_step_intention),
             "strategy_digest": self.strategy_digest,
             "preview_context": thaw_json(self.preview_context) if self.preview_context is not None else None,
+            "review_progress": [[k, v] for k, v in self.review_progress],
+            "review_context_digest": self.review_context_digest,
+            "deferred_action_intention": thaw_json(self.deferred_action_intention),
         }
 
 
@@ -172,7 +181,7 @@ def _visible_feedback_refs(view) -> tuple:
     return visible_local_refs(view)
 
 
-def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map, profile):
+def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map, profile, time_capacity=None):
     """计算一个目标各已知办法的窗口、权限与当前可及时办理状态。"""
     rows = []
     viable_ids = []
@@ -199,10 +208,14 @@ def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map, profile):
             reason = "window_closed_at_time"
         if timely:
             viable_ids.append(mid)
+        dur_ok = (time_capacity is None or mi.duration <= time_capacity)
+        schedulable_now = bool(timely and dur_ok)
+        unsched_reason = ("insufficient_time_capacity_now" if (timely and not dur_ok) else (None if timely else reason))
         rows.append({
             "goal_id": e.goal_id, "method_id": mid, "declared": True,
             "window": win.to_dict(), "window_end": win.end,
             "timely": timely, "viable": timely, "reason": reason,
+            "duration": mi.duration, "schedulable_now": schedulable_now, "unschedulable_reason": unsched_reason,
             "role_eligible": role_ok, "required_role": mi.required_role,
             "permission_authority": mi.permission_authority, "controller": mi.controller or mi.permission_authority,
             "applicant": view.subject_id, "approval_needed": mi.permission_authority != view.subject_id,
@@ -295,12 +308,13 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         if evaluate_subjective_goal(pe.goal, view)["status"] != pe.subjective_satisfied:
             status_changed = True
         mp_now = dict(pe.method_progress)
-        _, viable_now = _method_rows_for_entry(pe, view, methods_by_id, mp_now, profile)
+        _, viable_now = _method_rows_for_entry(pe, view, methods_by_id, mp_now, profile, time_capacity=time_capacity)
         if tuple(viable_now) != tuple(pe.available_method_ids):
             method_avail_changed = True
     is_initial = subject_input.ledger_version == 0 or (subject_input.ledger_version == 1 and not prior_entries)
     triggered = (trigger_kind in ("initial", "review", "explicit_review") or is_initial or bool(fb_list) or reconsider_hit
-                 or bool(new_candidate_ids) or status_changed or method_avail_changed)
+                 or bool(new_candidate_ids) or status_changed or method_avail_changed or
+                 bool(getattr(subject_input, "review_progress", ())))
 
     # 归因（只生成主观归因与可选核查候选）
     attributions = build_attributions(view, attribution_targets, cause_specs,
@@ -349,6 +363,8 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
             strategy_digest=strat_digest, preview_context=p_ctx,
+            review_progress=tuple(getattr(subject_input, "review_progress", ()) or ()),
+            review_context_digest=getattr(subject_input, "review_context_digest", ""),
             triggered=False, trigger_reason="no_relevant_change_reuse_commitment",
             completion="complete", reviews_performed=0, deliberations=0,
             drives=tuple(sorted(inst["drives"], key=lambda d: d.gap_id)), attributions=attributions,
@@ -393,36 +409,57 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             _apply_entry_change(gid, replace(e, considered=True, state="considered" if e.state == "candidate" else e.state),
                                 "consideration", "entered_attention_scope")
 
-    # 预算闸口：零预算或预算不足以覆盖全部考虑候选时不做胜者承诺、不写自愿等待
+    # 预算闸口与增量续跑：已审进度绑定当前视图/配置/策略/时间容量/候选集合摘要；输入变化则失效重算
     ordered_considered = sorted(considered_ids)
-    if review_budget is not None and review_budget < len(ordered_considered):
-        # 只做局部已验笔记（不改承诺状态）
+    bctx = {
+        "view_fingerprint": view.fingerprint(), "config_digest": cfg_digest, "strategy_digest": strat_digest,
+        "time_capacity": time_capacity, "feedback": p_ctx["feedback"], "external_proposals": p_ctx["external_proposals"],
+        "considered_ids": list(ordered_considered),
+    }
+    bctx_digest = digest(bctx)
+    prior_prog_raw = {str(k): str(v) for k, v in (getattr(subject_input, "review_progress", ()) or ())}
+    prior_bctx = getattr(subject_input, "review_context_digest", "")
+    review_progress_invalidated = bool(prior_prog_raw or prior_bctx) and prior_bctx != bctx_digest
+    done_prior = {} if review_progress_invalidated else {k: v for k, v in prior_prog_raw.items() if k in ordered_considered}
+    completed_same_ctx = (not prior_prog_raw and not review_progress_invalidated and bool(prior_bctx) and prior_bctx == bctx_digest)
+    remaining = [] if completed_same_ctx else [gid for gid in ordered_considered if gid not in done_prior]
+
+    if review_budget is not None and review_budget < len(remaining):
+        new_gids = remaining[:review_budget]
+        progress_map = dict(done_prior)
         partial_notes = []
-        for gid in ordered_considered[:review_budget]:
+        for gid in new_gids:
             e = cur[gid]
-            se = evaluate_subjective_goal(e.goal, view)
+            se = evaluate_subjective_goal(e.goal, view, prior_entry=prior_entries.get(gid))
+            progress_map[gid] = se["status"].value
             partial_notes.append({"goal_id": gid, "local_subjective_status": se["status"].value})
-        pending = tuple(ordered_considered[review_budget:])
+        new_progress = tuple(sorted(progress_map.items()))
+        pending = tuple(remaining[review_budget:])
         unchanged_entries = tuple(sorted(prior_entries.values(), key=lambda e: e.goal_id))
         return DecisionPreview(
             subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
             strategy_digest=strat_digest, preview_context=p_ctx,
+            review_progress=new_progress, review_context_digest=bctx_digest,
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
             triggered=True, trigger_reason="budget_incomplete_no_commitment",
-            completion="budget-exhausted", reviews_performed=review_budget, deliberations=review_budget,
+            completion="budget-exhausted", reviews_performed=len(new_gids), deliberations=len(new_gids),
             drives=tuple(sorted(inst["drives"], key=lambda d: d.gap_id)), attributions=attributions,
             proposed_entries=unchanged_entries, proposed_revisions=(),
             competition_summary={"kind": "budget_incomplete", "winner_goal_ids": [],
                                  "tied_goal_ids": [], "partial_review_notes": partial_notes,
-                                 "note": "预算不足未完成竞争，不选择胜者也不记自愿不作为"},
+                                 "note": "预算不足未完成竞争，不选择胜者也不记自愿不作为；已审进度按上下文绑定保存"},
             method_assessment=(),
             analysis_candidates=tuple({"goal": cur[gid].goal.to_dict(), "considered": True} for gid in ordered_considered),
             unsupported_proposals=rejected_ext, pending_review_keys=pending,
             metrics={"rule_checks": rule_checks, "candidates_generated": len(ordered_considered),
-                     "reviews_performed": review_budget, "deliberations": review_budget,
-                     "unconsidered_candidates": 0, "budget": review_budget},
+                     "reviews_performed": len(new_gids), "deliberations": len(new_gids),
+                     "unconsidered_candidates": 0, "budget": review_budget,
+                     "cumulative_reviews": len(progress_map),
+                     "review_progress_invalidated": review_progress_invalidated},
         )
+
+    reviews_now = len(remaining)
 
     # 完整预算：依次处理反馈与生命周期（在原目标 ID 上更新或重开），再做竞争
     protected_ids = set()
@@ -448,11 +485,15 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         # 方法可用性与主观自评刷新
         e2 = cur[gid]
         mp_map2 = dict(e2.method_progress)
-        method_rows, viable_ids = _method_rows_for_entry(e2, view, methods_by_id, mp_map2, profile)
+        method_rows, viable_ids = _method_rows_for_entry(e2, view, methods_by_id, mp_map2, profile, time_capacity=time_capacity)
         all_method_rows.extend(method_rows)
-        se = evaluate_subjective_goal(e2.goal, view)
+        prior_e_loop = prior_entries.get(gid)
+        se = evaluate_subjective_goal(e2.goal, view, prior_entry=prior_e_loop or e2)
         new_e = replace(e2, available_method_ids=viable_ids, subjective_satisfied=se["status"],
-                        progress_status=se["progress_status"], interval_complete=se["interval_complete"])
+                        progress_status=se["progress_status"], interval_complete=se["interval_complete"],
+                        satisfied_fact_time=(se.get("satisfied_fact_time") if e2.goal.goal_type == "achieve" else e2.satisfied_fact_time),
+                        satisfied_learned_time=(se.get("satisfied_learned_time") if e2.goal.goal_type == "achieve" else e2.satisfied_learned_time),
+                        satisfaction_ev_refs=(se.get("satisfaction_evidence_refs", ()) if (e2.goal.goal_type == "achieve" and e2.state != "closed") else e2.satisfaction_ev_refs))
         fb_ref_for_change = next((fb.source_ref for fb in fb_for_goal), None)
 
         # 主动改变主意
@@ -465,40 +506,49 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             protected_ids.add(gid)
             continue
 
-        # 先前自认达成已关闭的目标：截止前收到反证且当前不再自评满足时重开同一目标；截止后不重写成按时达成
+        # 先前自认达成已关闭的目标：只有针对原完成命题/依据的有效反证才可撤销；无关消息、单纯时钟过期一律不改判
         prior_e = prior_entries.get(gid)
-        if e2.state == "closed" and e2.end_reason == "self_satisfied" and se["status"] is not Status.TRUE:
+        if e2.state == "closed" and e2.end_reason == "self_satisfied":
+            cev = _counterevidence_info(e2.goal, e2, view, fb_for_goal)
+            if cev is None:
+                continue
             now = view.perceived_time
-            before_deadline = (prior_e.goal.deadline is None or now is None or now <= prior_e.goal.deadline)
+            before_deadline = (e2.goal.deadline is None or now is None or now <= e2.goal.deadline)
             if before_deadline:
                 base_comm = prior_e.commitment or CommitmentRecord(
                     goal_id=gid, adopted_at=now, accepted_costs=("重开目标",),
                     next_review_time=prior_e.goal.deadline, priority_basis="reopened_on_correction",
                     reason_summary=({"code": "correction_reopen_before_deadline"},))
-                reopened = replace(new_e, state="adopted", end_reason=None, commitment=base_comm)
-                _apply_entry_change(gid, reopened, "goal", "reopen_before_deadline_on_counterevidence", fb_ref_for_change)
+                reopened = replace(new_e, state="adopted", end_reason=None, commitment=base_comm,
+                                   satisfied_fact_time=None, satisfied_learned_time=None, satisfaction_ev_refs=())
+                _apply_entry_change(gid, reopened, "goal", "reopen_before_deadline_on_counterevidence",
+                                    fb_ref_for_change or cev.get("source_ref"))
                 protected_ids.add(gid)
-                continue
             else:
-                # 截止后得知原目标未按时达成：保留原到期记录，另立独立补救目标（新时间范围，不合并 goal_id）
-                expired_entry = replace(new_e, state="closed", end_reason="expired_unfulfilled_at_deadline",
-                                        interval_complete=True, commitment=prior_e.commitment)
-                _apply_entry_change(gid, expired_entry, "goal", "late_failure_preserve_expiry", fb_ref_for_change)
-                _spawn_remedy_goal(cur, notes, prior_entries, prior_e, view, new_goal_fallback_deadline(now))
-                continue
-
-        # 仍在采纳但已超过截止且本人知道未达成（收到迟到失败反馈）
-        late_fb = next((fb for fb in fb_for_goal if fb.kind == "late_failure_notice"), None)
-        now = view.perceived_time
-        if late_fb is not None and e2.state not in ("closed",) and e2.goal.deadline is not None and now is not None and now > e2.goal.deadline:
-            expired_entry = replace(new_e, state="closed", end_reason="expired_unfulfilled_at_deadline")
-            _apply_entry_change(gid, expired_entry, "goal", "late_failure_preserve_expiry", late_fb.source_ref)
-            _spawn_remedy_goal(cur, notes, prior_entries, e2, view, new_goal_fallback_deadline(now))
+                is_false_basis = cev["kind"] == "false_basis"
+                end_reason = "satisfaction_basis_corrected" if is_false_basis else "fulfillment_lost_after_satisfaction"
+                closed_e = replace(new_e, state="closed", end_reason=end_reason,
+                                   satisfied_fact_time=e2.satisfied_fact_time,
+                                   satisfied_learned_time=e2.satisfied_learned_time,
+                                   satisfaction_ev_refs=e2.satisfaction_ev_refs)
+                _apply_entry_change(gid, closed_e, "goal", end_reason, fb_ref_for_change or cev.get("source_ref"))
             continue
 
-        # 本人当前自评达成（可信收据或信念已满足）：停止本轮追求，保留责任与旧承诺来源
+        # 仍在采纳但已超过截止且本人收到迟到失败反馈（且本人当前未自评达成）
+        late_fb = next((fb for fb in fb_for_goal if fb.kind == "late_failure_notice"), None)
+        now = view.perceived_time
+        if late_fb is not None and e2.state not in ("closed",) and e2.goal.deadline is not None and now is not None and now > e2.goal.deadline and se["status"] is not Status.TRUE:
+            expired_entry = replace(new_e, state="closed", end_reason="expired_unfulfilled_at_deadline")
+            _apply_entry_change(gid, expired_entry, "goal", "late_failure_preserve_expiry", late_fb.source_ref)
+            _spawn_remedy_goal(cur, notes, prior_entries, e2, view, templates=templates)
+            continue
+
+        # 本人当前自评达成（含截止前事实满足但事后才知的迟到知悉）：停止本轮追求并记录首次满足时点与证据
         if se["status"] is Status.TRUE and e2.state != "closed":
-            closed_e = replace(new_e, state="closed", end_reason="self_satisfied")
+            closed_e = replace(new_e, state="closed", end_reason="self_satisfied",
+                               satisfied_fact_time=se.get("satisfied_fact_time"),
+                               satisfied_learned_time=se.get("satisfied_learned_time"),
+                               satisfaction_ev_refs=se.get("satisfaction_evidence_refs", ()))
             _apply_entry_change(gid, closed_e, "goal", "self_satisfied_close_pursuit", fb_ref_for_change)
             continue
 
@@ -543,12 +593,23 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                    and cur[gid].subjective_satisfied is not Status.TRUE]
     contenders = pool_active
     prior_adopted_set = set(prior_adopted_ids) - protected_ids
-    comp_summary = {"kind": "no_candidate", "winner_goal_ids": [], "tied_goal_ids": [], "deferred_goal_ids": [], "reasons": []}
+    mutex_pairs = []
+    sequential_pairs = []
+    csorted = sorted(contenders, key=lambda e: e.goal_id)
+    for i in range(len(csorted)):
+        for j in range(i + 1, len(csorted)):
+            mk = _classify_achieve_pair_mutex(csorted[i].goal, csorted[j].goal, view)
+            if mk == "simultaneous_mutex":
+                mutex_pairs.append([csorted[i].goal_id, csorted[j].goal_id])
+            elif mk == "sequential_feasible":
+                sequential_pairs.append([csorted[i].goal_id, csorted[j].goal_id])
+    comp_summary = {"kind": "no_candidate", "winner_goal_ids": [], "tied_goal_ids": [], "deferred_goal_ids": [],
+                    "reasons": [], "mutual_exclusion_goal_pairs": [], "sequential_compatible_pairs": sequential_pairs}
 
     if contenders:
         contends = time_capacity is not None and len(contenders) > time_capacity
-        if not contends:
-            # 可并存：旧采纳继续，未采纳的合格候选一并采纳
+        need_contention = contends or bool(mutex_pairs)
+        if not need_contention:
             new_winners = []
             winner_ids = []
             for e in contenders:
@@ -565,19 +626,12 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                     winner_ids.append(e.goal_id)
             comp_summary = {"kind": "coexist" if len(winner_ids) > 1 else "sole_candidate",
                             "winner_goal_ids": sorted(set(winner_ids)), "newly_adopted_goal_ids": sorted(new_winners),
-                            "tied_goal_ids": [], "deferred_goal_ids": [],
+                            "tied_goal_ids": [], "deferred_goal_ids": [], "mutual_exclusion_goal_pairs": [],
+                            "sequential_compatible_pairs": sequential_pairs,
                             "reasons": [{"rule": "goals_compatible_or_capacity_sufficient",
                                          "time_capacity": time_capacity, "candidate_count": len(contenders)}]}
         else:
-            # 时段/办理机会争用：预期结果未互斥也争用同一时段；互斥目标同样进入比较但理由分开标注
-            mutex_pairs = []
-            csorted = sorted(contenders, key=lambda e: e.goal_id)
-            for i in range(len(csorted)):
-                for j in range(i + 1, len(csorted)):
-                    a, b = csorted[i].goal, csorted[j].goal
-                    if a.object_id == b.object_id and a.axis == b.axis and a.goal_type == b.goal_type == "achieve" and a.expected_value != b.expected_value:
-                        mutex_pairs.append((csorted[i].goal_id, csorted[j].goal_id))
-
+            # 时段争用或同刻单值互斥：都走竞争裁决而非并存；互斥对与非重叠先后顺序对分别记录
             def prio_key(e):
                 # 维度 1：可及时办理办法中最早关闭窗口的紧迫度（数字越大越紧迫；无及时办法给低固定键）
                 ends = []
@@ -618,7 +672,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                 comp_summary = {
                     "kind": "contention_choice", "winner_goal_ids": [chosen.goal_id], "newly_adopted_goal_ids": [chosen.goal_id] if chosen.goal_id not in prior_adopted_set else [],
                     "tied_goal_ids": [], "deferred_goal_ids": sorted(e.goal_id for e in contenders if e.goal_id != chosen.goal_id),
-                    "mutual_exclusion_goal_pairs": [list(p) for p in mutex_pairs],
+                    "mutual_exclusion_goal_pairs": [list(p) for p in mutex_pairs], "sequential_compatible_pairs": [list(p) for p in sequential_pairs],
                     "reasons": [{"rule": basis, "winner_priority_tag": chosen.goal.priority_tag,
                                  "priority_order": list(profile.priority_order),
                                  "accepted_tradeoff": f"当前时段优先 {chosen.goal.priority_tag}，其余候选保留而非放弃"}],
@@ -638,7 +692,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                     comp_summary = {
                         "kind": "inertia_continue", "winner_goal_ids": [chosen.goal_id], "newly_adopted_goal_ids": [],
                         "tied_goal_ids": [], "deferred_goal_ids": sorted(e.goal_id for e in contenders if e.goal_id != chosen.goal_id),
-                        "mutual_exclusion_goal_pairs": [list(p) for p in mutex_pairs],
+                        "mutual_exclusion_goal_pairs": [list(p) for p in mutex_pairs], "sequential_compatible_pairs": [list(p) for p in sequential_pairs],
                         "reasons": [{"rule": "inertia_prior_commitment", "inertia_on_tie": True,
                                      "source_commitment_adopted_at": chosen.commitment.adopted_at if chosen.commitment else None}],
                     }
@@ -653,7 +707,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                     comp_summary = {
                         "kind": "undecided_tie", "winner_goal_ids": [], "newly_adopted_goal_ids": [],
                         "tied_goal_ids": sorted(top_ids), "deferred_goal_ids": sorted(g for g in {e.goal_id for e in contenders} - top_ids),
-                        "mutual_exclusion_goal_pairs": [list(p) for p in mutex_pairs],
+                        "mutual_exclusion_goal_pairs": [list(p) for p in mutex_pairs], "sequential_compatible_pairs": [list(p) for p in sequential_pairs],
                         "reasons": [{"rule": "no_decisive_basis_no_enumeration_pick", "inertia_on_tie": strategy.inertia_on_tie,
                                      "reason": "无优先先后且无适用旧承诺，保留未决不靠顺序选一个"}],
                     }
@@ -677,36 +731,52 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         for e in final_entries)
 
     next_intent = None
+    deferred_intent = None
     win_ids = list(comp_summary.get("winner_goal_ids", ()))
     if len(win_ids) == 1:
         we = next((e for e in final_entries if e.goal_id == win_ids[0] and e.state == "adopted"), None)
         if we is not None and we.available_method_ids:
-            cand_methods = [methods_by_id[mid] for mid in we.available_method_ids if mid in methods_by_id]
-            if cand_methods:
-                chosen_m = sorted(cand_methods, key=lambda m: (m.window.end if m.window.end is not None else 10 ** 9, m.method_id))[0]
+            sched_now_set = {r["method_id"] for r in all_method_rows
+                             if r.get("goal_id") == we.goal_id and r.get("schedulable_now")}
+            cand_all = [methods_by_id[mid] for mid in we.available_method_ids if mid in methods_by_id]
+            cand_sched = [m for m in cand_all if m.method_id in sched_now_set] if (time_capacity is None or time_capacity > 0) else []
+            if cand_sched:
+                chosen_m = sorted(cand_sched, key=lambda m: (m.window.end if m.window.end is not None else 10 ** 9, m.method_id))[0]
                 next_intent = {
                     "method_id": chosen_m.method_id, "action_type": chosen_m.action_type,
                     "window": chosen_m.window.to_dict(), "window_end": chosen_m.window.end,
                     "permission_authority": chosen_m.permission_authority, "for_goal_id": we.goal_id,
-                    "is_proposal_only": True, "executed": False,
+                    "is_proposal_only": True, "executed": False, "schedulable_now": True,
+                }
+            elif cand_all:
+                later_m = sorted(cand_all, key=lambda m: (m.window.end if m.window.end is not None else 10 ** 9, m.method_id))[0]
+                deferred_intent = {
+                    "method_id": later_m.method_id, "action_type": later_m.action_type,
+                    "window": later_m.window.to_dict(), "window_end": later_m.window.end,
+                    "permission_authority": later_m.permission_authority, "for_goal_id": we.goal_id,
+                    "reason": "insufficient_time_capacity_now", "schedulable_now": False,
+                    "is_future_intention_only": True, "is_proposal_only": True, "executed": False,
                 }
 
     return DecisionPreview(
         subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
         strategy_digest=strat_digest, preview_context=p_ctx,
-        next_step_intention=next_intent,
+        next_step_intention=next_intent, deferred_action_intention=deferred_intent,
+        review_progress=(), review_context_digest=bctx_digest,
         subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
         ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
         triggered=True, trigger_reason="triggered_review", completion="complete",
-        reviews_performed=len(ordered_considered), deliberations=len(ordered_considered),
+        reviews_performed=reviews_now, deliberations=reviews_now,
         drives=tuple(sorted(inst["drives"], key=lambda d: d.gap_id)), attributions=attributions,
         proposed_entries=final_entries, proposed_revisions=tuple(revs),
         competition_summary=comp_summary, method_assessment=tuple(all_method_rows),
         analysis_candidates=analysis_candidates, unsupported_proposals=rejected_ext,
         pending_review_keys=(), metrics={
             "rule_checks": rule_checks, "candidates_generated": len(inst["goals"]) + len(accepted_ext) + len(inquiry_goals),
-            "reviews_performed": len(ordered_considered), "deliberations": len(ordered_considered),
+            "reviews_performed": reviews_now, "deliberations": reviews_now,
             "unconsidered_candidates": unconsidered_count, "budget": review_budget,
+            "cumulative_reviews": len(ordered_considered),
+            "review_progress_invalidated": review_progress_invalidated,
         },
     )
 
@@ -729,19 +799,99 @@ def new_goal_fallback_deadline(now):
     return now + 1
 
 
-def _spawn_remedy_goal(cur, notes, prior_entries, old_entry, view, new_deadline):
+def _classify_achieve_pair_mutex(a: GoalSpec, b: GoalSpec, view) -> str | None:
+    """区分同刻单值互斥（simultaneous_mutex）与可先后实现（sequential_feasible）；非排他轴不同取值不互斥。"""
+    if a.goal_type != "achieve" or b.goal_type != "achieve":
+        return None
+    if a.object_id != b.object_id or a.axis != b.axis or a.expected_value == b.expected_value:
+        return None
+    if a.axis not in view.exclusive_axes:
+        return None
+    lo_a = a.window_start
+    hi_a = a.window_end if a.window_end is not None else a.deadline
+    lo_b = b.window_start
+    hi_b = b.window_end if b.window_end is not None else b.deadline
+    overlap = (hi_a is None or lo_b is None or hi_a >= lo_b) and (hi_b is None or lo_a is None or hi_b >= lo_a)
+    return "simultaneous_mutex" if overlap else "sequential_feasible"
+
+
+def _propositions_of_ref(view, ref: str) -> list:
+    """把可见引用（ev_id / obs_id / msg_id）解析为可见命题列表 `(axis, subject, value, negate, fact_time)`。"""
+    out = []
+    for b in view.beliefs:
+        for e in b.evidence:
+            if e.ev_id == ref:
+                out.append((b.axis, b.subject, e.value, not e.support, e.fact_time))
+    if out:
+        return out
+    for coll in (view.observations, view.messages):
+        for item in coll:
+            if (getattr(item, "obs_id", None) == ref) or (getattr(item, "msg_id", None) == ref):
+                cdict = dict(item.content)
+                for c in cdict.get("claims", ()) or ():
+                    if len(c) >= 5:
+                        out.append((c[0], c[1], c[2], bool(c[3]), c[4]))
+                return out
+    return out
+
+
+def _counterevidence_info(goal: GoalSpec, prior_entry: GoalEntry, view, fb_for_goal) -> dict | None:
+    """仅当存在针对目标完成命题/原满足依据的有效反证、且当前信念不再为 True 时返回反证摘要；否则返回 None。"""
+    if view.belief_status(goal.axis, goal.object_id, goal.expected_value) is Status.TRUE:
+        return None
+    c_fts = []
+    src_ref = None
+    for fb in fb_for_goal:
+        if fb.kind != "correction_evidence":
+            continue
+        for ax, subj, val, negate, ft in _propositions_of_ref(view, fb.source_ref):
+            is_counter = (ax == goal.axis and subj == goal.object_id and
+                          ((negate and val == goal.expected_value) or
+                           (not negate and val != goal.expected_value and goal.axis in view.exclusive_axes)))
+            if is_counter:
+                c_fts.append(ft)
+                src_ref = src_ref or fb.source_ref
+    retracted_hit = False
+    prior_refs = set(prior_entry.satisfaction_ev_refs)
+    if prior_refs:
+        for rev in view.revisions:
+            if prior_refs & set(rev.retracted_ev_ids):
+                retracted_hit = True
+                c_fts.append(None)
+    if not c_fts and not retracted_hit:
+        return None
+    non_none_fts = [ft for ft in c_fts if ft is not None]
+    max_ft = max(non_none_fts) if non_none_fts else None
+    kind = "lost_later" if (prior_entry.satisfied_fact_time is not None and max_ft is not None
+                            and max_ft > prior_entry.satisfied_fact_time) else "false_basis"
+    return {"kind": kind, "fact_time": max_ft, "source_ref": src_ref}
+
+
+def _spawn_remedy_goal(cur, notes, prior_entries, old_entry, view, templates=()):
+    """仅在当前模板显式声明 `remedy_deadline_offset` 规则且目标有办法来源时派生补救目标；否则不凭空派生。"""
     old_g = old_entry.goal
+    tpl = next((t for t in templates if old_g.template_id and t.template_id == old_g.template_id and t.version == old_g.template_version), None)
+    if tpl is None:
+        tpl = next((t for t in sorted(templates, key=lambda x: (x.template_id, x.version))
+                    if t.axis == old_g.axis and t.goal_type == old_g.goal_type), None)
+    if tpl is None or tpl.remedy_deadline_offset is None or tpl.remedy_deadline_offset <= 0:
+        return
+    method_ids = tuple(old_g.method_ids) or tuple(tpl.method_ids)
+    if not method_ids:
+        return
+    now = view.perceived_time
+    if now is None:
+        return
+    new_deadline = now + tpl.remedy_deadline_offset
     remedy_goal = GoalSpec(
         subject_id=old_g.subject_id, goal_type="achieve", object_id=old_g.object_id,
         axis=old_g.axis, expected_value=old_g.expected_value, deadline=new_deadline,
-        source_tags=tuple(sorted(set(old_g.source_tags) | {"drive"})), sources=old_g.sources,
+        source_tags=old_g.source_tags, sources=old_g.sources,
         template_id=old_g.template_id, template_version=old_g.template_version,
         wording=f"补救：{old_g.object_id} 的 {old_g.axis} 重新达标", priority_tag=old_g.priority_tag,
-        method_ids=old_g.method_ids, remedy_of_goal_id=old_g.goal_id,
+        method_ids=method_ids, remedy_of_goal_id=old_g.goal_id,
     )
-    # 若补救目标语义键（含新期限）已存在则复用；否则追加新条目，绝不覆盖原到期目标
     if remedy_goal.goal_id not in cur:
-        now = view.perceived_time
         cur[remedy_goal.goal_id] = GoalEntry(
             goal=remedy_goal, state="candidate", considered=False, entry_version=1,
             subjective_satisfied=Status.UNKNOWN, progress_status=Status.UNKNOWN, commitment=None)
