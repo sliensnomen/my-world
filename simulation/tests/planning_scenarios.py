@@ -7,7 +7,8 @@ from simulation.cognition import BeliefClaim
 from simulation.execution import EffectiveWorld
 
 import planning_fixture as fx
-from simulation.planning import PendingReconciliationError, PlanSession
+from simulation.planning import (PendingReconciliationError, PlanSession, restore_plan_session,
+                                  save_plan_checkpoint)
 
 # 每个用例只声明环境/输入差异（policy、初始隐藏位置、可见性规则、投递改期、外部信号、预算与故障注入点）。
 CASE_ENV_SPECS = {
@@ -94,8 +95,10 @@ def compute_oracle(session, branch, base_exec_count=0):
     return {"messages": messages, "attempts": attempts, "commits": commits, "final_custodian": final_c}
 
 
-def run_a_case(case_id: str) -> ScenarioResult:
-    spec = CASE_ENV_SPECS[case_id]
+def run_a_case(case_id: str, *, visibility_override=None) -> ScenarioResult:
+    spec = dict(CASE_ENV_SPECS[case_id])
+    if visibility_override is not None:
+        spec["visibility"] = visibility_override
     mgr, br, _ = fx.make_lamp_world(c_place=spec["c_place"], visibility_mode=spec["visibility"],
                                     history_id=f"hist-{case_id.lower()}-a")
     sess = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config(spec["b_policy"]))
@@ -180,6 +183,9 @@ def run_a_case(case_id: str) -> ScenarioResult:
                      "selection_type": sp_b.step.selection_type, "wait_reason": sp_b.step.wait_reason,
                      "has_ticket": sp_b.ticket is not None,
                      "b_msgs_count": len(vb_t2.messages)}
+    sp_a_t2_check = sess.preview_step("a")
+    notes["t2_after_b_si_a"] = sess.build_subject_plan_input("a").to_json()
+    notes["t2_after_b_wait_a"] = (sp_a_t2_check.step.selection_type, sp_a_t2_check.step.wait_reason)
     if sp_b.ticket is not None:
         if spec["fault"] == "sync_after_execute_before_observe":
             orig_sync = br.sync_cognition
@@ -254,6 +260,12 @@ def run_a_case(case_id: str) -> ScenarioResult:
         "end_reason": sp_a3.step.end_reason, "guard_status": sp_a3.step.guard_status,
         "has_ticket": sp_a3.ticket is not None,
     }
+    si_a_pre = sess.build_subject_plan_input("a")
+    notes["pre_a3_si_json"] = si_a_pre.to_json()
+    notes["pre_a3_menu_keys"] = [it["action"]["key"] for it in si_a_pre.to_dict()["menu"]["menu"]]
+    notes["pre_a3_step_json"] = sp_a3.step.to_json()
+    notes["pre_a3_basis_json"] = __import__("json").dumps(
+        sp_a3.step.to_dict()["visible_basis"], ensure_ascii=False, sort_keys=True)
 
     if sp_a3.ticket is not None:
         if spec["zero_step_first"]:
@@ -273,6 +285,10 @@ def run_a_case(case_id: str) -> ScenarioResult:
               "receipt_replayed": out_a3.replayed})
     else:
         tlog("T3 甲停在等待（无写票也不纯进度）", "a", {"wait_reason": sp_a3.step.wait_reason}, {})
+
+    notes["post_a3_view_json"] = br.cognition.view_for("a").to_json()
+    notes["post_a3_step_json"] = sess.preview_step("a").step.to_json()
+    notes["post_a3_si_json"] = sess.build_subject_plan_input("a").to_json()
 
     # T4 截止信号与迟到消息：外部报时投递后各自按可见证据重审（不触发第二轮补救计划）
     br.advance_clock(4)
@@ -298,3 +314,227 @@ def run_a_case(case_id: str) -> ScenarioResult:
     oracle = compute_oracle(sess, br)
     return ScenarioResult(case_id=case_id, manager=mgr, branch=br, session=sess,
                           oracle=oracle, trace=trace, notes=notes)
+
+
+def goal_biz_snapshot(session):
+    out = {}
+    for sid, ledger in sorted(session.goal_book.ledgers.items()):
+        out[sid] = [(e.goal_id, e.state, e.subjective_satisfied.value, e.progress_status.value,
+                     e.end_reason, e.satisfied_fact_time, e.satisfied_learned_time)
+                    for e in ledger.entries]
+    return out
+
+
+def world_effects_ordered(branch):
+    return [(r.proposal.actor, r.proposal.event_type, r.proposal.participant("receiver"),
+             tuple(r.proposal.objects), r.proposal.location) for r in branch.runtime.execution_records()]
+
+
+def visible_messages_summary(branch):
+    out = []
+    deliveries = list(branch.cognition.deliveries())
+    for m in branch.cognition.messages():
+        d_for_m = [d for d in deliveries if d.message_id == m.message_id]
+        receivers = tuple(sorted(d.receiver for d in d_for_m))
+        d_at = tuple(sorted((d.receiver, d.deliver_at) for d in d_for_m))
+        out.append((m.sender, m.claimed_sender, receivers, d_at,
+                    tuple(sorted((c.axis, c.subject, c.value, bool(c.negate)) for c in m.claims)),
+                    m.text))
+    return out
+
+
+def run_bounded_variant(mode: str) -> dict:
+    assert mode in ("full", "multi_preview", "zero_budget", "checkpoint")
+    mgr, br, _ = fx.make_lamp_world(c_place="office", visibility_mode="participants",
+                                    history_id=f"hist-bounded-{mode}")
+    sess = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config("cooperate"))
+    preview_calls_extra = 0
+
+    def commit_previewed(sid, *, zero_first=False):
+        nonlocal preview_calls_extra
+        if mode == "multi_preview":
+            for _ in range(5):
+                sp_pre = sess.preview_step(sid)
+                preview_calls_extra += 1
+        sp = sess.preview_step(sid)
+        if sp.ticket is None:
+            return None
+        if zero_first or mode == "zero_budget":
+            out0 = sess.commit_step(sp.ticket, step_budget=0)
+            assert not out0.executed and out0.receipt is None and out0.no_change
+        return sess.commit_step(sp.ticket)
+
+    # T1
+    sess.review("a")
+    commit_previewed("a")
+    if mode == "checkpoint":
+        bnd1 = save_plan_checkpoint(sess)
+        sess = restore_plan_session(mgr, br, bnd1)
+
+    # T2
+    br.advance_clock(2)
+    br.deliver_due()
+    sess.review("b")
+    commit_previewed("b")
+    if mode == "checkpoint":
+        bnd2 = save_plan_checkpoint(sess)
+        sess = restore_plan_session(mgr, br, bnd2)
+
+    # T3
+    br.advance_clock(3)
+    fx.send_external_time_signal(br, to_subjects=("a",), at_time=3, tag="d-t3")
+    br.deliver_due()
+    if mode == "zero_budget":
+        sess.review("a", review_budget=0)
+    sess.review("a")
+    commit_previewed("a")
+
+    # T4 观察
+    br.advance_clock(4)
+    fx.send_external_time_signal(br, to_subjects=("a", "b"), at_time=4, tag="d-t4")
+    br.deliver_due()
+    sess.review("a")
+    sess.review("b")
+
+    from simulation.execution import EffectiveWorld
+    ew = EffectiveWorld(br.runtime)
+    return {
+        "world_effects": world_effects_ordered(br),
+        "visible_messages": visible_messages_summary(br),
+        "views": {sid: br.cognition.view_for(sid).to_json() for sid in ("a", "b")},
+        "goal_biz": goal_biz_snapshot(sess),
+        "final_world": {(ax, s): ew.effective(ax, s).value for ax, s in (("custodian", "lamp"), ("location", "lamp"), ("location", "a"), ("location", "b"))},
+        "metrics": sess.metrics,
+        "exec_count": br.runtime.execution_count(),
+        "plan_msg_receipts": len([r for r in sess.plan_book.receipts if r.effect_kind == "message"]),
+    }
+
+
+def run_archive_inquiry_mini():
+    from simulation.cognition import BeliefClaim
+    from simulation.motivation import GoalTemplate, MethodInfo, MotivationStrategy, SubjectProfile
+    from simulation.opportunity import KnownMethod, Window
+    from simulation.planning import (EffectBinding, Guard, Node, PlanTemplate, PlanSession,
+                                    SessionConfig, TemplateRegistry, compile_template)
+    from simulation import load_world_state
+    from simulation.runtime import create_runtime
+    from simulation.history import HistoryManager
+    import tempfile
+    from pathlib import Path
+
+    tmp = Path(tempfile.mkdtemp(prefix="pr09-archive-mini-"))
+    fx._TEMP_DIRS.append(str(tmp))
+    (tmp / "entries").mkdir(parents=True)
+    (tmp / "entries" / "p.md").write_text(fx._card("p", "character"), encoding="utf-8")
+    (tmp / "entries" / "q.md").write_text(fx._card("q", "character"), encoding="utf-8")
+    (tmp / "entries" / "topic-one.md").write_text(fx._card("topic-one", "concept"), encoding="utf-8")
+    rt = create_runtime(load_world_state(tmp))
+    rt.advance_clock(1)
+    mgr = HistoryManager()
+    br = mgr.create_root(rt, history_id="hist-archive-mini", execution_rules=(), visibility_rules=())
+    br.grant_initial("p", [BeliefClaim("inquiry_need", "topic-one", "need_copy", fact_time=1)], at_time=1)
+    br.grant_initial("q", [BeliefClaim("archive_ready", "topic-one", "yes", fact_time=1)], at_time=1)
+
+    gt_p = GoalTemplate("gt-ask-archive", 1, "inquire", "archive_answer", "any-answer", "prio-ask",
+                        "relation_commitment", trigger_beliefs=(("inquiry_need", "topic-one", "need_copy"),),
+                        deadline_from="explicit", explicit_deadline=5, method_ids=("m_ask",))
+    gt_q = GoalTemplate("gt-answer-archive", 1, "achieve", "reply_goal_state", "done", "prio-answer",
+                        "role_institution", trigger_beliefs=(("inquiry_request", "topic-one", "asked"),),
+                        deadline_from="explicit", explicit_deadline=5, method_ids=("m_reply",))
+
+    w_ask = Window(1, 1, duration=0)
+    w_reply = Window(2, 2, duration=0)
+    mi_ask = MethodInfo("m_ask", "inquiry_message", w_ask, duration=1, required_role="inquirer",
+                        params=(("receiver", "q"), ("topic", "topic-one"), ("request_code", "$param:request_code"), ("deliver_at", 2)))
+    mi_reply = MethodInfo("m_reply", "inquiry_reply", w_reply, duration=1, required_role="archivist",
+                          params=(("receiver", "p"), ("topic", "topic-one"), ("request_code", "$param:request_code"), ("deliver_at", 3)))
+    kms = tuple(
+        KnownMethod(m.action_type, m.method_id, m.window,
+                    params_template=tuple((k, "literal", (v,)) for k, v in m.params))
+        for m in (mi_ask, mi_reply)
+    )
+
+    b_ask = EffectBinding(
+        action_type="inquiry_message", kind="message",
+        param_keys=("receiver", "topic", "request_code", "deliver_at"), receiver_param="receiver",
+        claims=(("inquiry_request", "$param:topic", "asked", False),
+                ("request_code", "$param:topic", "$param:request_code", False)),
+        update_mode="accept")
+    b_reply = EffectBinding(
+        action_type="inquiry_reply", kind="message",
+        param_keys=("receiver", "topic", "request_code", "deliver_at"), receiver_param="receiver",
+        claims=(("archive_answer", "$param:topic", "denied-copy", False),
+                ("archive_refusal", "$param:request_code", "refused", False)),
+        update_mode="accept")
+
+    g_ref_ans = Guard("g-refusal-answer", "message_match",
+                      (("axis", "archive_refusal"), ("value", "refused"), ("subject", "$param:request_code")))
+    pt_p = PlanTemplate(
+        template_id="pt-archive-inquiry", version=1, owner_role="inquirer",
+        goal_template_id="gt-ask-archive", entry="n_ask",
+        param_keys=("request_code",), param_sources=(("request_code", ("public_request_code",)),),
+        nodes=(
+            Node("n_ask", "send", next="n_await_answer", method_id="m_ask", action_type="inquiry_message"),
+            Node("n_await_answer", "await", next="n_choose_answer", wake_guards=(g_ref_ans,), timeout_at=4),
+            Node("n_choose_answer", "choose", cases=((g_ref_ans, "n_end_answered"),), else_target="n_end_timeout"),
+            Node("n_end_answered", "end", end_reason="archive_refusal_answer_received"),
+            Node("n_end_timeout", "end", end_reason="archive_inquiry_timeout"),
+        ),
+    )
+    pt_q = PlanTemplate(
+        template_id="pt-archive-reply", version=1, owner_role="archivist",
+        goal_template_id="gt-answer-archive", entry="n_reply",
+        param_keys=("request_code",),
+        param_sources=(("request_code", ("message_claim_value", "inquiry_request", "asked", "request_code")),),
+        nodes=(
+            Node("n_reply", "send", next="n_end_q", method_id="m_reply", action_type="inquiry_reply"),
+            Node("n_end_q", "end", end_reason="archive_reply_message_sent"),
+        ),
+    )
+    registry = TemplateRegistry(methods=(mi_ask, mi_reply), bindings=(b_ask, b_reply))
+    for t in (pt_p, pt_q):
+        registry.register(t)
+
+    prof_p = SubjectProfile("p", roles=("inquirer",), known_object_ids=("topic-one", "q"),
+                            sources=(("relation_commitment", "mini-p"),))
+    prof_q = SubjectProfile("q", roles=("archivist",), known_object_ids=("topic-one", "p"),
+                            sources=(("role_institution", "mini-q"),))
+    cfg = SessionConfig(
+        profiles=(prof_p, prof_q),
+        goal_templates_by_subject=(("p", (gt_p,)), ("q", (gt_q,))),
+        methods=(mi_ask, mi_reply), known_methods=kms,
+        strategy=MotivationStrategy(), plan_registry=registry, bindings=(b_ask, b_reply),
+        repertoire=(("p", "pt-archive-inquiry", 1, "initial-repertoire", "mini-lib"),
+                    ("q", "pt-archive-reply", 1, "initial-repertoire", "mini-lib")),
+        time_capacity=1,
+    )
+    sess = PlanSession.start(mgr, str(br.history_id), config=cfg)
+
+    sess.review("p")
+    sp1 = sess.preview_step("p")
+    sess.commit_step(sp1.ticket)
+    br.advance_clock(2)
+    br.deliver_due()
+    sess.review("q")
+    sp2 = sess.preview_step("q")
+    sess.commit_step(sp2.ticket)
+    br.advance_clock(3)
+    br.deliver_due()
+    sess.review("p")
+    sp3 = sess.preview_step("p")
+    if sp3.ticket is not None:
+        sess.commit_step(sp3.ticket)
+
+    view_p = br.cognition.view_for("p")
+    return {
+        "exec_count": br.runtime.execution_count(),
+        "msg_envelopes": len(br.cognition.messages()),
+        "pr09_msg_count": len([r for r in sess.plan_book.receipts if r.effect_kind == "message"]),
+        "pr09_event_count": len([r for r in sess.plan_book.receipts if r.effect_kind == "event"]),
+        "p_current_answer": view_p.current_value("archive_answer", "topic-one"),
+        "p_step_selection": sp3.step.selection_type,
+        "p_plan_end_reason": sp3.step.end_reason or next((i.end_reason for i in sess.plan_book.instances if i.owner_id == "p"), None),
+        "p_goal_status": [e.subjective_satisfied.value for e in sess.goal_book.ledger_for("p").entries],
+        "p_plan_ended": next(i.status for i in sess.plan_book.instances if i.owner_id == "p"),
+        "choose_same_fn": sess is not None,
+    }

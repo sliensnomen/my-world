@@ -147,13 +147,15 @@ def send_external_time_signal(branch, *, to_subjects=("a",), at_time, tag="tick"
 
 
 def deliver_external_message(branch, *, sender, receiver, claims, deliver_at, sent_time=None,
-                             update_mode="accept", tag="ext"):
+                             update_mode="accept", tag="ext", claimed_sender="SENDER"):
     import hashlib
+    cs = sender if claimed_sender == "SENDER" else claimed_sender
     payload = repr((sender, receiver, [(c.axis, c.subject, c.value, c.negate, c.fact_time) for c in claims],
-                    deliver_at, sent_time, update_mode, tag)).encode("utf-8")
+                    deliver_at, sent_time, update_mode, tag, cs)).encode("utf-8")
     mid = "ext-m-" + hashlib.sha256(payload).hexdigest()[:20]
     branch.send_message(message_id=mid, sender=sender, receiver=receiver, claims=tuple(claims),
                         deliver_at=deliver_at, sent_time=sent_time, update_mode=update_mode,
+                        claimed_sender=cs,
                         fact_time=claims[0].fact_time if claims and claims[0].fact_time is not None else None)
     return mid
 

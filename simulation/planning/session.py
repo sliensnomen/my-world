@@ -106,7 +106,7 @@ class SessionConfig:
         ats = [b.action_type for b in bs]
         if len(set(ats)) != len(ats):
             raise PlanningInputError("SessionConfig.bindings 含重复 action_type")
-        object.__setattr__(self, "bindings", bs)
+        object.__setattr__(self, "bindings", tuple(sorted(bs, key=lambda b: (b.action_type, b.kind))))
 
         rep_norm = []
         seen_rep = set()
@@ -280,12 +280,12 @@ class PlanSession:
         self._pending_commands: dict = {}
         self._completed_commands: dict = {}
         for r in initial_command_receipts:
-            self._completed_commands[r.command_id] = (None, r)
+            self._completed_commands[r.command_id] = (r.request_digest, r)
         self._stats = {
-            "reviews": 0, "preview_calls": 0, "choose_calls": 0, "commit_calls": 0,
+            "reviews": 0, "preview_calls": 0, "choose_calls": 0, "route_checks": 0, "commit_calls": 0,
             "progress_commits": 0, "message_sends": 0, "event_attempts": 0,
             "duplicates_replayed": 0, "waits": 0, "reconciliations": 0, "step_budget_zero": 0,
-            "window_missed": 0,
+            "window_missed": 0, "restores": 0,
         }
         self._stats_lock = threading.Lock()
 
@@ -700,6 +700,7 @@ class PlanSession:
         self._assert_branch_active()
         step, ticket, _, _ = self._compute_preview_bundle(subject_id, goal_id=goal_id, plan_id=plan_id)
         self._stats["preview_calls"] += 1
+        self._stats["choose_calls"] += 1
         if step.selection_type in ("wait", "need_review"):
             self._stats["waits"] += 1
         return StepPreview(step=step, ticket=ticket)
@@ -932,6 +933,7 @@ class PlanSession:
                 )
 
             # 重新选路与完整规范化对比（同一纯函数 choose_step 与同一预览束构造函数）
+            self._stats["route_checks"] += 1
             step_re, ticket_re, eff_re, inst_eff_re = self._compute_preview_bundle(
                 ticket.subject_id, goal_id=inst_base_for_version.goal_id, plan_id=None)
             if step_re.to_json() != ticket.step_json:
@@ -1166,6 +1168,124 @@ class PlanSession:
         if ledger is None:
             return None
         return next((e for e in ledger.entries if e.goal_id == goal_id), None)
+
+    def build_subject_plan_input(self, subject_id: str, *, goal_id=None, plan_id=None):
+        """只读导出当前时刻的 SubjectPlanInput（供主体侧检查、差分与对照；不暴露后台字段）。"""
+        self._assert_session_current()
+        subj_in, _ = self._project_subject_and_meta(subject_id, goal_id=goal_id, plan_id=plan_id)
+        return subj_in
+
+    def save_plan_checkpoint(self, *, reason="PR09 配套检查点"):
+        """便捷入口：等价于调用 checkpoint.save_plan_checkpoint(self)。"""
+        from .checkpoint import save_plan_checkpoint as _save
+        return _save(self, reason=reason)
+
+    def start_alternative_plan(self, subject_id: str, *, goal_id: str, template_id=None, template_version=None,
+                               reason: str = "alternative_route", public_seq=None) -> PlanInstance:
+        """换方案另立实例并保留 supersedes 链：旧活跃实例标 superseded，新实例放 PlanBook，一次纯计划书替换。"""
+        from .errors import PlanningInputError as _PIE
+        if not reason or not isinstance(reason, str):
+            raise _PIE("reason 必须是非空字符串")
+        self._assert_session_current()
+        self._assert_branch_active()
+        holder = self._holder()
+        with holder.lock:
+            if self._pending_commands:
+                raise PendingReconciliationError("字段 pending_reconciliation 待核对期间禁止切换方案")
+            old_inst = self._plan_book.active_for_goal(subject_id, goal_id)
+            if goal_id is None:
+                raise _PIE("goal_id 必须非空")
+            tid = template_id or (old_inst.template_id if old_inst is not None else None)
+            tver = template_version or (old_inst.template_version if old_inst is not None else None)
+            if tid is None or tver is None:
+                raise _PIE("无既有计划替代时必须显式给出 template_id 与 template_version")
+            learned = [r for r in self.config.repertoire_for(subject_id) if r[1] == tid and r[2] == tver]
+            if not learned:
+                raise _PIE("字段 repertoire_boundary 替代方案模板不在本人已学清单中")
+            tpl = self.config.plan_registry.get(tid, tver)
+            public_seq = (_next_public_seq(self._plan_book, subject_id) if public_seq is None else public_seq)
+            if isinstance(public_seq, bool) or not isinstance(public_seq, int) or public_seq < 1:
+                raise _PIE("public_seq 必须是 >= 1 的整数")
+            req_code = public_request_code_for(subject_id, public_seq)
+            params_d, unresolved, _ = instantiate_plan_params(tpl, view=self._branch.cognition.view_for(subject_id),
+                                                               owner_id=subject_id, request_code=req_code)
+            if unresolved:
+                raise _PIE(f"替代方案参数来源尚未就绪：{unresolved}")
+            old_pid_ref = old_inst.plan_id if old_inst is not None else None
+            old_src = old_inst.template_source if old_inst is not None else learned[0][3]
+            new_pid = compute_plan_id(subject_id, goal_id, tpl.template_id, tpl.version, public_seq, old_pid_ref)
+            new_inst = PlanInstance(
+                plan_id=new_pid, owner_id=subject_id, goal_id=goal_id, template_id=tpl.template_id,
+                template_version=tpl.version, template_digest=tpl.digest(), params=tuple(params_d.items()),
+                node_id=tpl.entry, progress_version=1, request_code=req_code, used_attempts=0,
+                end_reason=None, status="active", supersedes=old_pid_ref, step_seq=0,
+                public_seq=public_seq, template_source=old_src, subject_progress=None,
+            )
+            if old_inst is not None:
+                old_sup = replace(old_inst, status="superseded", end_reason="superseded_by_alternative_plan")
+                instances = [i for i in self._plan_book.instances if i.plan_id != old_inst.plan_id] + [old_sup, new_inst]
+            else:
+                instances = list(self._plan_book.instances) + [new_inst]
+            base_pv = old_inst.progress_version if old_inst is not None else 1
+            rcpt = StepReceipt(
+                command_id=f"pcmd-{digest(['pr09-plan-replace', self._plan_book.book_version, new_pid])[:32]}",
+                request_digest=digest({"reason": reason, "old": (old_inst.to_dict() if old_inst else None), "new": new_inst.to_dict()}),
+                subject_id=subject_id, plan_id=(old_inst.plan_id if old_inst else new_inst.plan_id),
+                node_id=(old_inst.node_id if old_inst else new_inst.node_id),
+                action=None, decision={"selection_type": "progress", "reason": reason},
+                effect_kind="progress", message_id=None, event_id=None,
+                plan_version_before=base_pv, plan_version_after=base_pv,
+                result=("plan_superseded" if old_inst else "plan_template_instantiated"),
+                clock_now=self._branch.runtime.clock().now,
+            )
+            self._plan_book = PlanBook(book_version=self._plan_book.book_version + 1,
+                                       instances=tuple(instances),
+                                       receipts=tuple(self._plan_book.receipts) + (rcpt,))
+            self._stats["progress_commits"] += 1
+            return new_inst
+
+    @classmethod
+    def _install_restored(cls, manager, branch, config: SessionConfig, goal_book: MotivationBook,
+                          plan_book: PlanBook, source_plan_cp_id: str) -> "PlanSession":
+        """仅供 checkpoint.restore_plan_session 在全部核验通过后调用：安装新代次写会话并使旧会话与旧票失效。"""
+        from .errors import PlanCheckpointError
+        holder = _holder_for(manager, str(branch.history_id))
+        with holder.lock:
+            if branch.lifecycle != "active" or branch.read_only:
+                raise SessionFrozenError(f"分支 {branch.history_id} 非活跃可写状态，不能安装恢复会话")
+
+            def biz_ledgers(gb):
+                out = {}
+                for sid, l in gb.ledgers.items():
+                    out[sid] = (l.ledger_version, [e.to_dict() for e in l.entries], list(l.pending_review_keys))
+                return out
+
+            old_tok = holder.active_token
+            old_sess = old_tok.session if old_tok is not None else None
+            if old_sess is not None and not old_sess._closed:
+                plan_same = canon(old_sess._plan_book.to_dict()) == canon(plan_book.to_dict())
+                ledgers_same = biz_ledgers(old_sess._goal_book) == biz_ledgers(goal_book)
+                if not (plan_same and ledgers_same):
+                    raise PlanCheckpointError(
+                        "字段 plan_checkpoint_stale_overwrite 目标分支已有状态不一致的活跃会话，"
+                        "拒绝用旧计划包原地覆盖（回到过去请走指定检查点子支）")
+                old_sess._invalidate_for_restore(f"restored_from_plan_checkpoint:{source_plan_cp_id}")
+                old_tok.session = None
+
+            holder.next_generation += 1
+            tok = _SessionToken(holder.next_generation)
+            sess = cls(manager=manager, branch=branch, config=config, goal_book=goal_book,
+                       plan_book=plan_book, generation=tok.generation, token=tok,
+                       initial_command_receipts=tuple(plan_book.receipts))
+            tok.session = sess
+            holder.active_token = tok
+            sess._restored_from_plan_checkpoint_id = source_plan_cp_id
+            if old_sess is not None:
+                for k in sess._stats:
+                    sess._stats[k] = int(old_sess._stats.get(k, 0))
+            sess._stats["restores"] = int(sess._stats.get("restores", 0)) + 1
+            # 恢复后不补造旧意向：_applied 保持空字典，必须重新 review
+            return sess
 
 
 @dataclass(frozen=True)
