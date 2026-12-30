@@ -81,7 +81,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
   - **主动改意（`mind_changed`）**：默认只允许 `origin_kind="intrinsic"`（`source_ref` 为 `intrinsic:...` 内在决定标识）或 `origin_kind="intervention"`（`source_ref` 为 `intervention:...` 且 `reason_label` 非空的明确外部干预）；拿外部家信 `ev-1` 包装成主动放弃会在输入核验被拒绝（G79、G81）。原有 G18/G37/G46/G48 正对照已改用真实投递的批准未到账/拒信消息，G53 主动改意改用内在来源。
   - 办法受阻（申请被拒/窗口关闭）：`failure_policy="keep_goal"` 保留目标与采纳状态继续追（只把受阻办法移出可用列表）；`"cautious_pause"` 在唯一办法且无未受阻替代办法时暂缓。一次受挫不改变人格或长期责任，也不把拒信等同于放弃口粮目标（G17、M06）。
   - 批准未到账：`approved_unpaid` 只更新办法进度 `method_progress`，自评不因此变 `True`，不关闭目标；本人自评达成关闭（`self_satisfied`）与客观交付分离（G18）。
-  - **R14 完成事实与审议频率无关原则**：在没有新增人物行动、干预或其他因果差异的前提下，相同证据历史必须产生相同的目标完成事实判断；允许修订日志、审议次数和账本版本不同，但业务完成结论不能随审议批次改变。`evaluate_subjective_goal` 对 `achieve` 按**纯证据**计算：在当前信念满足目标值（`belief_status` 为 `True`）的前提下，取所有「当前仍相信在该 `fact_time` 成立」的事实窗口中最早的 `fact_time` 作为 `satisfied_fact_time`（不继承旧账本里已被推翻的时点，也不看旧 `end_reason`）；`progress_status` 反映当前状态是否满足，`subjective_satisfied`/`met_on_time` 反映按 `goal.deadline` 对照是否按时满足。引擎对 `achieve` 的生命周期分支按同一组纯证据规则统一收敛：当前满足且按时→`closed`/`self_satisfied`（`True`/`True`/满足时点）；当前满足但满足时点晚于截止→`closed`/`satisfied_after_deadline_late`（`False`/`True`/实际迟到满足时点，已是 `expired_unfulfilled_at_deadline` 的原到期记录保留原到期口径）；当前不再满足→只有有效反证才撤销完成型关闭并按截止前后分派。非 `achieve` 目标（`maintain`/`avoid`/`inquire`）同样保留通用达成关闭：只要判据 `status` 为 `True`（`maintain` 须时段完整、`avoid` 区间覆盖合规、`inquire` 已自认查明答案），未关闭条目即关闭为 `closed`/`self_satisfied`、`pursuing=False`（`subjective_satisfied=True` 时绝不留在 `adopted` 继续追求，G99）。当 `achieve` 当前已不再满足但证据中仍存在过去事实时点窗口当前为 True 时，曾经达成时点直接从纯证据历史读出（不依赖是否在中途审议过）：若随后更晚事实时点发生状态丧失，无论 T2 是否审议过，最终都收敛为 `closed`/`fulfillment_lost_after_satisfaction`、保留曾经达成时点 `satisfied_fact_time=2`、`progress_status=False`（`曾经达成` 看 `satisfied_fact_time`、`按时达成` 看该时点 ≤ `deadline`、`目前满足` 看 `progress_status` 三问分开，G100）。因此 T2 错收据→T4 更正→T5 真到货在「T5 一次审议」「T4、T5 分次审议」以及 7 种不同审议/预算中途日程下都得到同一个业务五元组（`closed, satisfied_after_deadline_late, False, True, 5`）；T3 到货 T5 获知得到 `satisfied_fact_time=3` 且按时 `True/True`；T1 位置更正不推翻仍成立的 T2 满足（保持 `2` 按时）（G94、G95）。
+  - **完成事实五问唯一事实源原则（含 R14 及再审丢失修复）**：是否曾经达成（当前仍有效的历史证据窗口）、首次达成时间（最早仍有效满足时点 `satisfied_fact_time`，当前不满足时也不清空）、获知时间（该窗口支持证据的接收时间 `satisfied_learned_time`）、是否按时达成（首次达成时点对照 `goal.deadline` 的 `met_on_time`）、当前是否满足（当前信念窗口 `progress_status`）——**全部只在 `criteria.py` 的 `evaluate_subjective_goal` 中按当前证据一次算出**（连同 `ever_satisfied` 标记），`engine.py` 的 `achieve` 生命周期分支只负责决定 `state`/`end_reason`/是否继续追求（`pursuing`）并直接引用 `se` 的这些字段，**不再重算或覆盖满足字段，消除「判据清空 + 部分分支补找」双路径**。因此：① T2 送达、T4 转走时，无论 T2 是否中途审议、经历多少次零预算或再审一次无反馈审议，都收敛到同一业务字段（`closed`/`fulfillment_lost_after_satisfaction`、`satisfied_fact_time=2`、`satisfied_learned_time=2`、`progress_status=False`）；② 原依据已被更正否定且当前无其他有效满足窗口（`satisfaction_basis_corrected`）时，当前满足时点按统一证据源为 None（原旧时点保留在修订 `before` 供审计）；③ 迟到满足 `satisfied_after_deadline_late` 记实际迟到满足时点（如 5）与对应获知时间；④ 客观非瞬时维持/避免区间、零预算幂等待审与 R14 7 日程矩阵原则继续成立（G94/G95/G102，另经 200 条随机审议/预算日程压力核对视图指纹唯一且业务字段完全一致——只有审计计数用的 `entry_version` 因历史变更次数不同而不同）。
   - 达成时点与三判断补充（与 R14 纯证据规则配合）：先前自认达成关闭（`self_satisfied`）的目标改判时**分开判断①原完成依据是否仍有效（查 `satisfied_fact_time` 事实时点上的信念状态、原满足证据是否被撤回、反证是否针对原时点或更早）、②原期限是否满足、③当前状态是否满足（用 `prior_entry=None` 重算当前窗口的满足事实时点，不继承旧 T2 时点）**，三者不互相覆盖：
     - 原依据有效且无后来丧失 → 保持原关闭与满足时点不动（无关天气或后续确认不篡改首次达成）；
     - 原依据有效但出现更晚事实时点的状态丧失证据且当前不再满足 → `fulfillment_lost_after_satisfaction`（保留原 `satisfied_fact_time`，曾经按时达成）；
@@ -179,6 +179,12 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
   - **零预算允许**：接收消息、更新证据信念（经 PR04 正式投递）、对已被有效反证推翻的 `self_satisfied` 条目撤销其有效完成标记（`end_reason="satisfaction_basis_invalidated_pending_review"`）、写入修订 `before`/`after` 并把该目标列入 `pending_review_keys` 等待重审。
   - **零预算不允许**：重新把目标改回 `adopted` 追求承诺、选出竞争赢家、生成下一步行动意向或记实际竞争审议次数——`review_budget=0` 现在**一律返回 `completion="budget-exhausted"`**（不再只在部分条件下触发）、`reviews_performed=0`、`next_step_intention=None`、`winner_goal_ids=[]`。
   - **重复零预算幂等与待审义务保持（R19）**：已被标为 `satisfaction_basis_invalidated_pending_review` 的条目在下一次或多次零预算中继续列入 `pending_review_keys`，不自动消除待审义务、不重新采纳，也不重复递增 `entry_version` 或账本版本（幂等）。给到正预算（如 `review_budget=1`）恢复重审时，凭借视图修订记录（原满足证据撤回）与待审标记重开目标，得到与「一次直接预算重审」完全相同的业务五元组（`G98` 与 `G101` 对连续 1、2、3 次零预算都验证通过）。
+
+### 源头统一与待审一致性收尾（G102，针对「再审丢失曾经/获知时间 + 标记与待审列表不一致」）
+
+- **唯一事实源**：`criteria.py` 的 `evaluate_subjective_goal` 现在对 `achieve` 无条件计算 `ever_satisfied`、`satisfied_fact_time`（最早有效满足时点，当前不满足也保留）、`satisfied_learned_time`（对应证据 `learned_time`）、`met_on_time`（时点对照期限）、`progress_status`（当前信念窗口），并返回 `ever_satisfied`；`engine.py` 基础刷新直接写 `se` 的满足字段，所有生命周期分支只做 `state`/`end_reason`/`pursuing` 裁决，不再出现某条路径重找时点、另一条路径用 `None` 覆盖。
+- **待审标记与 `pending_review_keys` 不变量**：凡条目 `end_reason == "satisfaction_basis_invalidated_pending_review"`，在预算未完成返回与 `apply_decision` 落账两层都把其 `goal_id` 并入 `pending_review_keys`；完整预算完成路径会把待审标记条目转为正常生命周期结束原因并清空 `pending_review_keys`，杜绝「标记为等待重审但待审列表为空」（G102 对零预算→部分预算→满预算链逐步核验，并在完成后断言无遗留标记且待审为空）。
+- **G102 覆盖**：任务书同款 2（是否 T2 提前审议）× 3（0/1/5 次零预算）× 2（是否再审一次）= **12 种运行方式** 交叉矩阵，断言最终 `view.fingerprint()` 完全一致、12 行业务字段（状态、关闭原因、曾经达成时点、获知时间、当前是否满足、按时自评、是否追求）完全相同；另附预算暂停恢复链的标记不变量检查。修复前本矩阵在本仓库实测复现了再审一次后 `satisfied_fact_time` 由 2 变 `None` 的分叉，修复后 12/12 收敛同一结果。
 
 ### 第四轮审计修复覆盖（G99–G101，对应 R17–R19）
 
@@ -295,7 +301,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | SM21 | `templates.py:40` | `if st is Status.TRUE:` → `if st is not Status.FALSE:` | G06 | `G06_only_roster_goal` | 0→1 |
 | SM22 | `input.py:67` | `"ledger_version": self.ledger_version,` → `"ledger_version": self.ledger_version, "ledger_digest": self.ledger_dige` | G75 | `G75_raw_proposer_dict_identical_across_branches` | 0→1 |
 
-结果与还原：22/22 全部按预定标签命中（干净基线全部 `rc=0`、变异后全部 `rc=1`）。还原由临时副本用完即删保证；最终干净 HEAD 下套件 G01–G101 共 **101** 项全通过，第四轮官方探针 8/8 PASS、第三轮 14/14 PASS、第二轮 8/8 PASS（退出码均为 0）。
+结果与还原：22/22 全部按预定标签命中（干净基线全部 `rc=0`、变异后全部 `rc=1`）。还原由临时副本用完即删保证；最终干净 HEAD 下套件 G01–G102 共 **102** 项全通过，第四轮官方探针 8/8 PASS、第三轮 14/14 PASS、第二轮 8/8 PASS（退出码均为 0）。
 
 ## 现在明确做不到的事
 
@@ -327,6 +333,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | 世界前缀摘要与账本生产实例血统 | `binding.py`、`ledger.py`（`GoalLedger.branch_runtime_id`）、`apply.py` / `checkpoint.py` 血统核验 | G55–G59、G63、G85–G87 |
 | 可见反馈映射规则与极性/文本候选边界 | `feedback.py`（`FeedbackRule`、`DEFAULT_FEEDBACK_MAPPING`、`validate_feedback_events`）、`engine.py`（`FeedbackEvent`、`unverified_feedback_candidates`） | G79–G81、G90、G24 |
 | 完成事实纯证据判据与审议频率无关收敛 | `criteria.py`（`evaluate_subjective_goal`）、`engine.py`（`achieve` 统一生命周期分支） | G66、G67、G89、G94（7 日程矩阵）、G95 |
+| 满足五问唯一事实源与待审标记一致性 | `criteria.py`（`evaluate_subjective_goal` 唯一事实源）、`engine.py`（`achieve` 生命周期只引用 `se`）、`apply.py`（待审列表兜底并集） | G102（12 矩阵+暂停恢复链）、G94/G100/G101 |
 | 非达成通用关闭、纯证据曾经达成时点与零预算幂等待审 | `engine.py`（非 `achieve` 关闭分支、`achieve` 历史时点分支、零预算无条件闸口） | G99–G101、G17–G20、G98 |
 | 菜单 `ActionRef` 键与内容一致性核验 | `input.py`（`SubjectMotivationInput.__post_init__`）、`engine.py`（`_bind_method_to_menu`） | G97、G76–G78、G39 |
 | 外部提议严格绑定与可见引用解析 | `proposal.py`（`validate_external_proposals`、`describe_visible_ref`） | G23、G44、G82–G84 |
