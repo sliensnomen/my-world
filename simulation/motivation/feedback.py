@@ -10,7 +10,11 @@ from .templates import resolve_ref_token
 
 @dataclass(frozen=True)
 class FeedbackRule:
-    """一种反馈类型的来源规则（调用方可复制替换后经 `feedback_mapping` 传入修改）。"""
+    """一种反馈类型的来源规则（调用方可复制替换后经 `feedback_mapping` 传入修改）。
+
+    注意：`text_any_keywords` 等文本字段仅作候选分类元数据，纯文本反馈永远只进候选解释，
+    任何关键词都不直接产生正式拒绝、批准、关闭或放弃结果（R10）。
+    """
 
     kind: str
     allowed_ref_types: tuple = ("evidence", "observation", "message")
@@ -23,6 +27,7 @@ class FeedbackRule:
     require_method_match: bool = False
     method_claim_subject_is_method_id: bool = False
     allowed_origin_kinds: tuple = ("perception",)
+    allow_text_candidate: bool = True
 
     def __post_init__(self):
         if not isinstance(self.kind, str) or not self.kind:
@@ -100,8 +105,15 @@ def _time_ok(ft, perceived_time) -> bool:
     return ft is None or perceived_time is None or ft <= perceived_time
 
 
-def validate_feedback_events(view, fb_list, *, vis_refs, rules_by_kind, entry_for_fn, profile, templates) -> None:
-    """逐条核验反馈来源类型、可见引用、证据种类、命题/对象/申请绑定、时间与接收人。不符抛 `SubjectInputError`。"""
+def validate_feedback_events(view, fb_list, *, vis_refs, rules_by_kind, entry_for_fn, profile, templates):
+    """核验反馈并返回 `(formal_fbs, text_candidates)`。
+
+    - 结构化来源要求命题极性为肯定断言（非 negate）且匹配规则/对象/申请/时间；
+    - 纯文本来源（无结构化 claims）只作为候选解释 `text_candidates` 返回，绝不产生正式反馈效果；
+    - 非法引用、方法串接、显式 claim 不符或未来事实时点抛 `SubjectInputError`。
+    """
+    formal_list = []
+    candidate_notes = []
     for fb in fb_list:
         rule = rules_by_kind.get(fb.kind)
         if rule is None:
@@ -113,10 +125,12 @@ def validate_feedback_events(view, fb_list, *, vis_refs, rules_by_kind, entry_fo
         if fb.origin_kind == "intrinsic":
             if not fb.source_ref.startswith("intrinsic:") or not fb.source_ref[len("intrinsic:"):]:
                 raise SubjectInputError("origin_kind=intrinsic 的反馈 source_ref 须为非空 'intrinsic:<说明>' 标识")
+            formal_list.append(fb)
             continue
         if fb.origin_kind == "intervention":
             if not fb.source_ref.startswith("intervention:") or not fb.reason_label:
                 raise SubjectInputError("origin_kind=intervention 的反馈须用 'intervention:...' 标识并填写非空 reason_label 以便审计")
+            formal_list.append(fb)
             continue
 
         # perception：外部已获知信息，必须在本人当前 SubjectView 可见引用中
@@ -177,19 +191,30 @@ def validate_feedback_events(view, fb_list, *, vis_refs, rules_by_kind, entry_fo
             claim_ok = any((p[0], p[1]) in allowed_pairs and _time_ok(p[4], view.perceived_time) for p in match_props)
         elif rule.allowed_claim_axes:
             claim_ok = any(
+                (not p[3]) and  # 结构化命题极性必须为肯定断言；negate=True（“未被拒绝”）不得当拒绝
                 p[0] in rule.allowed_claim_axes and
                 (not rule.allowed_claim_values or p[2] in rule.allowed_claim_values) and
                 (not rule.method_claim_subject_is_method_id or p[1] == fb.method_id) and
                 _time_ok(p[4], view.perceived_time)
                 for p in match_props)
 
-        # 文本兜底：仅在允许纯文本来源（默认出处无结构化主张时）且文本命中规则关键词时生效；已给显式 claim 时不绕过
-        text_ok = False
-        if fb.claim is None and rule.text_any_keywords and r_type in ("message", "observation") and text:
-            no_claims = (desc["claim_count"] == 0) if rule.text_only_when_no_claims else True
-            text_ok = bool(no_claims and any(kw in text for kw in rule.text_any_keywords))
+        if claim_ok:
+            formal_list.append(fb)
+            continue
 
-        if not (claim_ok or text_ok):
-            raise SubjectInputError(
-                f"反馈 {fb.kind!r} 的出处内容（命题/对象/办法关联/关键词）与规则不匹配：ref={fb.source_ref!r}，"
-                f"可见命题轴={sorted({p[0] for p in props})}，拒绝仅凭可见引用包装反馈含义")
+        # 纯文本无结构化主张来源：只允许保留为候选解释，禁止任何关键词直接触发正式拒绝/批准/关闭/放弃
+        if (r_type in ("message", "observation") and desc["claim_count"] == 0 and text and fb.claim is None):
+            if rule.allow_text_candidate:
+                candidate_notes.append({
+                    "source_ref": fb.source_ref, "kind": fb.kind, "goal_id": fb.goal_id,
+                    "method_id": fb.method_id, "mode": "natural_language_candidate",
+                    "text": text[:200], "reason": "natural_language_candidate_only_no_keyword_direct_formal_effect",
+                })
+                continue
+            raise SubjectInputError(f"反馈 {fb.kind!r} 策略禁止文本候选，且纯文本来源不能作为正式反馈")
+
+        raise SubjectInputError(
+            f"反馈 {fb.kind!r} 的出处命题/对象/办法关联/极性与规则不匹配：ref={fb.source_ref!r}，"
+            f"可见命题={[(p[0], p[2], p[3]) for p in props]}，拒绝把否定命题或不匹配内容包装为正式反馈")
+
+    return tuple(formal_list), tuple(candidate_notes)

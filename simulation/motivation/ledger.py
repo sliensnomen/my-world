@@ -69,6 +69,7 @@ class GoalLedger:
     review_progress: tuple = ()
     review_context_digest: str = ""
     branch_runtime_id: str = ""
+    review_cache: tuple = ()
 
     def __post_init__(self):
         if not isinstance(self.subject_id, str) or not self.subject_id:
@@ -95,6 +96,8 @@ class GoalLedger:
             raise MotivationLedgerError(f"非法 last_decision_origin：{self.last_decision_origin!r}")
         rp = tuple(sorted((str(k), str(v)) for k, v in self.review_progress))
         object.__setattr__(self, "review_progress", rp)
+        object.__setattr__(self, "review_cache", tuple(sorted(
+            (freeze_json(dict(item)) for item in self.review_cache), key=lambda d: d["goal_id"])))
 
     @property
     def version(self) -> int:
@@ -131,6 +134,7 @@ class GoalLedger:
             "review_progress": [[k, v] for k, v in self.review_progress],
             "review_context_digest": self.review_context_digest,
             "branch_runtime_id": self.branch_runtime_id,
+            "review_cache": thaw_json(self.review_cache),
         }
 
     @classmethod
@@ -184,6 +188,7 @@ class GoalLedger:
                 review_progress=tuple(tuple(x) for x in d.get("review_progress", ())),
                 review_context_digest=d.get("review_context_digest", ""),
                 branch_runtime_id=d.get("branch_runtime_id", ""),
+                review_cache=tuple(d.get("review_cache", ())),
             )
         except (KeyError, TypeError, ValueError) as e:
             raise MotivationLedgerError(f"ledger 文档字段非法：{e}") from e

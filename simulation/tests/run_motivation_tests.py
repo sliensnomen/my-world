@@ -586,7 +586,8 @@ def check_g17_method_failure_keep_vs_pause_policy():
     c = CognitionEngine(rt)
     grant_letter(c)
     c.send_message(message_id="m-rej-text", sender="superior", receiver="officer",
-                   text="预支申请不予批准", claims=(), deliver_at=1, sent_time=1, update_mode="record_only")
+                   text="预支申请不予批准", claims=[BeliefClaim("method_outcome", "request_advance", "rejected", fact_time=1)],
+                   deliver_at=1, sent_time=1, update_mode="record_only")
     c.deliver_due()
     v2 = c.view_for("officer")
     msg_ref = v2.messages[-1].msg_id
@@ -1662,7 +1663,8 @@ def check_g37_experiment_c_full():
     led_base = ledger_after(p_base, initial_ledger("officer", "h-cmp"))
     # 真实投递拒信消息并用其本地 msg_id 作拒绝反馈出处（不再用家信信念 ev_id 冒充）
     c_t1.send_message(message_id="m-g37-real-rej", sender="superior", receiver="officer",
-                      text="预支申请不予批准", claims=(), deliver_at=1, sent_time=1, update_mode="record_only")
+                      text="预支申请不予批准", claims=[BeliefClaim("method_outcome", "request_advance", "rejected", fact_time=1)],
+                      deliver_at=1, sent_time=1, update_mode="record_only")
     c_t1.deliver_due()
     v_t1 = c_t1.view_for("officer")
     fb_src = next(m.msg_id for m in v_t1.messages if dict(m.content).get("text") == "预支申请不予批准")
@@ -3615,19 +3617,20 @@ def check_g80_r4_valid_feedback_positive_controls_and_claim_time_checks():
     assert dict(e_unp.method_progress).get("request_advance") == "approved_unpaid" and e_unp.subjective_satisfied is not Status.TRUE, \
         "字段 G80_valid_approved_unpaid_positive_control 合法批准未到账正对照更新办法进度但不自评达成"
 
-    # 文本型拒信（无 claims，只有文字）也可作拒信来源，但家信文字不能冒充拒信
+    # 纯文本无 claims 消息（含“未获批准”关键词）：按 R10 只保留为候选解释，不直接置办法被拒
     c.send_message(message_id="m-r4-text-only-rej", sender="superior", receiver="officer",
                    claims=(), text="申请未获批准", deliver_at=1, sent_time=1, update_mode="record_only")
     c.deliver_due()
     v_text = c.view_for("officer")
-    txt_ref = v_text.messages[-1].msg_id
+    txt_ref = next(m.msg_id for m in v_text.messages if dict(m.content).get("text") == "申请未获批准")
     p_txt = preview_decision(
         build_input_for(v_text, prof, led0), strategy=MotivationStrategy(failure_policy="keep_goal"),
         templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A,
         feedback=(FeedbackEvent(kind="method_rejected", source_ref=txt_ref, goal_id=fgid, method_id="request_advance"),),
         time_capacity=1, trigger_kind="explicit_review")
-    assert dict(next(e for e in p_txt.proposed_entries if e.goal_id == fgid).method_progress).get("request_advance") == "rejected", \
-        "字段 G80_text_only_rejection_positive_control 纯文本合法拒信正对照可用"
+    assert dict(next(e for e in p_txt.proposed_entries if e.goal_id == fgid).method_progress).get("request_advance") != "rejected" and \
+        any(c.get("source_ref") == txt_ref for c in p_txt.unverified_feedback_candidates), \
+        "字段 G80_text_only_candidate_only_no_formal_effect 纯文本按 R10 只留候选解释而不直接产生办法被拒"
 
     # 显式 claim 与出处命题不符拒绝
     expect_raises(SubjectInputError, lambda: run_fb(FeedbackEvent(
@@ -3694,28 +3697,29 @@ def check_g81_r4_mind_change_intrinsic_or_intervention_and_editable_mapping():
                                 value="suspended", origin_kind="intrinsic"),),
         time_capacity=1, trigger_kind="explicit_review"), "G81_intrinsic_bad_source_ref_rejected")
 
-    # 显式可编辑反馈映射：默认拒信关键词不认「特殊退回暗号」，自定义映射加该关键词后同一消息被接受
+    # 显式可编辑反馈映射：结构化拒信取值白名单默认识别 "rejected"；自定义映射新增 "custom_blocked" 后放行该结构化反馈
     rt2 = make_runtime(clock=1)
     c2 = CognitionEngine(rt2)
     c2.grant_initial("officer", [BeliefClaim("family_food_short", "family", "yes", fact_time=1)], at_time=1)
-    c2.send_message(message_id="m-code-phrase", sender="superior", receiver="officer", claims=(),
-                    text="特殊退回暗号已触发", deliver_at=1, sent_time=1, update_mode="record_only")
+    c2.send_message(message_id="m-custom-status", sender="superior", receiver="officer",
+                    claims=[BeliefClaim("method_outcome", "request_advance", "custom_blocked", fact_time=1)],
+                    deliver_at=1, sent_time=1, update_mode="record_only")
     c2.deliver_due()
     v2 = c2.view_for("officer")
     inp2 = build_input_for(v2, prof, led)
     fb2 = FeedbackEvent(kind="method_rejected", source_ref=v2.messages[-1].msg_id, goal_id=fgid, method_id="request_advance")
     expect_raises(SubjectInputError, lambda: preview_decision(
         inp2, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A, feedback=(fb2,),
-        time_capacity=1, trigger_kind="explicit_review"), "G81_custom_phrase_rejected_by_default_mapping")
+        time_capacity=1, trigger_kind="explicit_review"), "G81_custom_claim_value_rejected_by_default_mapping")
     custom = list(DEFAULT_FEEDBACK_MAPPING)
     old_rule = next(r for r in custom if r.kind == "method_rejected")
     from dataclasses import replace as _r
-    custom_rule = _r(old_rule, text_any_keywords=tuple(old_rule.text_any_keywords) + ("特殊退回暗号",))
+    custom_rule = _r(old_rule, allowed_claim_values=tuple(old_rule.allowed_claim_values) + ("custom_blocked",))
     custom = [custom_rule if r.kind == "method_rejected" else r for r in custom]
     p_custom = preview_decision(inp2, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A,
                                 feedback=(fb2,), feedback_mapping=custom, time_capacity=1, trigger_kind="explicit_review")
     assert dict(next(e for e in p_custom.proposed_entries if e.goal_id == fgid).method_progress).get("request_advance") == "rejected", \
-        "字段 G81_editable_mapping_override_effective 自定义反馈映射生效后被默认拒绝的来源可按规则接受"
+        "字段 G81_editable_mapping_override_effective 自定义结构化反馈映射生效后可扩展识别新的申请状态值"
 
 
 def check_g82_r4_external_proposal_template_value_method_and_version_binding():
@@ -3953,6 +3957,241 @@ def _r_apply_with_feedback(b, ledger, fb, strategy):
 
 
 
+def check_g89_r9_corrected_basis_and_late_arrival_three_judgments():
+    mgr, br, prof, l2, gid = _r2_closed_food_at_t2("h-r9-three")
+    for tick, place, ft in ((4, "office", 2), (5, "family-home", 5)):
+        br.send_message(message_id=f"m-r9-{tick}", sender="kin", receiver="officer",
+                        claims=[BeliefClaim("location", "food-parcel", place, fact_time=ft)],
+                        deliver_at=tick, sent_time=1, update_mode="correct" if tick == 4 else "accept")
+        br.advance_clock(tick)
+        br.deliver_due()
+        if tick == 4:
+            corr_ref = br.cognition.view_for("officer").messages[-1].msg_id
+    v5 = br.cognition.view_for("officer")
+    assert v5.belief_status("location", "food-parcel", "family-home", fact_time=2) is Status.FALSE and \
+        v5.belief_status("location", "food-parcel", "family-home", fact_time=5) is Status.TRUE and \
+        v5.belief_status("location", "food-parcel", "family-home") is Status.TRUE, \
+        "字段 G89_fixture_beliefs_two_facts 同命题在事实时点 2 为 False、时点 5 与当前为 True"
+
+    fb = FeedbackEvent(kind="correction_evidence", source_ref=corr_ref, goal_id=gid)
+    inp = build_input_for(v5, prof, l2)
+    p = preview_decision(inp, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                         methods=METHOD_INFOS_A, time_capacity=1, feedback=(fb,), trigger_kind="explicit_review")
+    out = apply_decision(br, inp, p, l2, profile=prof, strategy=MotivationStrategy(),
+                         templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A)
+    e = next(x for x in out.ledger.entries if x.goal_id == gid)
+    assert not (e.end_reason == "self_satisfied" and e.satisfied_fact_time == 2), \
+        "字段 G89_no_false_t2_ontime_kept 已纠正 T2 收据后 T5 迟到到货不得保留 T2 按时自评完成"
+    assert e.end_reason == "satisfied_after_deadline_late" and e.satisfied_fact_time == 5 and \
+        e.subjective_satisfied is not Status.TRUE and e.progress_status is Status.TRUE, \
+        f"字段 G89_three_judgments_fields_separate 当前状态满足/原期限未按时/新满足时点 5 三字段须分开：{e.to_dict()}"
+    assert any(r.goal_id == gid and str(r.before.get("end_reason")) == "self_satisfied" and \
+               r.before.get("satisfied_fact_time") == 2 for r in out.ledger.revisions), \
+        "字段 G89_prior_false_closure_in_history 原 T2 关闭记录保留在修订历史 before 中供审计"
+
+    # 正对照：若没有 T4 更正（原依据仍有效），T5 仅追加确认消息不改写 T2 按时达成
+    _, br_ok, prof_ok, l2_ok, gid_ok = _r2_closed_food_at_t2("h-r9-ok")
+    br_ok.send_message(message_id="m-r9-confirm", sender="kin", receiver="officer",
+                       claims=[BeliefClaim("location", "food-parcel", "family-home", fact_time=5)],
+                       deliver_at=5, sent_time=1, update_mode="accept")
+    br_ok.advance_clock(5)
+    br_ok.deliver_due()
+    po = preview_decision(build_input_for(br_ok.cognition.view_for("officer"), prof_ok, l2_ok), strategy=MotivationStrategy(),
+                          templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1,
+                          trigger_kind="explicit_review")
+    eo = next(x for x in po.proposed_entries if x.goal_id == gid_ok)
+    assert eo.end_reason == "self_satisfied" and eo.satisfied_fact_time == 2, \
+        "字段 G89_valid_basis_later_confirm_not_overwritten 原依据未推翻时迟到确认不篡改首次按时达成"
+
+
+def check_g90_r10_polarity_and_natural_language_candidate_boundary():
+    mgr, b, l1 = start_probe_r2("h-r10-probe")
+    gid = l1.entries[0].goal_id
+    prof = make_profile()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+
+    # 1. 结构化命题 negate=True（“申请未被拒绝”）：极性否定不得产生拒绝反馈
+    b.send_message(message_id="m-r10-neg-struct", sender="superior", receiver="officer",
+                   claims=[BeliefClaim("method_outcome", "request_advance", "rejected", negate=True, fact_time=1)],
+                   deliver_at=1, sent_time=1, update_mode="accept", text="")
+    b.deliver_due()
+    v_neg = b.cognition.view_for("officer")
+    assert v_neg.belief_status("method_outcome", "request_advance", "rejected") is Status.FALSE
+    expect_raises(SubjectInputError, lambda: preview_decision(
+        build_input_for(v_neg, prof, l1), strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A,
+        feedback=(FeedbackEvent(kind="method_rejected", source_ref=v_neg.messages[-1].msg_id, goal_id=gid,
+                                method_id="request_advance"),),
+        time_capacity=1, trigger_kind="explicit_review"), "G90_structured_negated_polarity_rejected")
+
+    # 2. 自然语言“没有拒绝”：不产生正式拒绝、不丢申请办法，保留为候选解释
+    b.send_message(message_id="m-r10-text-neg", sender="superior", receiver="officer",
+                   claims=[], deliver_at=1, sent_time=1, update_mode="accept", text="主管说没有拒绝，请等待答复")
+    b.deliver_due()
+    v_txt = b.cognition.view_for("officer")
+    txt_ref = next(m.msg_id for m in v_txt.messages if dict(m.content).get("text") == "主管说没有拒绝，请等待答复")
+    inp_txt = build_input_for(v_txt, prof, l1)
+    fb_txt = FeedbackEvent(kind="method_rejected", source_ref=txt_ref, goal_id=gid, method_id="request_advance")
+    p_txt = preview_decision(inp_txt, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A,
+                             feedback=(fb_txt,), time_capacity=1, trigger_kind="explicit_review")
+    out_txt = apply_decision(b, inp_txt, p_txt, l1, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A)
+    e_txt = next(e for e in out_txt.ledger.entries if e.goal_id == gid)
+    assert dict(e_txt.method_progress).get("request_advance") != "rejected" and "request_advance" in e_txt.available_method_ids, \
+        f"字段 G90_negation_text_not_formal_reject 否定语句不得导致申请被拒或丢办法：{e_txt.method_progress} {e_txt.available_method_ids}"
+    cands = tuple(getattr(p_txt, "unverified_feedback_candidates", ()) or ())
+    assert any(c.get("source_ref") == txt_ref and c.get("kind") == "method_rejected" for c in cands), \
+        f"字段 G90_text_kept_as_candidate_explanation 自然语言反馈须保留为候选解释供后续核验：{cands}"
+
+    # 3. 单关键词陷阱（含“拒绝”/“关闭”等词但语义相反）一律不直接产生正式拒绝/关闭
+    for i, (kind, text) in enumerate((
+            ("method_rejected", "请不要误传，尚未被拒"),
+            ("window_closed", "窗口没有关闭，仍在开放"),
+            ("approved_unpaid", "批准未到账说法不实，请等正式通知"))):
+        msg_id = f"m-r10-trap-{i}"
+        b.send_message(message_id=msg_id, sender="superior", receiver="officer", claims=[], text=text,
+                       deliver_at=2, sent_time=1, update_mode="record_only")
+        b.advance_clock(2)
+        b.deliver_due()
+        vv = b.cognition.view_for("officer")
+        mref = next(m.msg_id for m in vv.messages if dict(m.content).get("text") == text)
+        kwargs = {"method_id": "request_advance"} if kind != "window_closed" else {"method_id": "request_advance"}
+        pp = preview_decision(build_input_for(vv, prof, out_txt.ledger), strategy=MotivationStrategy(), templates=ts,
+                              methods=METHOD_INFOS_A,
+                              feedback=(FeedbackEvent(kind=kind, source_ref=mref, goal_id=gid, **kwargs),),
+                              time_capacity=1, trigger_kind="explicit_review")
+        ee = next(e for e in pp.proposed_entries if e.goal_id == gid)
+        mp = dict(ee.method_progress).get("request_advance")
+        bad_val = {"method_rejected": "rejected", "window_closed": "window_closed", "approved_unpaid": "approved_unpaid"}[kind]
+        assert mp != bad_val and getattr(ee, "goal_id") == gid, \
+            f"字段 G90_keyword_trap_no_formal_effect_{i} 含关键词但相反语义的文本不得产生正式 {bad_val}：{mp}"
+
+    # 4. 正对照：同消息极性为肯定（negate=False）且命题匹配 → 正常正式生效
+    b.send_message(message_id="m-r10-pos-struct", sender="superior", receiver="officer",
+                   claims=[BeliefClaim("method_outcome", "request_advance", "rejected", negate=False, fact_time=3)],
+                   deliver_at=3, sent_time=2, update_mode="accept")
+    b.advance_clock(3)
+    b.deliver_due()
+    v_pos = b.cognition.view_for("officer")
+    pos_ref = v_pos.messages[-1].msg_id
+    p_pos = preview_decision(build_input_for(v_pos, prof, out_txt.ledger), strategy=MotivationStrategy(), templates=ts,
+                             methods=METHOD_INFOS_A,
+                             feedback=(FeedbackEvent(kind="method_rejected", source_ref=pos_ref, goal_id=gid, method_id="request_advance"),),
+                             time_capacity=1, trigger_kind="explicit_review")
+    assert dict(next(e for e in p_pos.proposed_entries if e.goal_id == gid).method_progress).get("request_advance") == "rejected", \
+        "字段 G90_structured_positive_polarity_still_works 肯定极性结构化拒信正对照正常生效"
+
+
+def check_g91_r12_menu_change_zero_budget_cannot_switch_decision():
+    _, b = make_history_branch("h-r12-menu")
+    b.grant_initial("officer", [BeliefClaim("roster_pending", "officer", "yes", fact_time=1)], at_time=1)
+    prof = make_profile()
+    cfg = dict(strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A)
+    l0 = initial_ledger("officer", str(b.history_id))
+    d0 = preview_decision(build_input_for(b.cognition.view_for("officer"), prof, l0), time_capacity=1,
+                          trigger_kind="explicit_review", **cfg)
+    old = apply_decision(b, build_input_for(b.cognition.view_for("officer"), prof, l0), d0, l0,
+                         profile=prof, **cfg).ledger
+    adopted_old = {e.goal.object_id for e in old.entries if e.state == "adopted"}
+    assert adopted_old == {"food-parcel"}, f"字段 G91_fixture_initial_adopt 初始采纳口粮目标：{adopted_old}"
+
+    fewer = build_input_for(b.cognition.view_for("officer"), prof, old, infos=(ROSTER_METHOD_INFO,))
+    assert fewer.view_fingerprint == build_input_for(b.cognition.view_for("officer"), prof, old).view_fingerprint
+    d = preview_decision(fewer, time_capacity=1, trigger_kind="explicit_review", review_budget=0, **cfg)
+    led_n = apply_decision(b, fewer, d, old, profile=prof, **cfg).ledger
+    adopted = {e.goal.object_id for e in led_n.entries if e.state == "adopted"}
+    assert d.completion == "budget-exhausted" and list(d.competition_summary.get("winner_goal_ids", ())) == [] and \
+        d.reviews_performed == 0 and "office" not in adopted and adopted == adopted_old, \
+        f"字段 G91_menu_change_zero_budget_no_switch 换菜单后零预算仍 {d.completion}，采纳 {adopted}"
+
+    # 预算 1 在换菜单后也不得复用旧菜单下的部分进度
+    p_part_old = preview_decision(build_input_for(b.cognition.view_for("officer"), prof, old), time_capacity=1,
+                                  trigger_kind="explicit_review", review_budget=1, **cfg)
+    old_part = apply_decision(b, build_input_for(b.cognition.view_for("officer"), prof, old), p_part_old, old,
+                              profile=prof, **cfg).ledger
+    p_after_menu = preview_decision(build_input_for(b.cognition.view_for("officer"), prof, old_part, infos=(ROSTER_METHOD_INFO,)),
+                    time_capacity=1, trigger_kind="explicit_review", review_budget=1, **cfg)
+    assert p_after_menu.metrics.get("review_progress_invalidated") is True and \
+        list(p_after_menu.competition_summary.get("winner_goal_ids", ())) == [], \
+        "字段 G91_menu_change_invalidates_partial_progress 菜单变化后部分已审进度须失效且未审完不给胜者"
+
+
+def check_g92_r12_incremental_resume_real_criteria_call_savings():
+    import simulation.motivation.engine as engine_mod
+    # 构造 3 候选与 2 候选场景，用 monkeypatch 统计真实 evaluate_subjective_goal 调用次数（非内部自报计数）
+    def build_case(n_cand, prefix):
+        br = make_history_branch(prefix, letter=True)[1]
+        br.grant_initial("officer", [BeliefClaim("roster_pending", "officer", "yes", fact_time=1)], at_time=1)
+        vv = br.cognition.view_for("officer")
+        ts3 = (FOOD_TEMPLATE, ROSTER_TEMPLATE, GoalTemplate(
+            "inquire-g92-third", 1, "inquire", "location", "office", "inq_p", "belief_attribution",
+            trigger_beliefs=(("family_food_short", "family", "yes"),), object_override="lamp", method_ids=("check_roster",)))
+        infos3 = (FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure")),
+                  MethodInfo("probe_lamp", "probe_lamp", Window(1, 2, True, True, 1, "departure"), 1, "self"))
+        ts, infos = ts3[:n_cand], infos3[:n_cand]
+        return br, vv, ts, infos
+
+    orig_fn = engine_mod.evaluate_subjective_goal
+    calls = []
+
+    def counting_wrapper(*args, **kwargs):
+        g = args[0]
+        calls.append(g.goal_id)
+        return orig_fn(*args, **kwargs)
+
+    engine_mod.evaluate_subjective_goal = counting_wrapper
+    try:
+        # 满预算基准（3 候选）
+        br_f, vv_f, ts_f, infos_f = build_case(3, "h-g92-full")
+        prof = make_profile()
+        st = MotivationStrategy(inertia_on_tie=False)
+        led0 = initial_ledger("officer", str(br_f.history_id))
+        calls.clear()
+        pf = preview_decision(build_input_for(vv_f, prof, led0, infos=infos_f), strategy=st, templates=ts_f,
+                              methods=infos_f, time_capacity=1, review_budget=None, trigger_kind="explicit_review")
+        full_real_calls = len(calls)
+        assert pf.metrics.get("criteria_evaluations") == full_real_calls and full_real_calls > 0, \
+            "字段 G92_full_metric_equals_real_calls 满预算 criteria_evaluations 须等于真实函数调用数"
+
+        # 1+1 分两轮续跑（两候选各审 1 次后第二轮完成）
+        br_s, vv_s, ts_s, infos_s = build_case(2, "h-g92-step")
+        led = initial_ledger("officer", str(br_s.history_id))
+        calls.clear()
+        p1 = preview_decision(build_input_for(vv_s, prof, led, infos=infos_s), strategy=st, templates=ts_s,
+                              methods=infos_s, time_capacity=1, review_budget=1, trigger_kind="explicit_review")
+        r1_calls = len(calls)
+        led = apply_decision(br_s, build_input_for(vv_s, prof, led, infos=infos_s), p1, led, profile=prof,
+                             strategy=st, templates=ts_s, methods=infos_s).ledger
+        assert p1.completion == "budget-exhausted" and r1_calls == p1.metrics.get("criteria_evaluations")
+
+        calls.clear()
+        p2 = preview_decision(build_input_for(vv_s, prof, led, infos=infos_s), strategy=st, templates=ts_s,
+                              methods=infos_s, time_capacity=1, review_budget=1, trigger_kind="explicit_review")
+        r2_calls = len(calls)
+        led2 = apply_decision(br_s, build_input_for(vv_s, prof, led, infos=infos_s), p2, led, profile=prof,
+                              strategy=st, templates=ts_s, methods=infos_s).ledger
+        assert p2.completion == "complete" and p2.metrics.get("criteria_evaluations") == r2_calls and \
+            r2_calls == 0 and (r1_calls + r2_calls) <= full_real_calls, \
+            f"字段 G92_resume_real_savings_proven 续跑第二轮真实判据调用须为 0（本轮 {r2_calls}，累计 {r1_calls}+{r2_calls} vs 满预算 {full_real_calls}）"
+    finally:
+        engine_mod.evaluate_subjective_goal = orig_fn
+
+    # 结果一致性（不依赖 monkeypatch 期间 apply 内部重算不影响计数——上段 apply 在统计窗口内，重算同样用缓存，故已覆盖）
+    br_a, vv_a, ts_a, infos_a = build_case(2, "h-g92-biz-full")
+    br_b, vv_b, ts_b, infos_b = build_case(2, "h-g92-biz-step")
+    la = initial_ledger("officer", str(br_a.history_id))
+    pf2 = preview_decision(build_input_for(vv_a, prof, la, infos=infos_a), strategy=st, templates=ts_a,
+                           methods=infos_a, time_capacity=1, review_budget=None, trigger_kind="explicit_review")
+    la = apply_decision(br_a, build_input_for(vv_a, prof, la, infos=infos_a), pf2, la, profile=prof,
+                        strategy=st, templates=ts_a, methods=infos_a).ledger
+    lb = initial_ledger("officer", str(br_b.history_id))
+    for rb in (1, 1):
+        pb = preview_decision(build_input_for(vv_b, prof, lb, infos=infos_b), strategy=st, templates=ts_b,
+                              methods=infos_b, time_capacity=1, review_budget=rb, trigger_kind="explicit_review")
+        lb = apply_decision(br_b, build_input_for(vv_b, prof, lb, infos=infos_b), pb, lb, profile=prof,
+                            strategy=st, templates=ts_b, methods=infos_b).ledger
+    assert [e.to_dict() for e in lb.entries] == [e.to_dict() for e in la.entries], \
+        "字段 G92_cached_resume_business_equal 缓存续跑最终完整业务条目与满预算一致"
+
+
 CHECKS = [
     ('G01 目标类型与七类来源标签及非法值拒绝', check_g01_goal_types_and_source_tags),
     ('G02 主体输入隔离与禁带后台键', check_g02_subject_input_isolation_clean),
@@ -4042,6 +4281,10 @@ CHECKS = [
     ('G86 R7 跨管理器同名账本配套与凭据拒绝', check_g86_r7_foreign_same_name_ledger_pair_and_link_rejected),
     ('G87 R8 主体输入既有目标与进度对账核验', check_g87_r8_input_prior_goals_progress_must_match_real_ledger),
     ('G88 R11 作者干预来源全链传播与双声明正对照', check_g88_r11_author_intervention_origin_through_chain),
+    ('G89 R9 原依据原期限当前状态三判断分离', check_g89_r9_corrected_basis_and_late_arrival_three_judgments),
+    ('G90 R10 命题极性与自然语言候选边界', check_g90_r10_polarity_and_natural_language_candidate_boundary),
+    ('G91 R12 菜单变化后零预算不改选与进度失效', check_g91_r12_menu_change_zero_budget_cannot_switch_decision),
+    ('G92 R12 续跑真实判据调用节省可测', check_g92_r12_incremental_resume_real_criteria_call_savings),
 ]
 
 

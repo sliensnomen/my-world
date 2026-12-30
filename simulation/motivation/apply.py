@@ -112,7 +112,8 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
     if canon(subject_input.prior_goals) != canon([e.to_dict() for e in ledger.entries]):
         raise LedgerConflictError("主体输入 prior_goals 与真实账本 entries 不一致，拒绝用替换的既有目标应用")
     if (tuple(subject_input.review_progress) != tuple(ledger.review_progress) or
-            subject_input.review_context_digest != ledger.review_context_digest):
+            subject_input.review_context_digest != ledger.review_context_digest or
+            canon(subject_input.review_cache) != canon(ledger.review_cache)):
         raise LedgerConflictError("主体输入审议进度（review_progress/review_context_digest）与真实账本不一致，拒绝提交")
     view_check = subject_input.subject_view()
     if (view_check.subject_id != subject_input.subject_id or
@@ -156,18 +157,22 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
 
     new_review_progress = tuple(preview.review_progress)
     new_review_ctx = preview.review_context_digest
+    new_review_cache = tuple(thaw_json(preview.review_cache))
     if preview.completion == "budget-exhausted":
         new_pending = tuple(sorted(set(preview.pending_review_keys)))
         if not new_review_progress:
-            new_review_ctx = ""  # 尚无已审候选时不写上下文标记，避免被后续续跑误判为已完成
+            new_review_ctx = ""
+            new_review_cache = ()  # 无已审候选时同步清空缓存与上下文标记，保持 R8 逐项对账一致
         material_change = (new_pending != tuple(ledger.pending_review_keys) or
                            new_review_progress != tuple(ledger.review_progress) or
-                           new_review_ctx != ledger.review_context_digest)
+                           new_review_ctx != ledger.review_context_digest or
+                           canon(new_review_cache) != canon(ledger.review_cache))
     else:
         new_pending = ()
         material_change = (
             new_review_progress != tuple(ledger.review_progress) or
             new_review_ctx != ledger.review_context_digest or
+            canon(new_review_cache) != canon(ledger.review_cache) or
             preview.proposed_entries != ledger.entries or
             preview.drives != ledger.drives or
             preview.attributions != ledger.attributions or
@@ -190,6 +195,7 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
             applied_decision_ids=tuple(ledger.applied_decision_ids) + (preview.decision_id,),
             pending_review_keys=new_pending, last_review_perceived_time=subject_input.perceived_time,
             review_progress=new_review_progress, review_context_digest=new_review_ctx,
+            review_cache=new_review_cache,
             parent_ledger_digest=ledger.content_digest(),
             review_round_count=ledger.review_round_count + (1 if preview.completion == "complete" and preview.triggered else 0),
             world_state_digest=branch_world_state_digest(branch),

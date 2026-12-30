@@ -92,6 +92,8 @@ class DecisionPreview:
     review_context_digest: str = ""
     deferred_action_intention: object = None
     decision_origin: str = "spontaneous"
+    review_cache: tuple = ()
+    unverified_feedback_candidates: tuple = ()
 
     def __post_init__(self):
         if self.completion not in ("complete", "budget-exhausted"):
@@ -107,6 +109,10 @@ class DecisionPreview:
         if self.preview_context is not None:
             object.__setattr__(self, "preview_context", freeze_json(dict(self.preview_context)))
         object.__setattr__(self, "review_progress", tuple(sorted((str(k), str(v)) for k, v in self.review_progress)))
+        object.__setattr__(self, "review_cache", tuple(sorted(
+            (freeze_json(dict(item)) for item in self.review_cache), key=lambda d: d["goal_id"])))
+        object.__setattr__(self, "unverified_feedback_candidates", freeze_json(
+            tuple(dict(c) for c in self.unverified_feedback_candidates)))
         if self.deferred_action_intention is not None:
             object.__setattr__(self, "deferred_action_intention", freeze_json(thaw_json(self.deferred_action_intention)))
 
@@ -139,7 +145,28 @@ class DecisionPreview:
             "review_context_digest": self.review_context_digest,
             "deferred_action_intention": thaw_json(self.deferred_action_intention),
             "decision_origin": self.decision_origin,
+            "review_cache": thaw_json(self.review_cache),
+            "unverified_feedback_candidates": thaw_json(self.unverified_feedback_candidates),
         }
+
+
+_SE_STATUS_KEYS = ("status", "progress_status", "raw_belief_status")
+
+
+def _se_to_cache(goal_id: str, se: dict) -> dict:
+    out = {k: (v.value if isinstance(v, Status) else (list(v) if isinstance(v, tuple) else v)) for k, v in se.items()}
+    out["goal_id"] = goal_id
+    return out
+
+
+def _se_from_cache(item) -> dict:
+    d = {k: v for k, v in thaw_json(item).items() if k != "goal_id"}
+    for k in _SE_STATUS_KEYS:
+        d[k] = Status(d[k])
+    for k in ("satisfaction_evidence_refs", "violation_fact_times"):
+        if k in d:
+            d[k] = tuple(d[k])
+    return d
 
 
 def strategy_digest_of(strategy: MotivationStrategy) -> str:
@@ -350,6 +377,38 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     inst = instantiate_from_templates(view, profile, templates)
     rule_checks = int(inst["rule_checks"])
 
+    # 增量预算续跑上下文绑定（含 PR07 行动菜单与主体档案）：菜单变化同样使旧进度/缓存失效
+    in_ctx = {
+        "view_fingerprint": view.fingerprint(), "menu_digest": digest(thaw_json(subject_input.menu_payload)),
+        "profile_digest": digest(profile.to_dict()), "config_digest": cfg_digest, "strategy_digest": strat_digest,
+        "time_capacity": time_capacity, "feedback": p_ctx["feedback"], "external_proposals": p_ctx["external_proposals"],
+    }
+    in_ctx_digest = digest(in_ctx)
+    prior_prog_raw = {str(k): str(v) for k, v in (getattr(subject_input, "review_progress", ()) or ())}
+    prior_bctx = getattr(subject_input, "review_context_digest", "")
+    review_progress_invalidated = bool(prior_prog_raw or prior_bctx) and prior_bctx != in_ctx_digest
+    context_valid = (bool(prior_bctx) and prior_bctx == in_ctx_digest and not review_progress_invalidated)
+    prior_cache_by_goal = {}
+    if context_valid:
+        for item in (getattr(subject_input, "review_cache", ()) or ()):
+            prior_cache_by_goal[item["goal_id"]] = _se_from_cache(item)
+
+    criteria_calls = 0
+    se_memo = {}
+
+    def _eval_goal(goal, prior_e, gid=None, allow_prior_cache=False):
+        nonlocal criteria_calls
+        if gid is not None and gid in se_memo:
+            return se_memo[gid]
+        if allow_prior_cache and gid is not None and gid in prior_cache_by_goal:
+            se_memo[gid] = prior_cache_by_goal[gid]
+            return prior_cache_by_goal[gid]
+        criteria_calls += 1
+        res = evaluate_subjective_goal(goal, view, prior_entry=prior_e)
+        if gid is not None:
+            se_memo[gid] = res
+        return res
+
     # 触发判定：初始账本、本人反馈、重审信念条件、新候选集合变化或显式 initial
     matched_ids_now = {o["goal"].goal_id for o in inst["outcomes"] if o["matched"]}
     new_candidate_ids = matched_ids_now - set(prior_entries)
@@ -361,13 +420,14 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             subj = resolve_ref_token(subj_tok, subject_id=view.subject_id, resp=resp)
             if subj and view.belief_status(axis, subj, val) is Status.TRUE:
                 reconsider_hit = True
+    pending_budget_resume = bool(prior_prog_raw)
     status_changed = False
     method_avail_changed = False
     for gid, pe in prior_entries.items():
         if pe.state == "closed":
             continue
         rule_checks += 1
-        if evaluate_subjective_goal(pe.goal, view)["status"] != pe.subjective_satisfied:
+        if not pending_budget_resume and _eval_goal(pe.goal, None, gid=f"__trig__:{gid}")["status"] != pe.subjective_satisfied:
             status_changed = True
         mp_now = dict(pe.method_progress)
         _, viable_now = _method_rows_for_entry(pe, view, methods_by_id, mp_now, profile, time_capacity=time_capacity, method_bindings=method_bindings)
@@ -391,7 +451,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     def _add_or_merge_candidate(g: GoalSpec, kind: str):
         gid = g.goal_id
         if gid not in cur:
-            se = evaluate_subjective_goal(g, view)
+            se = _eval_goal(g, None, gid=g.goal_id, allow_prior_cache=True)
             cur[gid] = GoalEntry(goal=g, state="candidate", considered=False, entry_version=1,
                                  subjective_satisfied=se["status"], progress_status=se["progress_status"],
                                  interval_complete=se["interval_complete"], method_progress=())
@@ -416,8 +476,9 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     for g in accepted_ext:
         _add_or_merge_candidate(g, "external_supported")
 
-    validate_feedback_events(view, fb_list, vis_refs=vis_refs, rules_by_kind=rules_map,
-                             entry_for_fn=lambda gid: cur.get(gid), profile=profile, templates=templates)
+    formal_fbs, text_candidates = validate_feedback_events(
+        view, fb_list, vis_refs=vis_refs, rules_by_kind=rules_map,
+        entry_for_fn=lambda gid: cur.get(gid), profile=profile, templates=templates)
 
     # 若未触发（例如无新信息的 tick 心跳），复用既有承诺，不生成新目标或重审
     if not triggered:
@@ -430,6 +491,8 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             strategy_digest=strat_digest, preview_context=p_ctx, decision_origin=decision_origin,
             review_progress=tuple(getattr(subject_input, "review_progress", ()) or ()),
             review_context_digest=getattr(subject_input, "review_context_digest", ""),
+            review_cache=tuple(getattr(subject_input, "review_cache", ()) or ()),
+            unverified_feedback_candidates=text_candidates,
             triggered=False, trigger_reason="no_relevant_change_reuse_commitment",
             completion="complete", reviews_performed=0, deliberations=0,
             drives=tuple(sorted(inst["drives"], key=lambda d: d.gap_id)), attributions=attributions,
@@ -439,7 +502,8 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             method_assessment=(), analysis_candidates=tuple({"goal": e.goal.to_dict(), "considered": e.considered} for e in only_prior),
             unsupported_proposals=rejected_ext, pending_review_keys=(),
             metrics={"rule_checks": rule_checks, "candidates_generated": 0, "reviews_performed": 0,
-                     "deliberations": 0, "unconsidered_candidates": 0, "budget": review_budget},
+                     "deliberations": 0, "unconsidered_candidates": 0, "budget": review_budget,
+                     "criteria_evaluations": criteria_calls},
         )
 
     def _apply_entry_change(gid, new_e, layer, code, fb_ref=None):
@@ -474,37 +538,30 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             _apply_entry_change(gid, replace(e, considered=True, state="considered" if e.state == "candidate" else e.state),
                                 "consideration", "entered_attention_scope")
 
-    # 预算闸口与增量续跑：已审进度绑定当前视图/配置/策略/时间容量/候选集合摘要；输入变化则失效重算
+    # 预算闸口与增量续跑：零预算绝不做新竞争承诺；部分预算只推进未审候选并保存已审判据缓存供下轮真实复用
     ordered_considered = sorted(considered_ids)
-    bctx = {
-        "view_fingerprint": view.fingerprint(), "config_digest": cfg_digest, "strategy_digest": strat_digest,
-        "time_capacity": time_capacity, "feedback": p_ctx["feedback"], "external_proposals": p_ctx["external_proposals"],
-        "considered_ids": list(ordered_considered),
-    }
-    bctx_digest = digest(bctx)
-    prior_prog_raw = {str(k): str(v) for k, v in (getattr(subject_input, "review_progress", ()) or ())}
-    prior_bctx = getattr(subject_input, "review_context_digest", "")
-    review_progress_invalidated = bool(prior_prog_raw or prior_bctx) and prior_bctx != bctx_digest
     done_prior = {} if review_progress_invalidated else {k: v for k, v in prior_prog_raw.items() if k in ordered_considered}
-    completed_same_ctx = (not prior_prog_raw and not review_progress_invalidated and bool(prior_bctx) and prior_bctx == bctx_digest)
+    completed_same_ctx = (not prior_prog_raw and context_valid)
     remaining = [] if completed_same_ctx else [gid for gid in ordered_considered if gid not in done_prior]
 
-    if review_budget is not None and review_budget < len(remaining):
+    if (review_budget == 0 and ordered_considered) or (review_budget is not None and review_budget < len(remaining)):
         new_gids = remaining[:review_budget]
         progress_map = dict(done_prior)
         partial_notes = []
         for gid in new_gids:
             e = cur[gid]
-            se = evaluate_subjective_goal(e.goal, view, prior_entry=prior_entries.get(gid))
+            se = _eval_goal(e.goal, prior_entries.get(gid), gid=gid)
             progress_map[gid] = se["status"].value
             partial_notes.append({"goal_id": gid, "local_subjective_status": se["status"].value})
         new_progress = tuple(sorted(progress_map.items()))
-        pending = tuple(remaining[review_budget:])
+        new_cache = tuple(_se_to_cache(gid, se_memo[gid]) for gid in sorted(ordered_considered) if gid in se_memo) if new_progress else ()
+        pending = tuple(remaining[review_budget:]) if review_budget else tuple(remaining)
         unchanged_entries = tuple(sorted(prior_entries.values(), key=lambda e: e.goal_id))
         return DecisionPreview(
             subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
             strategy_digest=strat_digest, preview_context=p_ctx, decision_origin=decision_origin,
-            review_progress=new_progress, review_context_digest=bctx_digest,
+            review_progress=new_progress, review_context_digest=(in_ctx_digest if new_progress else ""),
+            review_cache=new_cache, unverified_feedback_candidates=text_candidates,
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
             triggered=True, trigger_reason="budget_incomplete_no_commitment",
@@ -513,14 +570,14 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             proposed_entries=unchanged_entries, proposed_revisions=(),
             competition_summary={"kind": "budget_incomplete", "winner_goal_ids": [],
                                  "tied_goal_ids": [], "partial_review_notes": partial_notes,
-                                 "note": "预算不足未完成竞争，不选择胜者也不记自愿不作为；已审进度按上下文绑定保存"},
+                                 "note": "预算不足未完成竞争，不选择胜者也不记自愿不作为；已审进度与判据缓存按上下文绑定保存"},
             method_assessment=(),
             analysis_candidates=tuple({"goal": cur[gid].goal.to_dict(), "considered": True} for gid in ordered_considered),
             unsupported_proposals=rejected_ext, pending_review_keys=pending,
             metrics={"rule_checks": rule_checks, "candidates_generated": len(ordered_considered),
                      "reviews_performed": len(new_gids), "deliberations": len(new_gids),
                      "unconsidered_candidates": 0, "budget": review_budget,
-                     "cumulative_reviews": len(progress_map),
+                     "cumulative_reviews": len(progress_map), "criteria_evaluations": criteria_calls,
                      "review_progress_invalidated": review_progress_invalidated},
         )
 
@@ -533,7 +590,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     for gid in sorted(cur):
         e = cur[gid]
         mp_map = dict(e.method_progress)
-        fb_for_goal = [fb for fb in fb_list if (fb.goal_id is None or fb.goal_id == gid) and
+        fb_for_goal = [fb for fb in formal_fbs if (fb.goal_id is None or fb.goal_id == gid) and
                        (fb.method_id is None or fb.kind not in ("method_rejected", "window_closed", "application_submitted", "approved_unpaid") or fb.method_id in e.goal.method_ids)]
         mp_changed = False
         for fb in fb_for_goal:
@@ -553,7 +610,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         method_rows, viable_ids = _method_rows_for_entry(e2, view, methods_by_id, mp_map2, profile, time_capacity=time_capacity, method_bindings=method_bindings)
         all_method_rows.extend(method_rows)
         prior_e_loop = prior_entries.get(gid)
-        se = evaluate_subjective_goal(e2.goal, view, prior_entry=prior_e_loop or e2)
+        se = _eval_goal(e2.goal, prior_e_loop or e2, gid=gid, allow_prior_cache=True)
         new_e = replace(e2, available_method_ids=viable_ids, subjective_satisfied=se["status"],
                         progress_status=se["progress_status"], interval_complete=se["interval_complete"],
                         satisfied_fact_time=(se.get("satisfied_fact_time") if e2.goal.goal_type == "achieve" else e2.satisfied_fact_time),
@@ -571,14 +628,47 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             protected_ids.add(gid)
             continue
 
-        # 先前自认达成已关闭的目标：只有针对原完成命题/依据的有效反证才可撤销；无关消息、单纯时钟过期一律不改判
+        # 先前自认达成已关闭的目标：分别判断①原完成依据是否仍有效 ②原期限是否满足 ③当前状态是否满足，三者不互相覆盖
         prior_e = prior_entries.get(gid)
         if e2.state == "closed" and e2.end_reason == "self_satisfied":
-            cev = _counterevidence_info(e2.goal, e2, view, fb_for_goal)
-            if cev is None:
-                continue
+            g = e2.goal
+            orig_ft = e2.satisfied_fact_time
+            orig_st = (view.belief_status(g.axis, g.object_id, g.expected_value, fact_time=orig_ft)
+                       if orig_ft is not None else None)
+            c_props = []
+            for fb in fb_for_goal:
+                if fb.kind == "correction_evidence":
+                    for ax, subj, val, neg, ft in _propositions_of_ref(view, fb.source_ref):
+                        is_counter = (ax == g.axis and subj == g.object_id and
+                                      ((neg and val == g.expected_value) or
+                                       (not neg and val != g.expected_value and g.axis in view.exclusive_axes)))
+                        if is_counter:
+                            c_props.append((ft, fb.source_ref))
+            orig_ev_set = set(e2.satisfaction_ev_refs)
+            orig_retracted = any(orig_ev_set & set(rev.retracted_ev_ids) for rev in view.revisions)
+            counter_at_orig = [ft for ft, _ in c_props if ft is None or orig_ft is None or ft <= orig_ft]
+            later_loss_ft = [ft for ft, _ in c_props if ft is not None and orig_ft is not None and ft > orig_ft]
+            cur_st = view.belief_status(g.axis, g.object_id, g.expected_value)
+            basis_valid = (True if orig_ft is None else (orig_st is Status.TRUE)) and (not orig_retracted) and (not counter_at_orig)
+            later_loss = bool(later_loss_ft) and cur_st is not Status.TRUE
             now = view.perceived_time
-            before_deadline = (e2.goal.deadline is None or now is None or now <= e2.goal.deadline)
+            before_deadline = (g.deadline is None or now is None or now <= g.deadline)
+            fb_src_used = next((r for _, r in c_props), fb_ref_for_change)
+
+            if basis_valid and not later_loss:
+                # 原完成依据仍有效且无后来丧失证据：保留原按时完成记录不动
+                continue
+            if basis_valid and later_loss:
+                # 曾经按时达成（原依据未推翻），后来状态丧失：保留原首次满足时点
+                lost_e = replace(new_e, state="closed", end_reason="fulfillment_lost_after_satisfaction",
+                                 satisfied_fact_time=e2.satisfied_fact_time, satisfied_learned_time=e2.satisfied_learned_time,
+                                 satisfaction_ev_refs=e2.satisfaction_ev_refs)
+                _apply_entry_change(gid, lost_e, "goal", "fulfillment_lost_after_satisfaction", fb_src_used)
+                continue
+
+            # 原依据被推翻：与当前状态/迟到满足分开处理
+            criteria_calls += 1
+            se_fresh = evaluate_subjective_goal(g, view, prior_entry=None)  # 当前窗口新鲜自评（不带旧满足时点继承）
             if before_deadline:
                 base_comm = prior_e.commitment or CommitmentRecord(
                     goal_id=gid, adopted_at=now, accepted_costs=("重开目标",),
@@ -586,17 +676,23 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                     reason_summary=({"code": "correction_reopen_before_deadline"},))
                 reopened = replace(new_e, state="adopted", end_reason=None, commitment=base_comm,
                                    satisfied_fact_time=None, satisfied_learned_time=None, satisfaction_ev_refs=())
-                _apply_entry_change(gid, reopened, "goal", "reopen_before_deadline_on_counterevidence",
-                                    fb_ref_for_change or cev.get("source_ref"))
+                _apply_entry_change(gid, reopened, "goal", "reopen_before_deadline_on_counterevidence", fb_src_used)
                 protected_ids.add(gid)
+            elif se_fresh["raw_belief_status"] is Status.TRUE:
+                # 原依据已证伪（T2 收据更正），且后来 T5 才真实满足：当前状态 True 但原期限未按时满足，不保留 T2 达成
+                late_e = replace(new_e, state="closed", end_reason="satisfied_after_deadline_late",
+                                 subjective_satisfied=se_fresh["status"], progress_status=se_fresh["progress_status"],
+                                 satisfied_fact_time=se_fresh["satisfied_fact_time"],
+                                 satisfied_learned_time=se_fresh["satisfied_learned_time"],
+                                 satisfaction_ev_refs=se_fresh["satisfaction_evidence_refs"])
+                _apply_entry_change(gid, late_e, "goal", "satisfied_after_deadline_late", fb_src_used)
             else:
-                is_false_basis = cev["kind"] == "false_basis"
-                end_reason = "satisfaction_basis_corrected" if is_false_basis else "fulfillment_lost_after_satisfaction"
-                closed_e = replace(new_e, state="closed", end_reason=end_reason,
-                                   satisfied_fact_time=e2.satisfied_fact_time,
-                                   satisfied_learned_time=e2.satisfied_learned_time,
-                                   satisfaction_ev_refs=e2.satisfaction_ev_refs)
-                _apply_entry_change(gid, closed_e, "goal", end_reason, fb_ref_for_change or cev.get("source_ref"))
+                # 原依据被更正且当前仍未满足：标记原依据纠正（保留原声称时点供审计，不改写为普通到期未达成）
+                corr_e = replace(new_e, state="closed", end_reason="satisfaction_basis_corrected",
+                                 subjective_satisfied=se_fresh["status"],
+                                 satisfied_fact_time=e2.satisfied_fact_time, satisfied_learned_time=e2.satisfied_learned_time,
+                                 satisfaction_ev_refs=e2.satisfaction_ev_refs)
+                _apply_entry_change(gid, corr_e, "goal", "satisfaction_basis_corrected", fb_src_used)
             continue
 
         # 仍在采纳但已超过截止且本人收到迟到失败反馈（且本人当前未自评达成）
@@ -833,7 +929,8 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
         strategy_digest=strat_digest, preview_context=p_ctx, decision_origin=decision_origin,
         next_step_intention=next_intent, deferred_action_intention=deferred_intent,
-        review_progress=(), review_context_digest=bctx_digest,
+        review_progress=(), review_context_digest=in_ctx_digest,
+        review_cache=(), unverified_feedback_candidates=text_candidates,
         subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
         ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
         triggered=True, trigger_reason="triggered_review", completion="complete",
@@ -848,6 +945,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             "unconsidered_candidates": unconsidered_count, "budget": review_budget,
             "cumulative_reviews": len(ordered_considered),
             "review_progress_invalidated": review_progress_invalidated,
+            "criteria_evaluations": criteria_calls,
         },
     )
 
@@ -865,10 +963,6 @@ def _make_commitment(e: GoalEntry, view, basis: str, costs, reasons, strategy: M
     )
 
 
-def new_goal_fallback_deadline(now):
-    if now is None:
-        return None
-    return now + 1
 
 
 def _classify_achieve_pair_mutex(a: GoalSpec, b: GoalSpec, view) -> str | None:
@@ -907,36 +1001,6 @@ def _propositions_of_ref(view, ref: str) -> list:
     return out
 
 
-def _counterevidence_info(goal: GoalSpec, prior_entry: GoalEntry, view, fb_for_goal) -> dict | None:
-    """仅当存在针对目标完成命题/原满足依据的有效反证、且当前信念不再为 True 时返回反证摘要；否则返回 None。"""
-    if view.belief_status(goal.axis, goal.object_id, goal.expected_value) is Status.TRUE:
-        return None
-    c_fts = []
-    src_ref = None
-    for fb in fb_for_goal:
-        if fb.kind != "correction_evidence":
-            continue
-        for ax, subj, val, negate, ft in _propositions_of_ref(view, fb.source_ref):
-            is_counter = (ax == goal.axis and subj == goal.object_id and
-                          ((negate and val == goal.expected_value) or
-                           (not negate and val != goal.expected_value and goal.axis in view.exclusive_axes)))
-            if is_counter:
-                c_fts.append(ft)
-                src_ref = src_ref or fb.source_ref
-    retracted_hit = False
-    prior_refs = set(prior_entry.satisfaction_ev_refs)
-    if prior_refs:
-        for rev in view.revisions:
-            if prior_refs & set(rev.retracted_ev_ids):
-                retracted_hit = True
-                c_fts.append(None)
-    if not c_fts and not retracted_hit:
-        return None
-    non_none_fts = [ft for ft in c_fts if ft is not None]
-    max_ft = max(non_none_fts) if non_none_fts else None
-    kind = "lost_later" if (prior_entry.satisfied_fact_time is not None and max_ft is not None
-                            and max_ft > prior_entry.satisfied_fact_time) else "false_basis"
-    return {"kind": kind, "fact_time": max_ft, "source_ref": src_ref}
 
 
 def _spawn_remedy_goal(cur, notes, prior_entries, old_entry, view, templates=()):

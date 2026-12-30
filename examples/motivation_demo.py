@@ -155,7 +155,8 @@ def run_demo() -> dict:
 
     # 3. T1 预支申请遭拒（只阻办法，不放弃口粮目标，也不认定上级恶意）
     br.send_message(message_id="dm-reject", sender="superior", receiver="officer",
-                    text="预支申请未获批准", claims=(), deliver_at=1, sent_time=1, update_mode="record_only")
+                    text="预支申请未获批准", claims=[BeliefClaim("method_outcome", "request_advance", "rejected", fact_time=1)],
+                    deliver_at=1, sent_time=1, update_mode="record_only")
     br.deliver_due()
     v3 = br.cognition.view_for("officer")
     fb_rej = FeedbackEvent(kind="method_rejected", source_ref=v3.messages[-1].msg_id,

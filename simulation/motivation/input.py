@@ -32,12 +32,15 @@ class SubjectMotivationInput:
     ledger_digest: str
     review_progress: tuple = ()
     review_context_digest: str = ""
+    review_cache: tuple = ()
 
     def __post_init__(self):
         object.__setattr__(self, "view_payload", freeze_json(dict(self.view_payload)))
         object.__setattr__(self, "menu_payload", freeze_json(dict(self.menu_payload)))
         object.__setattr__(self, "prior_goals", freeze_json(tuple(self.prior_goals)))
         object.__setattr__(self, "review_progress", tuple(sorted((str(k), str(v)) for k, v in self.review_progress)))
+        object.__setattr__(self, "review_cache", tuple(sorted(
+            (freeze_json(dict(item)) for item in self.review_cache), key=lambda d: d["goal_id"])))
 
     def subject_view(self) -> SubjectView:
         return SubjectView.from_dict(thaw_json(self.view_payload))
@@ -51,6 +54,7 @@ class SubjectMotivationInput:
             "ledger_version": self.ledger_version,
             "review_progress": [[k, v] for k, v in self.review_progress],
             "review_context_digest": self.review_context_digest,
+            "review_cache": thaw_json(self.review_cache),
         }
 
     @classmethod
@@ -74,6 +78,7 @@ class SubjectMotivationInput:
             prior_goals=tuple(d["prior_goals"]), ledger_version=d["ledger_version"], ledger_digest=d.get("ledger_digest", ""),
             review_progress=tuple(tuple(x) for x in d.get("review_progress", ())),
             review_context_digest=d.get("review_context_digest", ""),
+            review_cache=tuple(d.get("review_cache", ())),
         )
         _assert_clean_subject_payload(obj.to_dict())
         return obj
@@ -126,6 +131,7 @@ def build_motivation_input(view: SubjectView, pr07_menu: SubjectDecisionInput,
         view_payload=view.to_dict(), menu_payload=pr07_menu.to_dict(), profile=profile,
         prior_goals=prior_goals, ledger_version=ledger.ledger_version, ledger_digest=ledger.content_digest(),
         review_progress=tuple(ledger.review_progress), review_context_digest=ledger.review_context_digest,
+        review_cache=ledger.review_cache,
     )
     _assert_clean_subject_payload(inp.to_dict())
     return inp
