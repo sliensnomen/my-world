@@ -170,7 +170,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 
 ### 四组实验实测摘要（G35–G40）
 
-完整结构化指标在测试运行后写入 `EXPERIMENT_METRICS`（本仓库测试内聚收集）。实测结果与独立参照 `simulation/tests/motivation_reference.py`（手写表与独立规则函数，AST 核验不导入 `simulation.motivation`）一致：
+完整结构化指标在由测试在运行中实测收集（`EXPERIMENT_METRICS`）。实测结果与独立参照 `simulation/tests/motivation_reference.py`（手写表与独立规则函数，AST 核验不导入 `simulation.motivation`）一致：
 
 | 组 | 实测结果（全部通过） |
 |---|---|
@@ -221,11 +221,11 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | 规则检查次数合计 `rule_checks_event_total` | **8** | **38** |
 | 实际进入审议的候选数 `deliberations_event_total` | 4 | 4 |
 | 事件阶段账本版本增量 / 结束时版本号合计 | 4 / 8 | 4 / 8 |
-| 账本规范化存储字节 `normalized_storage_bytes`（UTF-8） | 36,451 | 36,455 |
+| 账本规范化存储字节 `normalized_storage_bytes`（UTF-8） | 36,984 | 36,988 |
 | 条目索引字节 `index_bytes` | 332 | 332 |
 | `MotivationBook` 计数器（初始 / 事件审议） | 0 / 4 | 0 / 4 |
 
-口径与诚实说明：由于未收到新信息的主体在 `tick` 心跳下 `triggered=False`（不重审承诺、不计审议），本小样本里两模式的实际进入审议候选数 `deliberations` 都为 4；差异体现在 `preview_decision` 调用次数（**4 vs 16**）与前置模板/信念规则检查次数（**8 vs 38**，这两个由 G53 硬断言 `lazy < full` 与精确 `4`/`16` 核对）。账本版本合计 8 来自每主体初始应用 1 版加事件阶段 1 版（lazy 4 个被唤醒者各 1 次、full 非唤醒者无实质变化不增版本）。字节数为 `json.dumps({sid: ledger.to_dict()}, ensure_ascii=False, sort_keys=True)` 的 UTF-8 长度；索引字节为全部 `(subject_id, goal_id, 条目位置)` 三元组列表的规范化 JSON 字节数。墙钟参考（本地 Python 3.14.10，非验收项）lazy 约 34ms 对 full 约 77ms，不设固定加速倍数承诺。回放成本由 `replay_decisions` 沿决定链顺序核对摘要与快照（G26/G52/G62），未混入上表。
+口径与诚实说明：由于未收到新信息的主体在 `tick` 心跳下 `triggered=False`（不重审承诺、不计审议），本小样本里两模式的实际进入审议候选数 `deliberations` 都为 4；差异体现在 `preview_decision` 调用次数（**4 vs 16**）与前置模板/信念规则检查次数（**8 vs 38**，这两个由 G53 硬断言 `lazy < full` 与精确 `4`/`16` 核对）。账本版本合计 8 来自每主体初始应用 1 版加事件阶段 1 版（lazy 4 个被唤醒者各 1 次、full 非唤醒者无实质变化不增版本）。字节数为 `json.dumps({sid: ledger.to_dict()}, ensure_ascii=False, sort_keys=True)` 的 UTF-8 长度；索引字节为全部 `(subject_id, goal_id, 条目位置)` 三元组列表的规范化 JSON 字节数。墙钟参考随本机负载波动（本地 Python 3.14.10 一次实测约 92ms 对 212ms），仅作信息记录；验收只钉确定性调用次数与规则检查计数，不设固定加速倍数承诺。回放成本由 `replay_decisions` 沿决定链顺序核对摘要与快照（G26/G52/G62），未混入上表。
 
 ### 变异证据：测试夹具故障注入 vs 生产源码变异（两类严格分开）
 
@@ -246,44 +246,36 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | M11（G51） | 部分预算 `winner_goal_ids=[]` 且无 `suspended` 等待条目 → 故障摘要写入首候选为赢家并塞入暂缓条目 | 预算语义字段组合判定故障为真、干净为假（`M11_budget_semantic_guard_fields`） | 干净 `completion="budget-exhausted"`、无胜者、无自愿等待、世界时钟未变 |
 | M12（G52） | 预览后账本摘要不变、重复应用被拒、修订只追加 → 故障账本直接多增一版并丢弃旧修订前缀 | 版本号差 +1 且摘要不同（`M12_version_count_diff`）；`clean_prefix_ok=True` vs `fault_prefix_ok=False`；生产 `apply_decision` 追加核验 `M12_clean_append_preserved` 与回放链精确还原 | 干净预览零写入、重复提交抛错、修订前缀完整、回放摘要一致 |
 
-**第二类：生产源码定向变异（首轮审计修复后复测，SM01–SM24，24/24 命中指定语义字段）**。为证明测试不只对「测试内自造的错误字典」敏感，对真实生产源码做定向变异：脚本在独立临时目录 `/tmp/pr08-src-mut-v2-*` 复制 `simulation/`、`store/`、`judges/`、根级 `*.py`、`world.schema.json` 和 `examples/`，**只在临时副本里改 `simulation/motivation/*.py`**，跑完 `finally` 删除临时根目录，仓库工作区跟踪文件零改动（脚本前后 `git status --short` 均为干净空输出）。子进程统一 `python -B` 与 `PYTHONDONTWRITEBYTECODE=1`，用 `MOTIVATION_CASE_ID` 精确跑目标单用例，并清除 `MOTIVATION_FILTER` 与 `GITHUB_ACTIONS`。
+**第二类：生产源码定向变异（针对第二轮审计修复后的最终生产代码复测，SM-R2-01 至 SM-R2-22，22/22 命中指定语义字段）**。前面旧轮次的 SM 表行号与部分锚点已随本轮代码修改失效，**一律以本节针对最终生产代码重跑的 22 项为准，不沿用旧表凑数**。其中 SM-R2-01 至 SM-R2-14 专门攻击本轮 R7–R12 新增守卫（账本血统、配套与凭据血统、`prior_goals`/进度对账、原依据有效性与迟到满足分支、结构化极性、文本候选混入正式反馈、干预来源贯穿、菜单摘要、判据调用计数与缓存复用），SM-R2-15 至 SM-R2-22 抽查核心旧守卫。
 
-判定标准（同时满足才算 HIT）：锚点在文件中 `count == 1`；替换后 `compile()` 通过（排除语法错误假命中）；同一未变异临时副本中该单用例基线退出码 `baseline_rc == 0`；变异副本退出码 `rc == 1` 且 `FAIL` 行精确包含指定标签（不接受任意异常或非零退出）。守卫绕过类变异（`if False:`）的注入到达证据为「期望抛出 … 实际未抛出」或后续精确字段差异，说明控制流穿过了被关闭的守卫并到达目标断言。运行基准为提交 `6cb7837`（只改测试夹具隔离与计数，生产源码与最终交付一致），结果 JSON 留存于本地 `.review-scratch/pr08-source-mutations-v2.json`。
+方法与判定标准：在 `/tmp/pr08-src-mut-r2-*` 临时目录复制仓库测试所需文件，**只在临时副本里改 `simulation/motivation/*.py`**，跑完删除临时根目录（仓库跟踪文件零改动，脚本前后 `git status --short` 均为空）。子进程统一 `python -B` 与 `PYTHONDONTWRITEBYTECODE=1`，用 `MOTIVATION_CASE_ID` 精确跑目标单用例并清除筛选与 `GITHUB_ACTIONS` 变量。命中需同时满足：锚点 `count==1`；`compile()` 通过（排除语法错误假命中）；同一干净临时副本中该单用例基线 `rc=0`；变异副本 `rc=1` 且 `FAIL` 行精确包含指定标签。守卫绕过类变异的注入到达证据为「期望抛出…实际未抛出」或后续精确字段断言差异（证明控制流穿过被关闭守卫到达目标断言）。完整 JSON 留存于本地 `.review-scratch/pr08-source-mutations-r2.json`，测量时代码与最终提交的生产源码一致。
 
-| 编号 | 生产位置 | 改动内容（before → after 摘要） | 用例 | 命中标签 | 基线→变异退出码 |
+| 编号 | 生产位置 | 改动摘要（单行显示，before → after） | 用例 | 命中标签 | 基线→变异退出码 |
 |---|---|---|---|---|---|
-| SM01 | `templates.py:40` | `if st is Status.TRUE:` → `if st is not Status.FALSE:` | G06 | `G06_only_roster_goal` | 0→1 |
-| SM02 | `input.py:117` | `if rebuilt.to_json() != pr07_menu.to_json():` → `if False:` | G03 | `G03_stale_menu_rejected` | 0→1 |
-| SM03 | `input.py:51` | `"ledger_version": self.ledger_version,` → `"ledger_version": self.ledger_version, "ledger_digest": self.led` | G75 | `G75_raw_proposer_dict_identical_across_branches` | 0→1 |
-| SM04 | `engine.py:237` | `if bound_info is not None and not bound_info[0]:` → `if False:` | G76 | `G76_empty_menu_no_viable_method_from_aux` | 0→1 |
-| SM05 | `engine.py:220` | `if len(by_key) != 1:` → `if len(by_key) < 1:` | G77 | `G77_multi_receiver_unbound_ambiguous` | 0→1 |
-| SM06 | `engine.py:671` | `if not need_contention:` → `if False:` | G15 | `G15_coexist_both_adopted` | 0→1 |
-| SM07 | `criteria.py:62` | `elif satisfied_fact_time <= goal.deadline:` → `elif now <= goal.deadline:` | G66 | `G66_fact_on_time_learned_late_se` | 0→1 |
-| SM08 | `criteria.py:84` | `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Stat` → `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Stat` | G68 | `G68_maintain_interval_breach_false` | 0→1 |
-| SM09 | `objective.py:84` | `if is_point:
-            interval_verified = True` → `if True:
-            interval_verified = True` | G69 | `G69_objective_maintain_interval_unverified` | 0→1 |
-| SM10 | `engine.py:670` | `need_contention = contends or bool(mutex_pairs)` → `need_contention = contends` | G71 | `G71_mutex_not_coexist_any_capacity` | 0→1 |
-| SM11 | `engine.py:801` | `cand_sched = [m for m in cand_all if m.method_id in sched_now_se` → `cand_sched = cand_all` | G72 | `G72_zero_capacity_goal_ok_no_current_action` | 0→1 |
-| SM12 | `engine.py:484` | `remaining = [] if completed_same_ctx else [gid for gid in ordere` → `remaining = list(ordered_considered)` | G73 | `G73_completes_when_all_reviewed` | 0→1 |
-| SM13 | `feedback.py:192` | `if not (claim_ok or text_ok):` → `if False:` | G79 | `G79_letter_not_method_rejected` | 0→1 |
-| SM14 | `proposal.py:118` | `if not inst["matched"]:
-            return False, "template_trig` → `if False:
-            return False, "template_trigger_conditions` | G83 | `G83_unmet_template_trigger_rejected` | 0→1 |
-| SM15 | `proposal.py:106` | `if bound_obj is not None and d["object_id"] != bound_obj:` → `if False:` | G82 | `G82_secret_palace_rejected` | 0→1 |
-| SM16 | `proposal.py:109` | `if d["expected_value"] != t.expected_value:
-            return F` → `if False:
-            return False, "template_expected_value_mis` | G82 | `G82_wrong_value_same_object_rejected` | 0→1 |
-| SM17 | `proposal.py:190` | `elif d.get("template_version") != t_list[0].version:` → `elif False:` | G82 | `G82_wrong_template_version_rejected` | 0→1 |
-| SM18 | `apply.py:100` | `if branch.lifecycle != "active":` → `if False:` | G58 | `G58_frozen_branch_apply_rejected` | 0→1 |
-| SM19 | `apply.py:98` | `if branch.read_only:` → `if False:` | G58 | `G58_read_only_branch_apply_rejected` | 0→1 |
-| SM20 | `apply.py:138` | `if recomputed.to_dict() != preview.to_dict():` → `if False:` | G61 | `G61_drop_all_entries_rejected` | 0→1 |
-| SM21 | `apply.py:141` | `origin = "external_intervention" if strategy.external_interventi` → `origin = "spontaneous"` | G60 | `G60_consistent_external_origin_recorded` | 0→1 |
-| SM22 | `apply.py:222` | `if r.decision_id not in nxt.applied_decision_ids or r.decision_i` → `if False:` | G62 | `G62_replay_resigned_decision_id_rejected` | 0→1 |
-| SM23 | `checkpoint.py:261` | `if not (at_pair_world and (same_branch or forked_at_pair)):` → `if False:` | G56 | `G56_early_pair_on_late_prefix_rejected` | 0→1 |
-| SM24 | `ledger.py:214` | `if ledger.content_digest() != document.get("integrity_digest"):` → `if False:` | G12 | `G12_tamper_rejected` | 0→1 |
+| SM-R2-01 | `apply.py:109` | `if ledger.branch_runtime_id and ledger.branch_runtime_id != branch_rt:` → `if False:` | G85 | `G85_rebound_future_apply_rejected` | 0→1 |
+| SM-R2-02 | `checkpoint.py:146` | `if l.branch_runtime_id and l.branch_runtime_id != str(branch.runtime.runtime` → `if False: raise CheckpointPairError( f"账本 {l.subject_id} 由其他分支实例产生（含手工重绑定/同名` | G86 | `G86_foreign_same_name_save_pair_rejected` | 0→1 |
+| SM-R2-03 | `checkpoint.py:168` | `if ledger.branch_runtime_id and ledger.branch_runtime_id != str(branch.runti` → `if False:` | G86 | `G86_foreign_same_name_capture_link_rejected` | 0→1 |
+| SM-R2-04 | `apply.py:112` | `if canon(subject_input.prior_goals) != canon([e.to_dict() for e in ledger.en` → `if False:` | G87 | `G87_prior_goals_substitution_rejected` | 0→1 |
+| SM-R2-05 | `apply.py:114` | `if (tuple(subject_input.review_progress) != tuple(ledger.review_progress) or` → `if False:` | G87 | `G87_review_progress_substitution_rejected` | 0→1 |
+| SM-R2-06 | `engine.py:652` | `basis_valid = (True if orig_ft is None else (orig_st is Status.TRUE)) and (n` → `basis_valid = True` | G89 | `G89_no_false_t2_ontime_kept` | 0→1 |
+| SM-R2-07 | `engine.py:681` | `elif se_fresh["raw_belief_status"] is Status.TRUE:` → `elif False:` | G89 | `G89_three_judgments_fields_separate` | 0→1 |
+| SM-R2-08 | `feedback.py:194` | `(not p[3]) and # 结构化命题极性必须为肯定断言；negate=True（“未被拒绝”）不得当拒绝` → `True and` | G90 | `G90_structured_negated_polarity_rejected` | 0→1 |
+| SM-R2-09 | `feedback.py:208` | `candidate_notes.append({` → `formal_list.append(fb) or candidate_notes.append({` | G90 | `G90_negation_text_not_formal_reject` | 0→1 |
+| SM-R2-10 | `engine.py:374` | `decision_origin = "external_intervention" if (strategy.external_intervention` → `decision_origin = "external_intervention" if strategy.external_intervention ` | G88 | `G88_intervention_origin_propagated` | 0→1 |
+| SM-R2-11 | `engine.py:884` | `changed_layer=layer, reason_code=code, feedback_ref=fb_ref, origin=decision_` → `changed_layer=layer, reason_code=code, feedback_ref=fb_ref, origin="spontane` | G88 | `G88_intervention_revision_origin_recorded` | 0→1 |
+| SM-R2-12 | `engine.py:382` | `"menu_digest": digest(thaw_json(subject_input.menu_payload))` → `"menu_digest": "fixed-menu-digest"` | G91 | `G91_menu_change_invalidates_partial_progress` | 0→1 |
+| SM-R2-13 | `engine.py:406` | `criteria_calls += 1 res = evaluate_subjective_goal(goal, view, prior_entry=p` → `res = evaluate_subjective_goal(goal, view, prior_entry=prior_e)` | G92 | `G92_full_metric_equals_real_calls` | 0→1 |
+| SM-R2-14 | `engine.py:403` | `if allow_prior_cache and gid is not None and gid in prior_cache_by_goal:` → `if False:` | G92 | `G92_resume_real_savings_proven` | 0→1 |
+| SM-R2-15 | `templates.py:40` | `if st is Status.TRUE:` → `if st is not Status.FALSE:` | G06 | `G06_only_roster_goal` | 0→1 |
+| SM-R2-16 | `input.py:54` | `"ledger_version": self.ledger_version,` → `"ledger_version": self.ledger_version, "ledger_digest": self.ledger_digest,` | G75 | `G75_raw_proposer_dict_identical_across_branches` | 0→1 |
+| SM-R2-17 | `engine.py:268` | `if bound_info is not None and not bound_info[0]:` → `if False:` | G76 | `G76_empty_menu_no_viable_method_from_aux` | 0→1 |
+| SM-R2-18 | `engine.py:772` | `need_contention = contends or bool(mutex_pairs)` → `need_contention = contends` | G71 | `G71_mutex_not_coexist_any_capacity` | 0→1 |
+| SM-R2-19 | `criteria.py:84` | `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.FALSE)` → `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.BOTH)` | G68 | `G68_maintain_interval_breach_false` | 0→1 |
+| SM-R2-20 | `checkpoint.py:268` | `if not (at_pair_world and (same_branch or forked_at_pair)):` → `if False:` | G56 | `G56_early_pair_on_late_prefix_rejected` | 0→1 |
+| SM-R2-21 | `apply.py:153` | `if recomputed.to_dict() != preview.to_dict():` → `if False:` | G61 | `G61_drop_all_entries_rejected` | 0→1 |
+| SM-R2-22 | `org.py:143` | `if not granted:` → `if False:` | G31 | `G31_unauthorized_self_approve_blocked` | 0→1 |
 
-还原与复跑：全部变异都在用完即删的 `/tmp` 副本内执行，仓库内无需手工还原的改动；干净代码在本仓库全量套件下 G01–G92 共 **92** 项全通过（零跳过）。本轮变异也抓到并修正了一个测试隔离问题：旧 G58 的只读分支是从已冻结分支的快照恢复的（`read_only=True` 同时 `lifecycle="frozen"`），导致单独关闭 `apply.py` 的 `read_only` 检查（SM19）时被生命周期守卫掩护而不变红；现已将 G58 改为用冻结前的活动分支快照恢复（断言 `read_only=True` 且 `lifecycle="active"`），修正后 SM19 命中 `G58_read_only_branch_apply_rejected`。另外两项早期尝试 SM06（直接绕过 `cev is None` 导致 `NoneType` 异常而非字段断言）和 SM12 首个标签选择已分别替换为更干净的并存分支守卫（SM06）与精确对应的中途断言标签 `G73_completes_when_all_reviewed`（SM12），未拿任意异常凑命中。
+结果与还原：22/22 全部按预定标签命中（14/14 针对 R7–R12 新守卫 + 8/8 核心回归守卫）。还原由「临时副本用完即删」保证，仓库内无残留差异；最终干净 HEAD 下套件 G01–G92 共 **92** 项全通过。一点补充观察：SM-R2-12（把 `menu_digest` 换成固定值）在第一小问中未改变零预算结果，因为引擎另有严格的「零预算有候选时不做新承诺」兜底闸口挡住了切换；但同一测试的第二小问（部分已审进度遇到菜单变化须标失效）立即以 `G91_menu_change_invalidates_partial_progress` 抓出了上下文摘要缺菜单的错误——两层守卫各司其职，第一层挡直接零预算切换、第二层抓已审进度污染。
 
 ## 现在明确做不到的事
 
