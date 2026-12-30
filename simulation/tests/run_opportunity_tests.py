@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 from simulation import Status  # noqa: E402
 from simulation.runtime import create_runtime  # noqa: E402
 from simulation.execution import EventProposal, ExecutionEngine  # noqa: E402
+from simulation.execution.rules import EventRule, EffectSpec, value_condition, version_condition  # noqa: E402
 from simulation.execution.custody import CustodyTransferRule  # noqa: E402
 from simulation.execution.effective import EffectiveWorld  # noqa: E402
 from simulation.history import HistoryManager  # noqa: E402
@@ -289,7 +290,7 @@ def check_o23_three_columns_and_pr06_states():
 def check_o24_shared_budget_and_zero_budget():
     rule = CustodyTransferRule()
     dep = RuleDependency.from_event_rule(rule, complete=True)
-    scope = handoff_scope(combination_budget=2)
+    scope = handoff_scope(combination_budget=None)
     engine = make_engine(custody_runtime(custodian=None), scope,
                          variables=[(CUST, Domain.enumeration(("li", "zhang")), {}),
                                     (WL, Domain.enumeration(("dock", "warehouse")), {})])
@@ -435,8 +436,8 @@ def check_o08_belief_delivery_vs_fault_spread():
     w = Window(1, 10)
     methods = (KnownMethod("act", "申请", w),)
     subj_rules = (SubjectiveRule("r-auth", 1, "act", (("letter", "notice", "yes"),), Status.TRUE),)
-    pa_before = subjective_perspective(before_a, handoff_ref(action_type="act", window=w), subj_rules)
-    pb_before = subjective_perspective(before_b, handoff_ref(action_type="act", window=w), subj_rules)
+    pa_before = subjective_perspective(before_a, handoff_ref(actor="li", action_type="act", window=w), subj_rules)
+    pb_before = subjective_perspective(before_b, handoff_ref(actor="wang", action_type="act", window=w), subj_rules)
     eng_c.send_message(message_id="m-a-only", sender="wang", receiver="li",
                        claims=[BeliefClaim("letter", "notice", "yes", fact_time=5)], deliver_at=5, text="通知")
     delivered = eng_c.deliver_due()
@@ -504,35 +505,40 @@ def check_o10_truth_substitution_and_unrecorded():
 
 
 def check_o28_four_perspectives_independent():
-    from simulation.cognition import BeliefClaim
+    # 同一次 custody_transfer 行动（li 想交给 wang，但 wang 实际保管 → 客观前提 rejected）
     w = Window(0, 5)
-    action = handoff_ref(action_type="apply", window=w)
-    rt = custody_runtime(custodian="wang", clock=5)  # 客观保管人是 wang 而非 li：li 交接客观 rejected
-    engine = make_engine(rt, handoff_scope(declared_actions=("apply", "custody_transfer")), variables=[])
-    obj_rec = engine.query_action(handoff_ref(window=w), CustodyTransferRule(), prop())
-    # 甲自己的视图：无 seal 信念 → 主观不确定；乙的视图：被告知甲有授权/盖章即可获赔错误规则
+    action = handoff_ref(window=w)
+    rt = custody_runtime(custodian="wang", clock=5)
+    engine = make_engine(rt, handoff_scope(), variables=[])
+    obj_rec = engine.query_action(action, CustodyTransferRule(), prop(actor="li", receiver="wang"))
     c = _pr04_engine(custody_runtime(custodian="wang", clock=5))
     c.grant_initial("zhang", [BeliefClaim("has_authority", "li", "yes", fact_time=5)], at_time=5)
     jia_view = c.view_for("li")
     yi_view = c.view_for("zhang")
-    subj_rules = (SubjectiveRule("r-seal", 1, "apply", (("seal", "doc", "stamped"),), Status.TRUE),)
-    social_rules = (SubjectiveRule("r-believe-auth", 1, "apply", (("has_authority", "li", "yes"),), Status.TRUE),)
+    subj_rules = (SubjectiveRule("r-seal", 1, "custody_transfer", (("seal", "doc", "stamped"),), Status.TRUE),)
+    social_rules = (SubjectiveRule("r-believe-auth", 1, "custody_transfer",
+                                   (("has_authority", "$actor", "yes"),), Status.TRUE, subject_scoped=True),)
     bundle = four_perspectives(objective_record=obj_rec, subject_view=jia_view, observer_view=yi_view,
                                action=action, rules=subj_rules, social_rules=social_rules,
-                               consideration_records=(), version=1)
-    assert bundle.objective.premise_verdict == "rejected", f"字段 O28_obj 客观交接前提应 rejected：{bundle.objective}"
+                               consideration_records=(), version=1, as_of=5)
+    keys = {p.action_key for p in (bundle.objective, bundle.subjective, bundle.social, bundle.considered)}
+    assert keys == {action.key()}, f"字段 O28_same_action_key 四视角必须绑定同一行动 key：{keys}"
+    assert bundle.objective.premise_verdict == "rejected" and bundle.objective.status is Status.FALSE, \
+        f"字段 O28_obj 客观交接前提应 rejected（status 映射前提真值）：{bundle.objective}"
+    assert bundle.objective.quantifier in ("all_infeasible", "partial_feasible", "undetermined"), \
+        f"字段 O28_obj_quant 客观栏必须另带量化结论供判断可做性：{bundle.objective}"
     assert bundle.subjective.status is Status.UNKNOWN and bundle.subjective.premise_verdict == "unresolved", \
         f"字段 O28_subj 甲自己不确定应标未知：{bundle.subjective}"
-    assert bundle.social.status is Status.TRUE and bundle.social.observer == "zhang", \
-        f"字段 O28_soc 乙误以为甲有权未在 social 独立表达：{bundle.social}"
+    assert bundle.social.status is Status.TRUE and bundle.social.observer == "zhang" and bundle.social.subject == "li", \
+        f"字段 O28_soc 乙误以为 li 有权应按 $actor=li 在 social 独立表达：{bundle.social}"
     assert bundle.considered.detail_code == "unrecorded" and bundle.considered.status is Status.UNKNOWN, \
         f"字段 O28_cons 无记录被补成其他状态：{bundle.considered}"
     assert all(perspective_integrity_error(p) is None for p in (bundle.objective, bundle.subjective, bundle.social, bundle.considered)), \
         "字段 O28_integrity 四视角完整性校验失败"
     # 主观未知并不使甲菜单删除尝试入口
-    km = KnownMethod("apply", "提交申请", w)
+    km = KnownMethod("custody_transfer", "提交交接", w)
     inp = build_subject_input(jia_view, (km,), subj_rules)
-    assert any(item.action.action_type == "apply" for item in inp.menu), "字段 O28_menu_keeps_try 主观未知删除了合理尝试入口"
+    assert any(item.action.action_type == "custody_transfer" for item in inp.menu), "字段 O28_menu_keeps_try 主观未知删除了合理尝试入口"
 
 
 def check_o29_hidden_world_menu_and_delivery_isolation():
@@ -577,7 +583,7 @@ def check_o29_hidden_world_menu_and_delivery_isolation():
     # 真实投递消息给 wang：只改变 wang 输入；未收到消息的其他角色输入不变
     before_w = build_subject_input(ca.view_for("wang"), methods)
     before_li = build_subject_input(ca.view_for("li"), methods)
-    sp_w = subjective_perspective(ca.view_for("wang"), handoff_ref(action_type="apply", window=w), ())
+    sp_w = subjective_perspective(ca.view_for("wang"), handoff_ref(actor="wang", action_type="apply", window=w), ())
     ca.send_message(message_id="m-to-w", sender="li", receiver="wang", text="已送达通知", deliver_at=6, sent_time=5)
     ca.runtime.advance_clock(6)
     ca.deliver_due()
@@ -842,10 +848,28 @@ def check_experiment_a_full():
         wts = [r for r in rt if r["world_key"] == w]
         assert len(wts) == 10, "字段 expA_world_terminals 每世界应 10 终局"
     assert all(r["tick_totals"] == [40, 40] for r in rt), "字段 expA_food_conservation 各时点总粮含在途应恒为 40"
-
     cd, ct, get_arc, summary, _ = run_a_candidate()
-    l_dec = {"decision": ("actor", "controller", "tryable_actions", "window", "visible_experience", "successors")}
-    l_term = {"consequence": ("resources", "reached_goal", "tick_totals", "feedback"), "archive": ("archive",)}
+    for table_name, ttable in (("ref", rt), ("cand", ct)):
+        ships = [r for r in ttable if any(p.startswith("send:") for p in r["prefix"])]
+        assert len(ships) == 128, f"字段 expA_ship_count_{table_name} 发车终局应为 128：{len(ships)}"
+        for r in ships:
+            init_s = {v: (10 if v == r["world_key"]["short"] else 20) for v in ("qinghe", "baishi")}
+            dep = r["transit_ledger"]["departed"]
+            arr = r["transit_ledger"]["arrived"]
+            dest_v = next(p.split(":", 1)[1] for p in r["prefix"] if p.startswith("send:"))
+            exp_arr_stocks = dict(init_s, **{dest_v: init_s[dest_v] + 10})
+            assert dep["central"] == 0 and dep["in_transit"] == 10 and dep["stocks"] == init_s, \
+                f"字段 expA_departed_ledger_{table_name} 发车后应立即中央 0、在途 10、村庄未变：{dep}"
+            assert arr["central"] == 0 and arr["in_transit"] == 0 and arr["stocks"] == exp_arr_stocks, \
+                f"字段 expA_arrived_ledger_{table_name} 抵达后应在途 0、目的村加 10：{arr}"
+            assert r["decision_time"] in (2, 3) and r["time"] == r["decision_time"] + 1 and r["tick_totals"] == [40, 40], \
+                f"字段 expA_time_arrival_{table_name} 发车终局时刻与两段总量应一致：{r['time']}/{r['decision_time']}/{r['tick_totals']}"
+        no_ship = [r for r in ttable if not any(p.startswith("send:") for p in r["prefix"])]
+        assert len(no_ship) == 32 and all(r["time"] == 3 and r["decision_time"] == 3 and r["resources"]["central"] == 10 for r in no_ship), \
+            f"字段 expA_noship_t3_{table_name} 不发应在 T3 结束且中央保留 10"
+
+    l_dec = {"decision": ("actor", "controller", "time", "subject", "tryable_actions", "order", "window", "window_open", "visible_experience", "successors")}
+    l_term = {"consequence": ("time", "decision_time", "subject", "resources", "reached_goal", "tick_totals", "transit_ledger", "feedback"), "archive": ("archive",)}
     assert compare_semantic(rd, cd, layer_fields=l_dec).status == "consistent", "字段 expA_lazy_vs_ref_dec 延迟候选与独立表决策不一致"
     assert compare_semantic(rt, ct, layer_fields=l_term).status == "consistent", "字段 expA_lazy_vs_ref_term 延迟候选与独立表终局不一致"
     assert summary["coverage_ok"] is True and not summary["coverage_mismatches"], \
@@ -899,57 +923,42 @@ def check_experiment_a_full():
         queried += 1
     assert queried == 160
 
-    # 成本三列：提前展开、提前展开后按内容去重、延迟展开（含索引成本分列）
-    from simulation.execution.effective import EffectiveValue
-    class _DirectWorld:
-        def __init__(self, rt, short_val):
-            self._rt = rt
-            self._short = short_val
-            self._reads = []
-        def state(self): return self._rt.state()
-        def clock(self): return self._rt.clock()
-        def effective(self, axis, subject):
-            self._reads.append((axis, subject))
-            val = self._short if axis == "short_village" else "x"
-            return EffectiveValue(axis, subject, val, "base", None, (), Status.TRUE, "determined", (), False)
-        def existence_of(self, entity_id): return Status.TRUE, (), ""
-        @property
-        def reads(self): return tuple(self._reads)
-    rule = cand_mod.AReachRule()
-    e_engine_calls = 0
-    for w in cand_mod.cand_a_worlds():
-        wr_rt = create_runtime(cand_mod._minimal_message_world())
-        wr_rt.advance_clock(5)
-        w_obj = _DirectWorld(wr_rt, w["short"])
-        prop_x = EventProposal(event_id=f"eager-{abs(hash(ref_mod.canonical(w))) % 1000000}", event_type="a_reach_check",
-            actor="officer", participants=(("dest", "qinghe"),), objects=("exog",), at=5, origin="decider")
-        ExecutionEngine(wr_rt, rules=[rule]).validate(prop_x, world=w_obj)
-        e_engine_calls += 1
-    e_combos = 16 * 2
-    lazy_records = cd + ct
-    eager_content = {ref_mod.canonical({k: v for k, v in r.items() if k not in ("world_key", "key", "conditions")}): r for r in lazy_records}
-    def serial_bytes(obj):
-        return len(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-    cost_rows = [
-        {"mode": "提前展开", "prefix_expansions": len(lazy_records), "combination_enumerations": e_combos,
-         "global_constraint_checks": 0, "event_evaluations": e_engine_calls, "variable_reads": 2 * e_engine_calls,
-         "condition_records": len(lazy_records), "unverified_branches": 0,
-         "serialized_bytes": serial_bytes(lazy_records), "world_index_cost": 0},
-        {"mode": "提前展开后按内容去重", "prefix_expansions": len(lazy_records), "combination_enumerations": e_combos,
-         "global_constraint_checks": 0, "event_evaluations": e_engine_calls, "variable_reads": 2 * e_engine_calls,
-         "condition_records": len(eager_content), "unverified_branches": 0,
-         "serialized_bytes": serial_bytes(list(eager_content)), "world_index_cost": len(rd) + len(rt)},
-        {"mode": "延迟展开", "prefix_expansions": len(lazy_records), "combination_enumerations": summary["pr06_combination_enumerations"],
-         "global_constraint_checks": summary["global_constraint_checks"], "event_evaluations": summary["pr06_evaluations"],
-         "variable_reads": summary["variable_reads"], "condition_records": summary["pr06_unique_records"],
-         "unverified_branches": 0, "serialized_bytes": serial_bytes(lazy_records), "world_index_cost": 160 + 80},
+    # R6 同任务成本表：同一 AReachRule、4 个二值变量、3 个目标，分别跑 full_expansion_baseline 与 evaluate_event
+    per_target, totals = cand_mod.build_a_target_cost_rows()
+    check_experiment_a_full.last_cost_table = (per_target, totals)
+    assert [t["target"] for t in per_target] == ["qinghe", "baishi", "none"], "字段 expA_cost_targets 三个目标须齐全"
+    for t in per_target:
+        assert t["full"]["event_evaluations"] == 16 and t["full"]["queries"] == 16 and t["baseline_report"]["evaluation_calls"] == 16, \
+            f"字段 expA_cost_full16 完整展开求值次数应为 16：{t}"
+        assert t["lazy"]["event_evaluations"] == 2, f"字段 expA_cost_lazy2 延迟求值次数应为 2：{t}"
+        assert t["full"]["judgment_ok"] == 16 and t["lazy"]["judgment_ok"] == 16, \
+            f"字段 expA_cost_judge16 每目标判断符合数应为 16/16：{t}"
+        assert t["lazy_coverage_complete"] is True and t["eager_dedup_matches_baseline"] is True, \
+            "字段 expA_cost_lazy_cov 延迟覆盖或提前去重基线不一致"
+    assert totals["full"]["event_evaluations"] == 48 and totals["lazy"]["event_evaluations"] == 6 and \
+        totals["dedup"]["event_evaluations"] == 48, f"字段 expA_cost_total_48_6 合计求值应为 48/48/6：{totals}"
+    assert totals["full"]["judgment_ok"] == 48 and totals["lazy"]["judgment_ok"] == 48 and \
+        totals["dedup"]["judgment_ok"] == 48, "字段 expA_cost_total_judge48 合计判断符合应为 48/48"
+    # 每列统计值自洽核对（不强制延迟组在字节/索引上一定更省）
+    for mode in ("full", "dedup", "lazy"):
+        for k in ("event_evaluations", "combination_enumerations", "variable_reads", "stored_objects", "serialized_bytes", "world_index_bytes"):
+            assert totals[mode][k] == sum(t[mode][k] for t in per_target), \
+                f"字段 expA_cost_col_sum 成本列 {mode}.{k} 合计必须等于实测分项之和"
+
+    # 完整场景成本（与目标查询成本拆表，另列场景口径）
+    lazy_cond, _, lazy_cond_sum = cand_mod.run_a_lazy_decision_prefixes()
+    serialized = lambda obj: len(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    scene_rows = [
+        {"mode": "场景候选展开（当前 16 世界场景记录）", "decision_records": len(cd), "terminal_records": len(ct),
+         "event_evaluations": summary["pr06_evaluations"], "variable_reads": summary["variable_reads"],
+         "serialized_bytes": serialized(cd + ct), "rebuild_index_bytes": "未测"},
+        {"mode": "条件决策前缀模块（21 条条件决策）", "conditional_decision_records": len(lazy_cond),
+         "branch_contexts": lazy_cond_sum["branch_contexts"], "pr06_event_evaluations": lazy_cond_sum["pr06_event_evaluations"],
+         "serialized_bytes": serialized(lazy_cond), "rebuild_index_bytes": "未测"},
     ]
-    required_cost_keys = ("prefix_expansions", "combination_enumerations", "global_constraint_checks", "event_evaluations",
-                          "variable_reads", "condition_records", "unverified_branches", "serialized_bytes")
-    assert len(cost_rows) == 3 and all(all(k in row for k in required_cost_keys) for row in cost_rows)
-    assert cost_rows[2]["event_evaluations"] < cost_rows[0]["event_evaluations"], \
-        f"字段 expA_cost_counts 延迟事件求值应少于逐世界求值：{cost_rows}"
-    assert all(row["serialized_bytes"] > 0 for row in cost_rows)
+    check_experiment_a_full.last_scene_cost_rows = scene_rows
+    assert scene_rows[1]["conditional_decision_records"] < 80 and scene_rows[0]["event_evaluations"] == summary["pr06_evaluations"], \
+        f"字段 expA_scene_cost_consistent 场景成本表计数须与真实对象一致：{scene_rows}"
 
 
 def check_experiment_b_full():
@@ -957,7 +966,7 @@ def check_experiment_b_full():
     assert len(rb_d) == 8 and len(rb_t) == 10 and len(rb_d) + len(rb_t) == 18, "字段 expB_ref_18 参照应为 8+10=18"
     cd, ct = candidate_b()
     cmp_d = compare_semantic(rb_d, cd, layer_fields={"decision": ("actor", "controller", "permission_authority", "tryable_actions", "window", "visible_experience.beliefs", "successors")})
-    cmp_t = compare_semantic(rb_t, ct, layer_fields={"consequence": ("resources", "feedback"), "archive": ("archive",)})
+    cmp_t = compare_semantic(rb_t, ct, layer_fields={"consequence": ("time", "subject", "resources", "feedback", "delivery", "yi_messages", "yi_beliefs"), "archive": ("archive",)})
     assert cmp_d.status == "consistent" and cmp_t.status == "consistent", \
         f"字段 expB_cand_vs_ref 候选与独立参照不一致：{cmp_d.to_dict()['counterexamples'][:1]} {cmp_t.to_dict()['counterexamples'][:1]}"
     appr = [d for d in cd if d["kind"] == "approval_decision"]
@@ -968,10 +977,15 @@ def check_experiment_b_full():
     # T4 真实投递给甲而乙没有收到消息
     res = cand_mod._b_candidate_view({"registered": False}, ("check", "apply", "approve"), "terminal")
     jia_view = res[0]
-    assert len(jia_view.messages) == 1 and jia_view.messages[0].received_time == 4, \
-        f"字段 expB_t4_real_delivery 甲应在 T4 收到真实赔付消息：{jia_view.messages}"
+    assert len(jia_view.messages) == 1 and jia_view.messages[0].received_time == 4 and jia_view.messages[0].sent_time == 3, \
+        f"字段 expB_t4_real_delivery 甲应在 T4 收到 T3 结算后发出的真实赔付消息：{jia_view.messages}"
     assert res[1]["_yi_msg_count"] == 0 and res[1]["_yi_belief_count"] == 1, \
         "字段 expB_yi_no_msg 乙不应收到 T4 消息或改变信念"
+    assert res[1]["_yi_beliefs"] == {"seal_compensation:guild": "yes"} and res[1]["_yi_messages"] == [], \
+        f"字段 expB_yi_full_beliefs 乙完整信念内容与消息列表应保持不变：{res[1]['_yi_beliefs']} {res[1]['_yi_messages']}"
+    clerk_beliefs = cand_mod._b_candidate_view({"registered": False}, ("check", "apply"), "approval_decision")[1]["beliefs"]
+    assert clerk_beliefs.get("receipt_valid:guild") == "yes" and clerk_beliefs.get("registration:guild") == "unregistered", \
+        f"字段 expB_clerk_sees_receipt_and_unreg 登记官应同时看见收据有效和未登记：{clerk_beliefs}"
     # 赔付账核验
     for t in ct:
         r = t["resources"]
@@ -1060,7 +1074,7 @@ def check_experiment_d_integration():
     br_cog = b2.cognition
     obj_before = e2.query_action(handoff_ref(), CustodyTransferRule(), prop(event_id="q-obj"), dependency=dep)
     w_view_before = br_cog.view_for("wang")
-    sp_before = subjective_perspective(w_view_before, handoff_ref(action_type="apply"), ())
+    sp_before = subjective_perspective(w_view_before, handoff_ref(actor="wang", action_type="apply"), ())
     other_before = br_cog.view_for("li").fingerprint()
     br_cog.send_message(message_id="msg-only-cog", sender="li", receiver="wang", text="纯通知",
                         deliver_at=br_cog.runtime.clock().now, sent_time=br_cog.runtime.clock().now)
@@ -1140,10 +1154,16 @@ def check_o32_prefix_budget_and_unproven():
     assert ex0.expanded_count == 0 and ex0.next_calls == 0 and len(calls) == 0 and ex0.unverified_count >= 1 and not ex0.complete, \
         f"字段 O32_zero_prefix_budget 零前缀预算扩展了后继：{ex0}"
 
-    dec, terms, _, _, covs = run_a_candidate(prefix_budget=3)
+    dec, terms, _, summary_p, covs = run_a_candidate(prefix_budget=3)
     assert len(dec) + len(terms) < 240 and all(not c["complete"] for c in covs), "字段 fixture 前缀预算截断未生效"
-    cmp = compare_records(ref_mod.reference_a()[0][:len(dec)], dec, layer_fields={"decision": ("tryable_actions",)}, unproven=True, unproven_reason="前缀预算未覆盖全部前缀")
-    assert cmp.status == "unproven" and cmp.reason, "字段 O32_unproven_status 未算完的一侧未报告未证"
+    assert sum(c["expanded"] for c in covs) == 3, \
+        f"字段 O32_shared_prefix_cap 共享前缀预算 3 实际扩展总数应恰为 3：{sum(c['expanded'] for c in covs)}"
+    ref_dec_all = ref_mod.reference_a()[0]
+    cmp = cand_mod.compare_semantic(ref_dec_all, dec, layer_fields={"decision": ("tryable_actions",)},
+                                    expansions=summary_p["expansions"],
+                                    unexpanded_match=summary_p["unexpanded_match"])
+    assert cmp.status == "unproven" and cmp.reason and cmp.missing_keys == () and cmp.unverified_keys, \
+        f"字段 O32_unproven_status 未展开前缀不应构造 missing_record 且应报告未证：{cmp.to_dict()['status']} missing={len(cmp.missing_keys)}"
 
 
 def check_o33_tiered_runner_integration():
@@ -1231,7 +1251,733 @@ def check_o34_native_guards_and_demo():
         isinstance(out["subject_menu_actions"], list), f"字段 O34_demo_output 示例输出结构不符：{out}"
 
 
+def _expect_raises(exc_types, fn, field_tag):
+    try:
+        fn()
+    except exc_types:
+        return
+    except Exception as e:
+        raise AssertionError(f"字段 {field_tag} 期望 {exc_types}，却抛了 {type(e).__name__}: {e}") from e
+    raise AssertionError(f"字段 {field_tag} 期望抛出 {exc_types}，实际未抛出异常")
+
+
+def check_o35_action_binding_horizon_window():
+    from simulation.opportunity import ActionBindingError, ProposalBinding
+    from simulation.dependency import RuleDependency as RD
+    rule = CustodyTransferRule()
+    dep = RuleDependency.from_event_rule(rule, complete=True)
+    rt = custody_runtime("li", 5)
+    eng = make_engine(rt, handoff_scope())
+    r_ok = eng.query_action(handoff_ref(), rule, prop(), dependency=dep)
+    assert r_ok.premise_verdict == "valid" and r_ok.quantifier == "all_feasible" and eng.is_current(r_ok), \
+        f"字段 O35_clean_base 干净交接机会应 valid/all_feasible 且当前：{r_ok}"
+
+    real_calls = []
+    orig_outcome = eng.ctx._event_outcome
+    eng.ctx._event_outcome = lambda *a, **kw: (real_calls.append(1) or orig_outcome(*a, **kw))
+    spent0 = eng.ledger.spent_combinations
+
+    bad_identity = [
+        (handoff_ref(actor="zhang"), prop(actor="li"), "actor"),
+        (handoff_ref(params=(("receiver", "wang"), ("item", "other"))), prop(item="lamp"), "item"),
+        (handoff_ref(params=(("receiver", "bystander"), ("item", "lamp"))), prop(actor="li", receiver="wang"), "receiver"),
+        (handoff_ref(action_type="apply"), prop(), "event_type"),
+    ]
+    for act, pr, tag in bad_identity:
+        eng_s = make_engine(custody_runtime("li", 5), handoff_scope(declared_actions=("custody_transfer", "apply")))
+        calls = []
+        orig = eng_s.ctx._event_outcome
+        eng_s.ctx._event_outcome = lambda *a, **kw: (calls.append(1) or orig(*a, **kw))
+        sp = eng_s.ledger.spent_combinations
+        _expect_raises(ActionBindingError, lambda: eng_s.query_action(act, rule, pr, dependency=dep),
+                       f"O35_identity_raise_{tag}")
+        assert calls == [] and eng_s.ledger.spent_combinations == sp, \
+            f"字段 O35_identity_zero_budget_{tag} 身份不自洽不得耗费事件验证预算"
+
+    pr_bad_ver = EventProposal(event_id="bad-rv", event_type="custody_transfer", actor="li",
+                               participants=(("receiver", "wang"),), objects=("lamp",), at=5, location="dock",
+                               origin="decider", rule_version=2)
+    _expect_raises(ActionBindingError, lambda: eng.query_action(handoff_ref(), rule, pr_bad_ver, dependency=dep),
+                   "O35_identity_rule_version")
+    _expect_raises(ActionBindingError,
+                   lambda: eng.query_action(handoff_ref(params=(("receiver", "wang"), ("item", "lamp"), ("extra", "x"))),
+                                            rule, prop(), dependency=dep), "O35_identity_unmapped_param")
+    assert len(real_calls) == 0 and eng.ledger.spent_combinations == spent0, \
+        "字段 O35_identity_shared_zero_budget 多个身份反例累计零求值零预算消耗"
+
+    # 范围外（主体不在 subjects、规则版本声明不符、horizon 终点小于分析时点、阶段不符）→ unsupported 不抛错不耗预算
+    out_cases = [
+        (handoff_scope(subjects=("zhang",)), handoff_ref(), prop(at=5), "subject"),
+        (handoff_scope(rule_versions=(("custody-transfer", 99),)), handoff_ref(), prop(at=5), "rule_version"),
+        (handoff_scope(horizon=1), handoff_ref(), prop(at=5), "horizon"),
+        (handoff_scope(horizon=4), handoff_ref(), prop(at=None), "horizon_fallback_now"),
+        (handoff_scope(), handoff_ref(stage="future-stage"), prop(at=5), "stage"),
+    ]
+    for sc, act, pr, tag in out_cases:
+        e2 = make_engine(custody_runtime("li", 5), sc)
+        calls2 = []
+        orig2 = e2.ctx._event_outcome
+        e2.ctx._event_outcome = lambda *a, **kw: (calls2.append(1) or orig2(*a, **kw))
+        r_out = e2.query_action(act, rule, pr, dependency=dep)
+        assert r_out.in_scope is False and r_out.completion == "unsupported" and r_out.quantifier == "undetermined" and \
+            r_out.premise_verdict is None and calls2 == [] and e2.ledger.spent_combinations == 0, \
+            f"字段 O35_scope_out_{tag} 范围外应 unsupported 且零求值零预算：{r_out.completion}/{r_out.in_scope}"
+
+    # 参数名不同的适配器用显式 ProposalBinding 映射后可以正确绑定，映射值不符仍抛 ActionBindingError
+    b = ProposalBinding(event_type_map={"handover_v2": "custody_transfer"},
+                        param_map=(("target_person", "participant", "receiver"), ("cargo", "object_index", 0)))
+    sc_map = handoff_scope(declared_actions=("handover_v2",))
+    e_map = make_engine(custody_runtime("li", 5), sc_map)
+    e_map._binding = b
+    act_map = ActionRef("li", "handover_v2", (("target_person", "wang"), ("cargo", "lamp")), "current", Window(0, 10))
+    r_map = e_map.query_action(act_map, rule, prop(), dependency=dep)
+    assert r_map.premise_verdict == "valid", f"字段 O35_explicit_binding_map 显式映射后应正常验证：{r_map.premise_verdict}"
+    bad_map_act = ActionRef("li", "handover_v2", (("target_person", "wang"), ("cargo", "other")), "current", Window(0, 10))
+    _expect_raises(ActionBindingError, lambda: e_map.query_action(bad_map_act, rule, prop(), dependency=dep),
+                   "O35_explicit_binding_map_mismatch")
+
+    # 窗口时间未知：window_open 为 None 而非 False（不直接认定已关闭），量化结论不报 all_infeasible
+    eng_w = make_engine(custody_runtime("li", 5), handoff_scope())
+    eng_w._now = lambda: None
+    r_u = eng_w.query_action(handoff_ref(window=Window(10, 20)), rule, prop(at=None), dependency=dep)
+    assert r_u.window_open is None and r_u.quantifier == "undetermined", \
+        f"字段 O35_unknown_window_not_closed 窗口时间未知不得判为已关闭或不可行：{r_u.window_open}/{r_u.quantifier}"
+
+
+def check_o36_four_perspectives_binding_and_social():
+    from simulation.opportunity import PerspectiveError
+    w = Window(0, 10)
+    rt = custody_runtime("wang", clock=5)
+    obj_rec = make_engine(rt, handoff_scope()).query_action(handoff_ref(), CustodyTransferRule(), prop(actor="li"))
+    c = _pr04_engine(custody_runtime("wang", 5))
+    c.grant_initial("zhang", [BeliefClaim("has_authority", "li", "yes", fact_time=5),
+                              BeliefClaim("can_accept", "wang", "yes", fact_time=5)], at_time=5)
+    zhang_view, li_view = c.view_for("zhang"), c.view_for("li")
+    rules = (SubjectiveRule("r-soc", 1, "custody_transfer", (("has_authority", "$actor", "yes"),), Status.TRUE,
+                            subject_scoped=True),)
+
+    # 动作错配、主体视图错配负例
+    _expect_raises(PerspectiveError, lambda: four_perspectives(
+        objective_record=obj_rec, subject_view=li_view, observer_view=zhang_view,
+        action=handoff_ref(action_type="apply"), rules=rules), "O36_mismatched_action_negative")
+    _expect_raises(PerspectiveError, lambda: subjective_perspective(
+        li_view, handoff_ref(actor="wang"), rules), "O36_subj_view_actor_mismatch")
+    _expect_raises(PerspectiveError, lambda: four_perspectives(
+        objective_record=obj_rec, subject_view=zhang_view, observer_view=zhang_view,
+        action=handoff_ref(actor="li"), rules=rules), "O36_bundle_view_actor_mismatch")
+
+    # 社会判断不能把 li 的证据用来断言 wang 有权
+    s_li = social_perspective(zhang_view, "li", handoff_ref(actor="li"), rules)
+    s_wang = social_perspective(zhang_view, "wang", handoff_ref(actor="wang"), rules)
+    assert s_li.status is Status.TRUE and s_wang.status is Status.UNKNOWN, \
+        f"字段 O36_social_actor_isolation li 有权证据不得让 wang 社会判断变 True：{s_li.status}/{s_wang.status}"
+
+    # 同类多动作区分对象与回应者：$param:receiver 与 match_params，缺依据保留未知
+    param_rule = SubjectiveRule("r-accept", 1, "custody_transfer",
+                                (("can_accept", "$param:receiver", "yes"),), Status.TRUE, subject_scoped=True)
+    ref_wang = handoff_ref(actor="li", params=(("receiver", "wang"), ("item", "lamp")))
+    ref_byst = handoff_ref(actor="li", params=(("receiver", "bystander"), ("item", "lamp")))
+    assert subjective_perspective(li_view, ref_wang, (param_rule,)).status is Status.UNKNOWN, \
+        "字段 O36_param_rule_li_view li 视图没有 can_accept 信念应未知"
+    assert social_perspective(zhang_view, "li", ref_wang, (param_rule,)).status is Status.TRUE and \
+        social_perspective(zhang_view, "li", ref_byst, (param_rule,)).status is Status.UNKNOWN, \
+        "字段 O36_param_receiver 不同回应者必须按各自信念判断"
+
+    mp_rule = SubjectiveRule("r-lamp-only", 1, "custody_transfer",
+                             (("can_accept", "wang", "yes"),), Status.TRUE, match_params=(("item", "lamp"),))
+    assert subjective_perspective(zhang_view, handoff_ref(actor="zhang", params=(("item", "lamp"),)), (mp_rule,)).status is Status.TRUE
+    other_mp = subjective_perspective(zhang_view, handoff_ref(actor="zhang", params=(("item", "other"),)), (mp_rule,))
+    assert other_mp.status is Status.UNKNOWN and other_mp.detail_code == "no-subjective-rule", \
+        f"字段 O36_match_params_item 物品不同的动作不匹配专属规则应保留未知：{other_mp.detail_code}"
+    # 显式拒绝 subject_scoped 规则硬编码他人 ID
+    _expect_raises(PerspectiveError, lambda: SubjectiveRule(
+        "bad-hard", 1, "custody_transfer", (("has_authority", "li", "yes"),), Status.TRUE, subject_scoped=True),
+        "O36_subject_scoped_literal_rejected")
+
+
+def check_o37_dependency_and_rebind_guards():
+    from simulation.dependency import ValueState, RuleDependency as RD
+    rule = CustodyTransferRule()
+    # 1. 显式不完整依赖：PR07 与 PR06 一致返回 Unsupported，不偷用 complete=True
+    rt1 = custody_runtime("li", 5)
+    ctx1 = OpportunityContext("h-root", runtime=rt1, origin_id="base",
+                              rule_dependencies=[RD.from_event_rule(rule, complete=False)])
+    ctx1.add_variable(CUST, Domain.enumeration(("li", "zhang")))
+    e1 = OpportunityEngine(scope=handoff_scope(), ctx=ctx1, event_rules=(rule,))
+    r1 = e1.query_action(handoff_ref(), rule, prop(), dependency=None)
+    p1 = ctx1.evaluate_event(rule, prop(), dependency=None)
+    assert p1.value_state == ValueState.UNSUPPORTED and r1.pr06_value_state == p1.value_state and \
+        r1.completion == "unsupported" and r1.quantifier == "undetermined", \
+        f"字段 O37_explicit_incomplete_dep 不完整依赖不得给 all_feasible：{r1.pr06_value_state}/{r1.quantifier}"
+
+    # 2. 缺失依赖声明：同样走 PR06 默认保守规则（complete=False）→ Unsupported
+    ctx2 = OpportunityContext("h-root", runtime=custody_runtime("li", 5), origin_id="base")
+    ctx2.add_variable(CUST, Domain.enumeration(("li", "zhang")))
+    e2 = OpportunityEngine(scope=handoff_scope(), ctx=ctx2, event_rules=(rule,))
+    r2 = e2.query_action(handoff_ref(), rule, prop(), dependency=None)
+    assert r2.pr06_value_state == ValueState.UNSUPPORTED and r2.quantifier == "undetermined", \
+        f"字段 O37_missing_dep_conservative 缺失依赖声明应保守 Unsupported：{r2.pr06_value_state}"
+
+    # 3. 已登记额外地址 extra_addresses：省略 dependency 参数时必须保留 ctx 注册依赖的 extra_addresses
+    extra = AttributeAddress("other", "location")
+    rt3 = custody_runtime("li", 5)
+    reg_dep = RD.from_event_rule(rule, complete=True, extra_addresses=(extra,))
+    ctx3 = OpportunityContext("h-root", runtime=rt3, origin_id="base", rule_dependencies=[reg_dep])
+    ctx3.add_variable(CUST, Domain.enumeration(("li",)))
+    ctx3.add_variable(extra, Domain.enumeration(("dock", "warehouse")))
+    e3 = OpportunityEngine(scope=handoff_scope(), ctx=ctx3, event_rules=(rule,))
+    r3 = e3.query_action(handoff_ref(), rule, prop(), dependency=None)
+    assert extra in r3._pr06_query.expanded_addresses and r3.premise_verdict == "valid", \
+        f"字段 O37_registered_extra_kept 省略 dependency 时不得丢 ctx 注册的 extra_addresses：{r3._pr06_query.expanded_addresses}"
+
+    # 4. 完整声明（含依赖 rule_id/version 错配反例）
+    e4 = make_engine(custody_runtime("li", 5), handoff_scope())
+    r4 = e4.query_action(handoff_ref(), rule, prop(), dependency=RD.from_event_rule(rule, complete=True))
+    assert r4.completion == "complete" and r4.premise_verdict == "valid" and r4.quantifier == "all_feasible", \
+        f"字段 O37_complete_dep_ok 完整声明正常可行：{r4.completion}/{r4.premise_verdict}"
+    wrong_dep = RD(rule_id="other-rule", version=1, event_type="custody_transfer",
+                   read_axes=("custodian",), write_axes=("custodian",), complete=True)
+    r_bad_id = e4.query_action(handoff_ref(), rule, prop(), dependency=wrong_dep)
+    assert r_bad_id.pr06_value_state == ValueState.UNSUPPORTED and r_bad_id.quantifier == "undetermined", \
+        f"字段 O37_wrong_dep_rule_id 依赖 rule_id 不符交 PR06 判 Unsupported：{r_bad_id.pr06_value_state}"
+
+    # 5. rebind 与 origin 绑定：查询、过期核验、构造全部核对实际绑定
+    e5 = make_engine(custody_runtime("li", 5), handoff_scope())
+    old_r = e5.query_action(handoff_ref(), rule, prop(), dependency=RD.from_event_rule(rule, complete=True))
+    e5.ctx.rebind("h-other")
+    assert not e5.is_current(old_r), "字段 O37_rebind_old_invalid 上下文 rebind 后旧结果必须失效"
+    spent_before = e5.ledger.spent_combinations
+    from simulation.opportunity import StaleOpportunityError, ScopeError
+    _expect_raises(StaleOpportunityError,
+                   lambda: e5.query_action(handoff_ref(), rule, prop(), dependency=RD.from_event_rule(rule, complete=True)),
+                   "O37_rebind_new_query_rejected")
+    assert e5.ledger.spent_combinations == spent_before, "字段 O37_rebind_zero_spend 重绑定后拒绝查询不得耗预算"
+    scope_h_other = handoff_scope(history_ref="h-other")
+    e5_rebuilt = make_engine(custody_runtime("li", 5), scope_h_other)
+    r_new = e5_rebuilt.query_action(handoff_ref(), rule, prop(), dependency=RD.from_event_rule(rule, complete=True))
+    assert r_new.history_ref == "h-other" and r_new._pr06_query.history_ref == "h-other" and e5_rebuilt.is_current(r_new), \
+        f"字段 O37_rebuild_after_rebind 按新 history 重建引擎后内外 history 一致且当前：{r_new.history_ref}"
+
+    ctx_ox = OpportunityContext("h-root", runtime=custody_runtime("li", 5), origin_id="origin-X")
+    _expect_raises(ScopeError, lambda: OpportunityEngine(scope=handoff_scope(origin_id="base"), ctx=ctx_ox,
+                                                         event_rules=(rule,)), "O37_origin_mismatch_ctor")
+    e6 = make_engine(custody_runtime("li", 5), handoff_scope())
+    e6.ctx._origin_id = "origin-Y"
+    assert not e6.is_current(old_r), "字段 O37_origin_changed_old_stale origin 改变后旧记录不得判当前"
+
+
+def check_o38_rule_registry_and_view_reuse():
+    from simulation.opportunity import StaleOpportunityError
+    from simulation.execution.rules import RuleRegistry
+    rule = CustodyTransferRule()
+    dep = RuleDependency.from_event_rule(rule, complete=True)
+    e0 = make_engine(custody_runtime("li", 5), handoff_scope())
+    r = e0.query_action(handoff_ref(), rule, prop(), dependency=dep)
+    assert e0.is_current(r) and e0.require_current(r) is r, "字段 O38_clean_base 干净记录应当前可复用"
+
+    # 当前正式规则表缺失该规则或版本不符：不得因过滤成空集放行
+    e_empty = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=())
+    assert not e_empty.is_current(r), "字段 O38_missing_rule_not_current 当前规则表无此规则必须判非当前"
+    _expect_raises(StaleOpportunityError, lambda: e_empty.require_current(r), "O38_missing_rule_require_raises")
+
+    class RuleV2(CustodyTransferRule):
+        version = 2
+    e_v2 = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(RuleV2(),))
+    assert not e_v2.is_current(r), "字段 O38_rule_version_mismatch_not_current 规则版本变 v2 后 v1 记录不得判当前"
+    reg = RuleRegistry()
+    reg.register(RuleV2())
+    e_reg = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(), registry=reg)
+    assert not e_reg.is_current(r), "字段 O38_explicit_registry_checked 显式 registry 版本不符也不得放行"
+
+    # 带视图指纹的结果：无 view_for_subject 的复用入口不得漏验视图；显式 objective_only 边界可只验客观部分
+    c = _pr04_engine(custody_runtime("li", 5))
+    fp_wang = c.view_for("wang").fingerprint()
+    r_v = e0.query_action(handoff_ref(), rule, prop(), dependency=dep, view_fingerprints=(("wang", fp_wang),))
+    assert not e0.is_current(r_v), "字段 O38_view_fp_no_resolver_false 带视图指纹但未给解析器时 is_current 不得漏验返回 True"
+    _expect_raises(StaleOpportunityError, lambda: e0.require_current(r_v), "O38_view_fp_require_no_resolver_raises")
+    view_for = lambda sid: c.view_for(sid)
+    assert e0.is_current(r_v, view_for_subject=view_for) and e0.is_current_with_views(r_v, view_for), \
+        "字段 O38_view_fp_with_resolver_ok 提供 view_for_subject 且视图未变时应判当前"
+    assert e0.require_current(r_v, view_for_subject=view_for) is r_v
+
+    # 只改变 wang 的视图（客观运行时不变）：带视图记录失效，纯客观记录仍当前，objective_only 显式边界仍可用
+    c.grant_initial("wang", [BeliefClaim("note", "lamp", "seen", fact_time=5)], at_time=5)
+    assert not e0.is_current(r_v, view_for_subject=view_for), "字段 O38_view_changed_stale 视图指纹变化后旧记录必须失效"
+    assert e0.is_current(r_v, objective_only=True) and e0.require_current(r_v, objective_only=True) is r_v, \
+        "字段 O38_objective_only_boundary objective_only=True 显式只核客观部分应仍当前"
+    r_obj_only = e0.query_action(handoff_ref(), rule, prop(), dependency=dep)
+    assert e0.is_current(r_obj_only) and e0.is_current(r_v, view_for_subject=view_for) is False, \
+        "字段 O38_view_isolation 无视图绑定记录不受 wang 视图变化影响"
+
+
+def check_o39_condition_matrix_and_deep_freeze():
+    from simulation.dependency import RuleDependency as RD
+    rule = CustodyTransferRule()
+    dep = RD.from_event_rule(rule, complete=True)
+
+    def run_order(cands):
+        rt = custody_runtime(custodian=None)
+        eng = make_engine(rt, handoff_scope(), variables=[(CUST, Domain.enumeration(cands), {})])
+        return eng.query_action(handoff_ref(), rule, prop(), dependency=dep)
+
+    r1 = run_order(("li", "zhang"))
+    r2 = run_order(("zhang", "li"))
+    assert r1.quantifier == r2.quantifier == "partial_feasible", f"字段 O39_both_partial 两候选应部分可行：{r1.quantifier}/{r2.quantifier}"
+    assert [c.to_dict() for c in r1.conditions] == [c.to_dict() for c in r2.conditions], \
+        "字段 O39_summary_order_invariant 共同证据摘要候选换序后必须完全一致"
+    summary_names = {c.name for c in r1.conditions}
+    assert "deliverer_is_custodian" not in summary_names and "item_exists" in summary_names and \
+        all(c.status is not Status.BOTH for c in r1.conditions), \
+        f"字段 O39_common_only_summary 摘要只放共同证据且不把世界分歧汇成 Both：{summary_names}"
+
+    m1 = r1.to_dict()["condition_assignments"]
+    m2 = r2.to_dict()["condition_assignments"]
+    assert m1 == m2 and len(m1) == 2, f"字段 O39_matrix_order_invariant 按赋值映射的条件矩阵换序后应完全一致：{len(m1)}/{len(m2)}"
+    cust_key = CUST.key()
+    for entry in m1:
+        cv = entry["assignment"][cust_key]
+        cmap = {c["name"]: c for c in entry["conditions"]}
+        expected_st = "True" if cv == "li" else "False"
+        assert cmap["deliverer_is_custodian"]["status"] == expected_st and \
+            all(k in cmap["deliverer_is_custodian"] for k in ("detail", "support", "negation", "origin_refs")), \
+            f"字段 O39_per_assignment_evidence 条件状态与证据必须对应各自赋值：cv={cv} {cmap['deliverer_is_custodian']}"
+
+    # 深冻结：输入嵌套字典被外部修改不影响旧记录；导出副本独立可改；记录内部 MappingProxyType 只读
+    costs = [{"grain": 1, "tags": ["a"]}]
+    resp = [{"who": "wang", "opts": ["approve"]}]
+    fb = [{"kind": "notice", "meta": {"n": 1}}]
+    cons = [{"axis": "custodian", "trace": [1, 2]}]
+    e_frz = make_engine(custody_runtime("li", 5), handoff_scope())
+    r_frz = e_frz.query_action(handoff_ref(), rule, prop(), dependency=dep, costs=costs,
+                               responder_options=resp, possible_feedback=fb, consequences=cons)
+    costs[0]["grain"] = 99
+    costs[0]["tags"][0] = "mutated"
+    resp[0]["opts"].append("reject")
+    fb[0]["meta"]["n"] = 99
+    cons[0]["trace"][0] = 99
+    d = r_frz.to_dict()
+    assert d["costs"] == [{"grain": 1, "tags": ["a"]}] and d["responder_options"] == [{"who": "wang", "opts": ["approve"]}] and \
+        d["possible_feedback"] == [{"kind": "notice", "meta": {"n": 1}}] and d["consequences"] == [{"axis": "custodian", "trace": [1, 2]}], \
+        f"字段 O39_input_mutation_isolated 外部改嵌套输入不得污染记录：{d['costs']} {d['consequences']}"
+    d["costs"][0]["grain"] = 777
+    d["condition_assignments"][0]["conditions"][0]["detail"] = "hacked"
+    assert r_frz.to_dict()["costs"][0]["grain"] == 1 and r_frz.to_dict()["condition_assignments"][0]["conditions"][0]["detail"] != "hacked", \
+        "字段 O39_export_independent_copy 修改导出字典不得影响记录后续导出"
+    try:
+        r_frz.costs[0]["grain"] = 5
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("字段 O39_internal_mappingproxy_readonly 记录内部 costs 嵌套字典必须只读")
+
+
+def check_o40_consideration_and_menu_contract():
+    w = Window(0, 5)
+    action = handoff_ref(action_type="apply", window=w)
+    r_t8 = ConsiderationRecord("li", action, time=8, source="log:t8", version=1)
+    assert considered_perspective((r_t8,), action, subject="li", version=1, as_of=5).detail_code == "unrecorded" and \
+        considered_perspective((r_t8,), action, subject="li", version=1).detail_code == "unrecorded", \
+        "字段 O40_future_record_filtered 晚于 as_of（或默认窗口终点）的未来记录不得计入当前考虑"
+    r_t5 = ConsiderationRecord("li", action, time=5, source="log:t5-yes", version=1)
+    assert considered_perspective((r_t8, r_t5), action, subject="li", version=1, as_of=5).detail_code == "recorded", \
+        "字段 O40_past_record_kept 时点内的记录仍应报 recorded"
+
+    # 同一命题同一有效时点正反记录保留 Both 及双方来源
+    r_t5_no = ConsiderationRecord("li", action, time=5, source="log:t5-no", version=1, negated=True)
+    pb = considered_perspective((r_t5, r_t5_no), action, subject="li", version=1, as_of=5)
+    assert pb.status is Status.BOTH and pb.detail_code == "conflicted" and set(pb.sources) == {"log:t5-yes", "log:t5-no"} and \
+        perspective_integrity_error(pb) is None, f"字段 O40_consideration_both 同刻正反记录应 Both 且保留双方来源：{pb}"
+
+    # 明确版本修正：v2 覆盖 v1；version 参数显式选择版本
+    v1_yes = ConsiderationRecord("li", action, time=5, source="log:v1-yes", version=1)
+    v2_no = ConsiderationRecord("li", action, time=5, source="log:v2-no", version=2, negated=True)
+    assert considered_perspective((v1_yes, v2_no), action, subject="li", version=None, as_of=5).detail_code == "explicitly_denied" and \
+        considered_perspective((v1_yes, v2_no), action, subject="li", version=1, as_of=5).detail_code == "recorded", \
+        "字段 O40_version_correction 版本修正按明确版本优先，指定 v1 时仍读 v1"
+
+    # known_referents 待过滤后台候选不进指纹；identical 与完整可见输入一致
+    view = _pr04_engine(custody_runtime("li")).view_for("li")
+    wm = Window(1, 5)
+    m1 = KnownMethod("inspect", "核查", wm, params_template=(("target", "known_referents", ("li", "x")),))
+    m2 = KnownMethod("inspect", "核查", wm, params_template=(("target", "known_referents", ("li", "y")),))
+    i1, i2 = build_subject_input(view, (m1,)), build_subject_input(view, (m2,))
+    c1 = compare_subject_inputs(i1, i2)
+    assert i1.to_json() == i2.to_json() and i1.rule_fingerprint == i2.rule_fingerprint and c1.identical and c1.input_equal, \
+        "字段 O40_filtered_template_fingerprint 待过滤后台候选不得污染指纹，identical 与完整序列化一致"
+    r_v1 = (SubjectiveRule("r-x", 1, "inspect", (), Status.UNKNOWN),)
+    r_v2 = (SubjectiveRule("r-x", 2, "inspect", (), Status.UNKNOWN),)
+    m_rule = (KnownMethod("inspect", "核查", wm),)
+    ir1, ir2 = build_subject_input(view, m_rule, r_v1), build_subject_input(view, m_rule, r_v2)
+    cmp_rfp = compare_subject_inputs(ir1, ir2)
+    assert ir1.menu == ir2.menu and ir1.rule_fingerprint != ir2.rule_fingerprint and not cmp_rfp.input_equal and not cmp_rfp.identical, \
+        f"字段 O40_rule_fingerprint_only_identical 仅指纹不同而菜单相同时 identical 也不得为 True：{cmp_rfp}"
+    lit1 = build_subject_input(view, (KnownMethod("inspect", "核查", wm, params_template=[("target", "literal", ("li",))],),))
+    lit2 = build_subject_input(view, (KnownMethod("inspect", "核查", wm, params_template=[("target", "literal", ("wang",))],),))
+    assert lit1.to_json() != lit2.to_json() and not compare_subject_inputs(lit1, lit2).identical, \
+        "字段 O40_literal_diff_visible literal 公开参数不同属于可见差异，identical 必须为 False"
+
+    # 菜单集合按行动身份、顺序按身份序列、主观按身份映射比较
+    methods = (KnownMethod("alpha", "甲", wm), KnownMethod("beta", "乙", wm), KnownMethod("gamma", "丙", wm))
+    base_in = build_subject_input(view, methods)
+    rev_in = replace(base_in, menu=tuple(reversed(base_in.menu)))
+    cmp_rev = compare_subject_inputs(base_in, rev_in)
+    assert cmp_rev.menu_set_equal and not cmp_rev.menu_order_equal and cmp_rev.subjective_equal and \
+        cmp_rev.changed_fields == ("menu_order",) and not cmp_rev.identical, \
+        f"字段 O40_pure_reorder_fields 纯换序只能报 menu_order 且 subjective_equal=True：{cmp_rev}"
+    mod_menu = (replace(base_in.menu[0], subjective_status=Status.FALSE, subjective_detail="subjective-rule"),) + base_in.menu[1:]
+    cmp_subj = compare_subject_inputs(base_in, replace(base_in, menu=mod_menu))
+    assert cmp_subj.menu_set_equal and cmp_subj.menu_order_equal and not cmp_subj.subjective_equal and \
+        cmp_subj.changed_fields == ("subjective",) and not cmp_subj.identical, \
+        f"字段 O40_single_subjective_fields 只改一个动作主观判断只报 subjective 且 menu_set_equal=True：{cmp_subj}"
+
+
+def check_o41_shared_budget_and_scope_cap():
+    # 共享前缀预算整次上限 3（不是每世界 3）
+    _, _, _, summary_p, covs = cand_mod.run_a_candidate(prefix_budget=3)
+    assert sum(c["expanded"] for c in covs) == 3 and summary_p["unexpanded_prefix_branches"] > 0 and \
+        summary_p["task_coverage_complete"] is False, \
+        f"字段 O41_prefix_shared_3 整次共享前缀上限应为 3：{sum(c['expanded'] for c in covs)}"
+
+    # BudgetLedger(1) / (3) 不抛 AssertionError：已算保留，未算 reached_goal=None，局部覆盖与整组任务覆盖分开
+    for b in (1, 3):
+        _, term_b, _, sum_b, _ = cand_mod.run_a_candidate(ledger=BudgetLedger(b))
+        assert sum_b["local_coverage_ok"] is True and sum_b["task_coverage_complete"] is False and \
+            sum_b["coverage_ok"] is False and sum_b["multi_hit_count"] == 0 and sum_b["reached_goal_none_count"] > 0 and \
+            sum_b["reached_goal_none_count"] < 160, \
+            f"字段 O41_ledger_partial_{b} 小账本应保留已算并标未证：{sum_b['reached_goal_none_count']}"
+        for r in term_b:
+            if r["reached_goal"] is not None:
+                assert r["reached_goal"] == all(r["resources"]["stocks"][v] == 20 for v in ("qinghe", "baishi")), \
+                    "字段 O41_computed_goal_correct 已求值终局的 reached_goal 必须与真实资源目标一致"
+    _, _, _, sum2, _ = cand_mod.run_a_candidate(ledger=BudgetLedger(2))
+    assert sum2["reached_goal_none_count"] == 96 and sum2["local_coverage_ok"] is True and \
+        sum2["coverage_ok"] is False and sum2["task_coverage_complete"] is False, \
+        f"字段 O41_ledger2_local_vs_global 预算 2 时 96 个未证不得报整组覆盖 True：{sum2['reached_goal_none_count']}"
+
+    # scope 组合预算 0 不能被外部宽松账本绕过；scope 预算跨多次显式账本累计生效
+    rule = CustodyTransferRule()
+    dep = RuleDependency.from_event_rule(rule, complete=True)
+    e0 = make_engine(custody_runtime(custodian=None), handoff_scope(combination_budget=0),
+                     variables=[(CUST, Domain.enumeration(("li", "zhang")), {})])
+    calls = []
+    orig = e0.ctx._event_outcome
+    e0.ctx._event_outcome = lambda *a, **kw: (calls.append(1) or orig(*a, **kw))
+    r0 = e0.query_action(handoff_ref(), rule, prop(), dependency=dep, ledger=BudgetLedger(100))
+    assert r0.completion == "budget-exhausted" and r0.quantifier == "undetermined" and calls == [], \
+        f"字段 O41_scope_zero_not_bypassed scope 预算 0 时外部账本 100 也不得触发求值：{r0.completion}/{len(calls)}"
+
+    e2 = make_engine(custody_runtime(custodian=None), handoff_scope(combination_budget=2),
+                     variables=[(CUST, Domain.enumeration(("li", "zhang")), {}),
+                                (WL, Domain.enumeration(("dock", "warehouse")), {})])
+    for i in range(4):
+        e2.query_action(handoff_ref(), rule, prop(event_id=f"cap-{i}"), dependency=dep, ledger=BudgetLedger(100))
+    assert e2._spent_combinations <= 2 and e2.ledger.counters["event_evaluations"] <= 2, \
+        f"字段 O41_scope_cap_cumulative 宽松外部账本不得突破 scope 累计预算上限 2：{e2._spent_combinations}"
+
+
+def check_o42_compare_unproven_vs_different():
+    # 已证 actor 差异 + 未算前缀：status 保留 different、反例保留、earliest_is_proven=False、未验证数保留
+    ref_r = [{"key": "k1", "actor": "li", "time": 1, "subject": "li", "prefix": [], "conditions": {}}]
+    cand_r = [{"key": "k1", "actor": "zhang", "time": 1, "subject": "li", "prefix": [], "conditions": {}}]
+    cmp = compare_records(ref_r, cand_r, layer_fields={"decision": ("actor",)}, unproven=True, unverified_count=1)
+    assert cmp.status == "different" and any(ce.field == "actor" for ce in cmp.counterexamples) and \
+        cmp.unverified_count == 1 and cmp.earliest_is_proven is False and cmp.reason, \
+        f"字段 O42_proven_diff_not_masked 已证差异不得被 unproven 掩盖且须标注非全局最早：{cmp.to_dict()}"
+
+    # 默认字段（不传 layer_fields）也必须核对 time 与 subject
+    base_pair_l = [{"key": "k", "actor": "li", "controller": "li", "time": 1, "subject": "li", "prefix": [],
+                    "tryable_actions": [], "window": {}, "visible_experience": {}, "conditions": {}}]
+    only_t_diff = [dict(base_pair_l[0], time=2)]
+    only_s_diff = [dict(base_pair_l[0], subject="wang")]
+    assert compare_records(base_pair_l, only_t_diff).status == "different", "字段 O42_default_time_compared 默认比较必须核对 time"
+    assert compare_records(base_pair_l, only_s_diff).status == "different", "字段 O42_default_subject_compared 默认比较必须核对 subject"
+
+    # 零预算不预先物化所有根、不调 next_states / record_for
+    counters = {"roots_pulled": 0, "next": 0, "record": 0}
+
+    class LazyAdapter:
+        def roots(self):
+            for i in range(50):
+                counters["roots_pulled"] += 1
+                yield {"p": (f"root{i}",)}
+
+        def is_terminal(self, s):
+            return len(s["p"]) >= 2
+
+        def next_states(self, s):
+            counters["next"] += 1
+            return [{"p": s["p"] + (x,)} for x in ("a", "b")]
+
+        def key(self, s):
+            return str(s["p"])
+
+        def unexpanded_entry(self, s):
+            return tuple(s["p"])
+
+        def record_for(self, s):
+            counters["record"] += 1
+            return {"key": self.key(s), "actor": "li", "time": 1, "subject": "li",
+                    "prefix": list(s["p"]), "conditions": {}}
+
+    ad = LazyAdapter()
+    ex0 = expand_prefix_tree(ad, prefix_budget=0)
+    assert ex0.expanded_count == 0 and ex0.next_calls == 0 and counters["next"] == 0 and counters["record"] == 0 and \
+        counters["roots_pulled"] <= 1 and ex0.unverified_count >= 1 and not ex0.complete, \
+        f"字段 O42_zero_budget_no_materialize 零预算不得物化全部根或展开后继：{counters} {ex0}"
+
+    # 部分展开与参照比较：未展开前沿覆盖的键进 unverified_keys（不报 missing_record），确定缺失仍报 missing_keys
+    ad2 = LazyAdapter()
+    counters["roots_pulled"] = 0
+    ex1 = expand_prefix_tree(ad2, prefix_budget=2)  # 展开 root0 与 root1 两个第一层节点
+    expanded_keys = {r["key"] for r in ex1.records}
+    unexpanded_entry0 = ex1.unexpanded_entries[0]
+    # 构造完整参照：包含已展开键、未展开前沿下的键、以及一个不在未展开前沿里的确定缺失键
+    def make_ref_rec(p_tuple):
+        return {"key": str(p_tuple), "actor": "li", "time": 1, "subject": "li",
+                "prefix": list(p_tuple), "conditions": {}}
+    frontier_p = unexpanded_entry0
+    under_frontier = frontier_p + ("child",)  # 未展开前沿的后代路径（尚未展开）
+    ref_full = list(ex1.records) + [make_ref_rec(under_frontier), make_ref_rec(("never-in-tree-missing",))]
+    # 给 make_ref_rec 的 key 用 LazyAdapter.key 格式对齐
+    ref_full = [dict(r, key=str(tuple(r["prefix"]))) for r in ref_full]
+    cmp_part = compare_records(ref_full, list(ex1.records), layer_fields={"decision": ("actor",)},
+                               expansions=[ex1],
+                               unexpanded_match=lambda entry, rec: tuple(rec["prefix"])[:len(entry)] == tuple(entry))
+    assert cmp_part.status == "different" and cmp_part.missing_keys == (str(("never-in-tree-missing",)),) and \
+        str(under_frontier) in cmp_part.unverified_keys and \
+        any(ce.field == "missing_record" and ce.prefix == ("never-in-tree-missing",) for ce in cmp_part.counterexamples) and \
+        not any(ce.field == "missing_record" and ce.prefix == tuple(under_frontier) for ce in cmp_part.counterexamples), \
+        f"字段 O42_unexpanded_vs_missing 未展开不得报 missing_record、确定缺失仍须报：missing={cmp_part.missing_keys} unv={cmp_part.unverified_keys[:2]}"
+
+
+def check_o43_transit_archive_and_real_second_transport():
+    from simulation.execution.rules import EventRule
+    from simulation import Entity, Attribute, Candidate, WorldState
+    # 1. 仅破坏途中状态、终局资源与 reached_goal 不变：比较器在 transit_ledger / tick_totals 检出，窄比终局字段不变
+    _, rt_ref = ref_mod.reference_a()
+    _, ct_clean, _, _, _ = run_a_candidate()
+    _, ct_bad, _, _, _ = run_a_candidate(cfg=AConfig(corrupt_in_transit=True))
+    clean_map = {cand_mod.record_key_fn(r): r for r in ct_clean}
+    ships_bad = [r for r in ct_bad if any(p.startswith("send:") for p in r["prefix"])]
+    assert len(ships_bad) == 128 and all(r["transit_ledger"]["departed"]["in_transit"] == 0 for r in ships_bad) and \
+        all(r["resources"] == clean_map[cand_mod.record_key_fn(r)]["resources"] and
+            r["reached_goal"] == clean_map[cand_mod.record_key_fn(r)]["reached_goal"] for r in ships_bad), \
+        "字段 O43_transit_inject_only 变异须只破坏途中在途数，终局资源与答案保持不变"
+    narrow = cand_mod.compare_semantic(rt_ref, ct_bad, layer_fields={"consequence": ("resources", "reached_goal")})
+    wide = cand_mod.compare_semantic(rt_ref, ct_bad,
+                                     layer_fields={"consequence": ("resources", "reached_goal", "transit_ledger", "tick_totals")})
+    assert narrow.status == "consistent" and wide.status == "different" and wide.layer_counts["consequence"] == 128 and \
+        any(ce.field == "transit_ledger" for ce in wide.counterexamples) and \
+        any(ce.field == "tick_totals" for ce in wide.counterexamples), \
+        f"字段 O43_intransit_only_field 途中状态破坏必须在 transit_ledger/tick_totals 检出且 128 个发车终局全中：{wide.layer_counts}"
+
+    # 2. 按需档案：开启按需模式首次明确查档前求值次数为 0，查档后次数与值正确且决策/资源不变
+    cfg_e = AConfig(archive_on_demand=False)
+    _, ct_e, _, sum_e, _ = run_a_candidate(cfg=cfg_e)
+    assert cfg_e.archive_counter[0] == 240 and sum_e["archive_eval_calls"] == 240, \
+        f"字段 O43_eager_archive_240 非按需模式档案求值应为 240 次：{cfg_e.archive_counter[0]}"
+    cfg_od = AConfig(archive_on_demand=True)
+    dec_od, term_od, get_arc_od, sum_od, _ = run_a_candidate(cfg=cfg_od)
+    assert cfg_od.archive_counter[0] == 0 and sum_od["archive_counter"][0] == 0, \
+        f"字段 O43_ondemand_zero_before_query 按需模式首次查档前不得预计算档案：{cfg_od.archive_counter[0]}"
+    e_dec_fields = ("actor", "controller", "time", "subject", "tryable_actions", "order", "window", "window_open", "visible_experience", "successors")
+    assert cand_mod.compare_semantic(
+        cand_mod.compare_semantic and run_a_candidate()[0], dec_od,
+        layer_fields={"decision": e_dec_fields}).status == "consistent", "字段 O43_ondemand_dec_unchanged 按需模式决策字段不变"
+    base_ct_by_key = {cand_mod.record_key_fn(r): r for r in ct_e}
+    checked = 0
+    for r in term_od:
+        arc = get_arc_od(r)
+        assert arc == base_ct_by_key[cand_mod.record_key_fn(r)]["archive"], \
+            f"字段 O43_ondemand_archive_value 按需查档值应与基线一致：{arc}"
+        checked += 1
+    assert checked == 160 and cfg_od.archive_counter[0] == 160 and \
+        cand_mod.compare_semantic(run_a_candidate()[1], term_od,
+                                  layer_fields={"consequence": ("resources", "reached_goal", "transit_ledger")}).status == "consistent", \
+        "字段 O43_ondemand_after_counts 查档 160 次后次数恰为 160 且资源结果不变"
+
+    # 3. 真正二次调用运输机会被拒：PR03 真实规则 + 真实分叉提交第一次后，第二次机会查询 rejected 且执行被拒
+    class GrainCartRule(EventRule):
+        rule_id = "grain-cart-ship"
+        version = 1
+        event_type = "grain_cart_ship"
+        read_axes = ("holder",)
+        write_axes = ("holder",)
+        input_spec = "无额外参数，objects 为粮车"
+
+        def check_inputs(self, proposal):
+            return (version_condition(proposal, 1),)
+
+        def preconditions(self, proposal, world):
+            return (value_condition("cart-at-central", world.effective("holder", "grain-cart"), "central", "粮车须在中央库"),)
+
+        def effects(self, proposal, world):
+            return (EffectSpec("holder", "grain-cart", "village"),)
+
+    base = micro_world(custodian="li")
+    entities = dict(base.entities)
+    entities["grain-cart"] = Entity("grain-cart", "item", "grain-cart", "card")
+    ev = base.attributes[("location", "lamp")].candidates[0].support
+    attrs = dict(base.attributes)
+    attrs[("holder", "grain-cart")] = Attribute("holder", "grain-cart", (Candidate("central", support=ev),))
+    w = WorldState(root=Path("<grain-cart>"), entities=entities, timeline=(), attributes=attrs, existences={}, anomalies=(), unreadable=(), issues=())
+    rt_g = create_runtime(w)
+    rt_g.advance_clock(5)
+    mgr = HistoryManager(mode="research")
+    mgr.create_root(rt_g, history_id="gc-root", execution_rules=[GrainCartRule()])
+    br = mgr.fork("gc-root", history_id="gc-branch")
+    gscope = handoff_scope(history_ref="gc-branch", declared_actions=("grain_cart_ship",),
+                           subjects=("officer",), rule_versions=(("grain-cart-ship", 1),))
+    gctx = OpportunityContext("gc-branch", runtime=br.runtime)
+    geng = OpportunityEngine(scope=gscope, ctx=gctx, event_rules=(GrainCartRule(),))
+    gdep = RuleDependency.from_event_rule(GrainCartRule(), complete=True)
+
+    def gp(eid):
+        return EventProposal(event_id=eid, event_type="grain_cart_ship", actor="officer",
+                             objects=("grain-cart",), at=5, location="dock", origin="decider")
+
+    gact = ActionRef("officer", "grain_cart_ship", (), "current", Window(0, 10))
+    q1 = geng.query_action(gact, GrainCartRule(), gp("gc-1"), dependency=gdep)
+    ex1_res = br.execute_event(gp("gc-1"))
+    q2 = geng.query_action(gact, GrainCartRule(), gp("gc-2"), dependency=gdep)
+    ex2_res = br.execute_event(gp("gc-2"))
+    assert q1.premise_verdict == "valid" and ex1_res.status == "Committed" and \
+        q2.premise_verdict == "rejected" and q2.quantifier != "all_feasible" and ex2_res.status != "Committed", \
+        f"字段 O43_second_transport_rejected 首次运输提交后二次机会查询与真实执行都必须被拒：{q1.premise_verdict}/{ex1_res.status} -> {q2.premise_verdict}/{ex2_res.status}"
+
+
+def check_o44_guild_message_causality_mutations():
+    b_dec_fields = {"decision": ("actor", "controller", "permission_authority", "time", "subject",
+                                 "tryable_actions", "window", "visible_experience.beliefs", "successors")}
+    b_term_fields = {"consequence": ("time", "subject", "resources", "feedback", "delivery", "yi_messages", "yi_beliefs"),
+                     "archive": ("archive",)}
+    rb_d, rb_t = ref_mod.reference_b()
+    cd0, ct0 = candidate_b()
+    assert compare_semantic(rb_d, cd0, layer_fields=b_dec_fields).status == "consistent" and \
+        compare_semantic(rb_t, ct0, layer_fields=b_term_fields).status == "consistent", "字段 O44_clean_base 行会基线候选与参照应一致"
+    for t in ct0:
+        assert len(t["delivery"]) == 1 and t["delivery"][0]["sent_time"] == 3 and t["delivery"][0]["received_time"] == 4 and \
+            t["delivery"][0]["delivered_to"] == "jia" and t["delivery"][0]["text"] == f"赔付{t['resources']['payout']}", \
+            f"字段 O44_causal_delivery_clean 消息须在 T3 结算后发送、T4 送达且内容反映结算：{t['delivery']}"
+        assert t["yi_messages"] == [] and t["yi_beliefs"] == {"seal_compensation:guild": "yes"}, \
+            f"字段 O44_yi_clean_content 乙无消息且完整信念内容不变：{t['yi_beliefs']}"
+
+    # 独立变异 1：只改发送时间 sent_time 3→1
+    _, ct_s = candidate_b(msg_sent_time_override=1)
+    assert all(t["delivery"] and t["delivery"][0]["sent_time"] == 1 for t in ct_s), \
+        f"字段 O44_inject_sent_time 变异须真把 sent_time 改成 1：{ct_s[0]['delivery']}"
+    c_s = compare_semantic(rb_t, ct_s, layer_fields={"consequence": ("delivery",)})
+    assert c_s.status == "different" and any(ce.field == "delivery" for ce in c_s.counterexamples), "字段 O44_sent_time_diff 变异须产生 delivery 差异"
+    ce_s = next((ce for ce in c_s.counterexamples if ce.field == "delivery"), None)
+    assert ce_s is not None and ce_s.left[0]["sent_time"] == 3 and ce_s.right[0]["sent_time"] == 1 and \
+        ce_s.left[0]["received_time"] == ce_s.right[0]["received_time"] and ce_s.left[0]["text"] == ce_s.right[0]["text"], \
+        f"字段 O44_sent_time_field 只改 sent_time 必须命中 delivery 内 sent_time 差异：{c_s.counterexamples[:1]}"
+
+    # 独立变异 2：只改收件人 jia→yi
+    _, ct_r = candidate_b(msg_receiver_override="yi")
+    assert all(t["delivery"] == [] and len(t["yi_messages"]) == 1 for t in ct_r), \
+        "字段 O44_inject_receiver 变异须真把收件人改成 yi 导致甲无消息乙有消息"
+    c_r = compare_semantic(rb_t, ct_r, layer_fields={"consequence": ("delivery", "yi_messages")})
+    assert c_r.status == "different" and \
+        any(ce.field == "delivery" and len(ce.left) == 1 and len(ce.right) == 0 for ce in c_r.counterexamples) and \
+        any(ce.field == "yi_messages" and len(ce.right) == 1 for ce in c_r.counterexamples), \
+        f"字段 O44_receiver_field 只改收件人必须命中 delivery 缺失与 yi_messages 出现：{[ce.field for ce in c_r.counterexamples[:4]]}"
+
+    # 独立变异 3：只改消息内容 text
+    _, ct_x = candidate_b(msg_text_override="假消息")
+    assert all(t["delivery"] and t["delivery"][0]["text"] == "假消息" for t in ct_x), \
+        "字段 O44_inject_text 变异须真把消息文本改成指定内容"
+    c_x = compare_semantic(rb_t, ct_x, layer_fields={"consequence": ("delivery",)})
+    ce_x = next((ce for ce in c_x.counterexamples if ce.field == "delivery"), None)
+    assert c_x.status == "different" and ce_x is not None and ce_x.left[0]["text"] != ce_x.right[0]["text"] and \
+        ce_x.left[0]["sent_time"] == ce_x.right[0]["sent_time"] and ce_x.left[0]["received_time"] == ce_x.right[0]["received_time"], \
+        f"字段 O44_content_field 只改消息内容必须命中 delivery 内 text 差异且时间不变：{c_x.counterexamples[:1]}"
+
+    # 乙完整信念内容（同条数换值）检查，不只是数条数
+    ct_belief_bad = [dict(t, yi_beliefs={"seal_compensation:guild": "no"}) for t in ct0]
+    c_b = compare_semantic(rb_t, ct_belief_bad, layer_fields={"consequence": ("yi_beliefs",)})
+    assert c_b.status == "different" and all(ce.field == "yi_beliefs" for ce in c_b.counterexamples) and \
+        len(ct_belief_bad[0]["yi_beliefs"]) == 1, \
+        "字段 O44_yi_belief_content_field 乙信念同条数改值必须命中 yi_beliefs 字段"
+
+
+def _o45_project_and_compare(cond_records, meta_by_id):
+    projected, info = cand_mod.project_a_lazy_decisions_for_worlds(cond_records, meta_by_id)
+    rd, _ = ref_mod.reference_a()
+    ref_proj = [dict(r, successors=sorted([list(sp) for sp in r["successors"]
+                                           if tuple(sp) in cand_mod.A_DECISION_PREFIXES], key=cand_mod.canonical))
+                for r in rd]
+    cmp = cand_mod.compare_semantic(
+        ref_proj, projected,
+        layer_fields={"decision": ("actor", "time", "subject", "tryable_actions", "order",
+                                   "visible_experience", "window", "window_open", "successors")})
+    return cmp, info
+
+
+def check_o45_lazy_conditional_preservation():
+    cond, meta, s = cand_mod.run_a_lazy_decision_prefixes()
+
+    # 先核对读集与展开地址（独立语义字段，先于总条数断言，便于变异直接命中读集字段）
+    for r in cond:
+        p = tuple(r["prefix"])
+        if p in ((), ("wait",), ("wait", "defer")):
+            assert r["read_axes"] == [] and r["expanded_addresses"] == [] and r["condition_values"] == {}, \
+                f"字段 O45_wait_no_copy_approval_read 等待路径不得读取副本/审批等隐藏变量：{p} {r['read_axes']}"
+    late_recs = [r for r in cond if tuple(r["prefix"]) in (("apply",), ("apply", "defer"))
+                 and r["condition_values"].get(cand_mod.ARR_ADDR.key()) == 4]
+    assert len(late_recs) == 2 and all(r["read_axes"] == ["reply_arrival"] and
+                                       set(r["condition_values"]) == {cand_mod.ARR_ADDR.key()} for r in late_recs), \
+        f"字段 O45_late_reply_no_content_read 迟信决策期不得读取信件内容变量：{late_recs}"
+    early_recs = [r for r in cond if tuple(r["prefix"]) in (("apply",), ("apply", "defer"))
+                  and r["condition_values"].get(cand_mod.ARR_ADDR.key()) == 2]
+    assert len(early_recs) == 16 and all({"has_copy", "approved", "short_village", "reply_arrival"} <= set(r["read_axes"])
+                                          for r in early_recs), \
+        "字段 O45_early_reply_reads_content 早信分支应真实读取内容依赖变量"
+
+    assert len(cond) == s["conditional_records"] == 21 < 80 and s["branch_contexts"] == 7, \
+        f"字段 O45_cond_count 条件决策记录应为 21 条（小于逐世界 80 条）覆盖 5 个前缀：{s}"
+    json.dumps(cond, ensure_ascii=False)
+
+    cmp, info = _o45_project_and_compare(cond, meta)
+    assert info["all_unique_hits"] is True and info["world_prefix_pairs"] == 80 and \
+        all(cv.ok for cv in info["per_prefix_coverage"].values()), \
+        "字段 O45_exact_once_coverage 每个完整赋值在每个可达前缀恰命中 1 次、非法赋值 0 次、无孤儿记录"
+    assert cmp.status == "consistent" and cmp.matched_count == 80 and \
+        all(v == 0 for v in cmp.layer_counts.values()), \
+        f"字段 O45_world_prefix_fields_equal 80 个世界×前缀上行动者/尝试/经历/顺序/时间/后继应全一致：{cmp.to_dict()['counterexamples'][:2]}"
+    assert s["pr06_event_evaluations"] == 21 and s["pr06_combination_enumerations"] == 21 and \
+        s["unverified_branches"] == 0, f"字段 O45_lazy_metrics_recorded 延迟条件查询计数应为真实统计：{s}"
+
+    _, base_term, _, _, _ = run_a_candidate()
+    term_before = [r["reached_goal"] for r in base_term]
+    cond_bad, meta_bad, _ = cand_mod.run_a_lazy_decision_prefixes(erase_apply_option=True)
+    t1_bad = [r for r in cond_bad if r["prefix"] == []]
+    assert t1_bad and all("apply" not in r["tryable_actions"] for r in t1_bad), "字段 O45_inject_apply_erased 变异须真的删掉 T1 apply"
+    cmp_bad, info_bad = _o45_project_and_compare(cond_bad, meta_bad)
+    _, after_term, _, _, _ = run_a_candidate()
+    term_after = [r["reached_goal"] for r in after_term]
+    assert term_before == term_after and info_bad["all_unique_hits"] is True, \
+        "字段 O45_terminal_unchanged 抹查档变异不得改变终局答案或世界覆盖命中数"
+    assert cmp_bad.status == "different" and cmp_bad.layer_counts["decision"] == 16 and \
+        any(ce.field == "tryable_actions" and ce.time == 1 for ce in cmp_bad.counterexamples), \
+        f"字段 O45_erase_apply_decision_field 抹掉查档必须在决策层 tryable_actions 报 16 世界差异：{cmp_bad.layer_counts}"
+    assert s["boundary"] == "pr06-lazy-conditional+scenario-adapter" and \
+        {tuple(r["prefix"]) for r in cond} == set(cand_mod.A_DECISION_PREFIXES), \
+        "字段 O45_declared_scope_boundary 条件前缀覆盖边界必须显式限定在声明的 5 个决策前缀"
+
+
 CHECKS = [
+    ("O35 行动与提案绑定、horizon 与未知窗口守卫", check_o35_action_binding_horizon_window),
+    ("O36 四视角同动作错配负例与社会主体占位规则", check_o36_four_perspectives_binding_and_social),
+    ("O37 依赖声明完整度透传与重绑定来源守卫", check_o37_dependency_and_rebind_guards),
+    ("O38 规则注册表与视图指纹公开复用核验", check_o38_rule_registry_and_view_reuse),
+    ("O39 条件证据赋值映射与记录深层不可变", check_o39_condition_matrix_and_deep_freeze),
+    ("O40 考虑记录时点 Both 与主体菜单比较契约", check_o40_consideration_and_menu_contract),
+    ("O41 组合预算共享不可绕过与局部全局覆盖分离", check_o41_shared_budget_and_scope_cap),
+    ("O42 比较器未展开与已证差异贯穿", check_o42_compare_unproven_vs_different),
+    ("O43 途中账本与按需档案及二次运输拒绝", check_o43_transit_archive_and_real_second_transport),
+    ("O44 行会消息因果与独立字段变异", check_o44_guild_message_causality_mutations),
+    ("O45 条件决策前缀保持与抹查档变异", check_o45_lazy_conditional_preservation),
     ("O01 删除 T1 申请变异检出路径", check_o01_delete_t1_apply_mutation),
     ("O02 T4 回信提前最早 T2 消息差异", check_o02_early_reply_mutation),
     ("O03 隐藏库存篡改菜单集合或顺序检出", check_o03_menu_inventory_tamper),

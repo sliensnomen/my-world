@@ -21,7 +21,11 @@ def _str_tuple(values, field, allow_empty=True):
 
 @dataclass(frozen=True)
 class AnalysisScope:
-    """声明一次行动机会分析的范围；任何字段变化都改变 scope_fingerprint。"""
+    """声明一次行动机会分析的范围；任何字段变化都改变 scope_fingerprint。
+
+    horizon 与世界时钟同单位，是**绝对时间终点**而非相对跨度：生效于提案分析时点
+    ``proposal.at``（未给 ``at`` 时取当前世界时钟 now），``at > horizon`` 的查询判为范围外。
+    """
 
     history_ref: str
     subjects: tuple

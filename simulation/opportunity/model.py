@@ -92,6 +92,43 @@ def _freeze_scalar(value):
 
 
 @dataclass(frozen=True)
+class ProposalBinding:
+    """动作 ActionRef 到 EventProposal 的显式绑定方式（参数名不同的适配器在此声明映射）。
+
+    - ``event_type_map``：``(action_type, event_type)`` 对，未列出时默认 action_type == event_type。
+    - ``param_map``：``(参数名, 目标类型, 目标名)`` 三元组；目标类型为 ``participant``（角色名）、
+      ``object_index``（整数位置）、``param``（提案 params 键）、``location``（提案地点字段）。
+      未列出的参数名按默认约定匹配提案 participants 同角色键、``item``/``object`` 对应 objects 元素、
+      或提案 params 同键；三者都不满足时视为身份不自洽。
+    - ``rule_id``：可选，声明该绑定只用于指定 rule_id 的规则。
+    """
+
+    event_type_map: tuple = ()
+    param_map: tuple = ()
+    rule_id: str | None = None
+
+    def __post_init__(self):
+        em = dict(self.event_type_map) if isinstance(self.event_type_map, dict) else dict(self.event_type_map)
+        object.__setattr__(self, "event_type_map", tuple(sorted(em.items())))
+        pm = []
+        raw_pm = self.param_map.items() if isinstance(self.param_map, dict) else self.param_map
+        for name, kind, target in raw_pm:
+            if kind not in ("participant", "object_index", "param", "location"):
+                raise ScopeError(f"ProposalBinding 未知参数目标类型：{kind!r}")
+            if kind == "object_index" and (isinstance(target, bool) or not isinstance(target, int)):
+                raise ScopeError("object_index 目标必须是整数下标")
+            if kind in ("participant", "param") and (not isinstance(target, str) or not target):
+                raise ScopeError(f"{kind} 目标必须是非空字符串")
+            pm.append((name, kind, target))
+        object.__setattr__(self, "param_map", tuple(sorted(pm, key=lambda x: x[0])))
+        if self.rule_id is not None and (not isinstance(self.rule_id, str) or not self.rule_id):
+            raise ScopeError("ProposalBinding.rule_id 必须是非空字符串或 None")
+
+    def expected_event_type(self, action_type: str) -> str:
+        return dict(self.event_type_map).get(action_type, action_type)
+
+
+@dataclass(frozen=True)
 class ActionRef:
     """行动标识：主体、动作类型、参数、阶段与窗口；回应者等参数参与身份，绝不只按名字认行动。"""
 

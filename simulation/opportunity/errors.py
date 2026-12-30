@@ -9,6 +9,10 @@ class ScopeError(OpportunityError):
     """分析范围声明非法或自相矛盾。"""
 
 
+class ActionBindingError(OpportunityError):
+    """动作标识与实际传入提案/规则/参与者/客体身份不自洽（不耗费事件验证预算）。"""
+
+
 class PerspectiveError(OpportunityError):
     """视角输入或视角规则非法（如把后台视图传给主体侧构造器）。"""
 

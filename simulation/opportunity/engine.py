@@ -1,11 +1,14 @@
 """只读机会引擎：复用 PR06 延迟展开与统一证据合并、PR03 权威验证，共享预算并绑定版本。"""
 from __future__ import annotations
 
-from simulation.dependency import AnalysisContext, RuleDependency, ValueState
+from simulation.dependency import AnalysisContext, ValueState
 from simulation.dependency.context import _ContextWorld
+from simulation.execution.rules import RuleRegistry
+from simulation.runtime.serde import canonical_json
 
-from .errors import ScopeError, StaleOpportunityError
-from .records import ConditionItem, OpportunityRecord
+from .errors import ActionBindingError, ScopeError, StaleOpportunityError
+from .model import ProposalBinding
+from .records import ConditionItem, OpportunityRecord, _condition_signature
 from .scope import AnalysisScope
 
 _ZERO_METRICS = {
@@ -62,6 +65,7 @@ class OpportunityContext(AnalysisContext):
             "exclusions": [[condition.name, condition.status.value] for condition in vr.conditions
                            if condition.required and condition.status is not Status.TRUE],
             "effects": [list(effect) for effect in effects],
+            "reads": [list(r) for r in read_list],
             "observations": observations,
             "observation_status": observation_status,
         }
@@ -101,19 +105,40 @@ class BudgetLedger:
                 "remaining": self.remaining, "counters": dict(self.counters)}
 
 
+def _ctx_origin_id(ctx) -> str | None:
+    return getattr(ctx, "_origin_id", getattr(ctx, "origin_id", None))
+
+
 class OpportunityEngine:
     """绑定 AnalysisScope 与 PR06 上下文的只读机会查询引擎；没有正式世界写入权。"""
 
-    def __init__(self, *, scope: AnalysisScope, ctx: AnalysisContext, event_rules=(), ledger: BudgetLedger | None = None):
+    def __init__(self, *, scope: AnalysisScope, ctx: AnalysisContext, event_rules=(),
+                 ledger: BudgetLedger | None = None, binding: ProposalBinding | None = None, registry=None):
         if not isinstance(scope, AnalysisScope):
             raise ScopeError("OpportunityEngine 需要 AnalysisScope")
         if ctx.history_ref != scope.history_ref:
             raise ScopeError(f"上下文 history_ref={ctx.history_ref!r} 与范围 {scope.history_ref!r} 不一致")
+        ctx_origin = _ctx_origin_id(ctx)
+        if ctx_origin is not None and ctx_origin != scope.origin_id:
+            raise ScopeError(f"上下文 origin_id={ctx_origin!r} 与范围 origin_id={scope.origin_id!r} 不一致")
+        if binding is not None and not isinstance(binding, ProposalBinding):
+            raise ScopeError("binding 必须是 ProposalBinding 实例或 None")
         self.scope = scope
         self._ctx = ctx
         self._ledger = ledger if ledger is not None else BudgetLedger(scope.combination_budget)
-        self._rules = {r.rule_id: r for r in event_rules}
+        self._binding = binding if binding is not None else ProposalBinding()
+        self._rules_by_id = {r.rule_id: r for r in event_rules}
         self._rule_versions = {r.rule_id: r.version for r in event_rules}
+        self._spent_combinations = 0
+        if registry is not None:
+            self._registry = registry
+        else:
+            self._registry = RuleRegistry()
+            seen_types = set()
+            for rule in event_rules:
+                if rule.event_type not in seen_types:
+                    self._registry.register(rule)
+                    seen_types.add(rule.event_type)
 
     @property
     def ctx(self):
@@ -125,6 +150,7 @@ class OpportunityEngine:
 
     def reset_budget(self):
         self._ledger = BudgetLedger(self.scope.combination_budget)
+        self._spent_combinations = 0
 
     def _runtime(self):
         return getattr(self._ctx, "_runtime", None)
@@ -142,18 +168,92 @@ class OpportunityEngine:
             return rt.clock().now
         return None
 
-    def query_action(self, action: ActionRef, rule, proposal, *, dependency=None,
+    def _scope_out_reason_pre(self, action, rule) -> str | None:
+        """声明动作类型、阶段与规则版本的结构性范围（先于身份一致性判断，未声明动作直接报范围外）。"""
+        if action.action_type not in self.scope.declared_actions:
+            return "action-type"
+        if action.stage != self.scope.stage:
+            return "stage"
+        if self.scope.rule_versions:
+            declared = dict(self.scope.rule_versions)
+            if rule is None or rule.rule_id not in declared or declared[rule.rule_id] != rule.version:
+                return "rule-version"
+        return None
+
+    def _scope_out_reason_post(self, action, t_at) -> str | None:
+        """主体名单与时间 horizon 的范围边界（在 action/proposal 身份自洽确认后判断）。"""
+        if action.actor not in self.scope.subjects:
+            return "subject"
+        if self.scope.horizon is not None and t_at is not None and t_at > self.scope.horizon:
+            return "horizon"
+        return None
+
+    def _check_ctx_bound(self):
+        if self._ctx.history_ref != self.scope.history_ref or _ctx_origin_id(self._ctx) != self.scope.origin_id:
+            raise StaleOpportunityError(
+                f"上下文绑定已改变（ctx.history_ref={self._ctx.history_ref!r}, origin={_ctx_origin_id(self._ctx)!r}，"
+                f"引擎范围绑定 {self.scope.history_ref!r}/{self.scope.origin_id!r}）：请重建引擎或同步重绑后再查询")
+
+    def _check_identity(self, action, rule, proposal) -> None:
+        if rule is None or proposal is None:
+            raise ActionBindingError("身份绑定校验要求同时提供非空 rule 与 proposal")
+        if self._binding.rule_id is not None and rule.rule_id != self._binding.rule_id:
+            raise ActionBindingError(f"rule_id 绑定不符：绑定 {self._binding.rule_id!r}，传入 {rule.rule_id!r}")
+        expected_et = self._binding.expected_event_type(action.action_type)
+        if proposal.event_type != expected_et:
+            raise ActionBindingError(f"事件类型不符：action.action_type={action.action_type!r} 对应 {expected_et!r}，proposal.event_type={proposal.event_type!r}")
+        if rule.event_type != proposal.event_type:
+            raise ActionBindingError(f"规则 event_type={rule.event_type!r} 与 proposal.event_type={proposal.event_type!r} 不符")
+        if action.actor != proposal.actor:
+            raise ActionBindingError(f"主体不符：action.actor={action.actor!r}，proposal.actor={proposal.actor!r}")
+        if proposal.rule_version != rule.version:
+            raise ActionBindingError(f"规则版本不符：proposal.rule_version={proposal.rule_version}，rule.version={rule.version}")
+
+        pmap = {name: (kind, target) for name, kind, target in self._binding.param_map}
+        participant_map = dict(proposal.participants)
+        proposal_params = dict(proposal.params)
+        for name, val in action.params:
+            if name in pmap:
+                kind, target = pmap[name]
+                if kind == "participant":
+                    ok = target in participant_map and participant_map[target] == val
+                    actual = participant_map.get(target)
+                elif kind == "object_index":
+                    actual = proposal.objects[target] if 0 <= target < len(proposal.objects) else None
+                    ok = 0 <= target < len(proposal.objects) and actual == val
+                elif kind == "param":
+                    actual = proposal_params.get(target)
+                    ok = target in proposal_params and actual == val
+                else:  # location
+                    actual = proposal.location
+                    ok = actual == val
+                if not ok:
+                    raise ActionBindingError(f"参数 {name!r}（映射 {kind}:{target}）与提案不符：动作值 {val!r}，提案值 {actual!r}")
+                continue
+            if name in participant_map:
+                if participant_map[name] != val:
+                    raise ActionBindingError(f"参与者参数 {name!r} 不符：动作 {val!r}，提案 {participant_map[name]!r}")
+            elif name in ("item", "object"):
+                if not proposal.objects or val not in proposal.objects:
+                    raise ActionBindingError(f"客体参数 {name!r}={val!r} 不在提案 objects={list(proposal.objects)!r} 中")
+            elif name in proposal_params:
+                if proposal_params[name] != val:
+                    raise ActionBindingError(f"提案参数 {name!r} 不符：动作 {val!r}，提案 {proposal_params[name]!r}")
+            else:
+                raise ActionBindingError(f"动作参数 {name!r} 无声明映射且不在提案字段中，拒绝静默忽略")
+
+    def query_action(self, action, rule, proposal, *, dependency=None,
                      ledger: BudgetLedger | None = None, costs=(), controller=None,
                      permission_authority=None, responder_options=(), possible_feedback=(),
                      consequences=(), view_fingerprints=()) -> OpportunityRecord:
         ledger = ledger if ledger is not None else self._ledger
         t_at = proposal.at if proposal is not None and proposal.at is not None else self._now()
-        window_open = bool(action.window.allows_start(t_at)) if t_at is not None else False
+        window_open = bool(action.window.allows_start(t_at)) if t_at is not None else None
         rule_versions = ((rule.rule_id, rule.version),) if rule is not None else tuple(self.scope.rule_versions)
         common = dict(
             action=action, controller=controller or action.actor, window_open=window_open,
-            costs=tuple(costs), permission_authority=permission_authority,
-            responder_options=tuple(responder_options), possible_feedback=tuple(possible_feedback),
+            costs=costs, permission_authority=permission_authority,
+            responder_options=responder_options, possible_feedback=possible_feedback,
             rule_versions=rule_versions, scope_fingerprint=self.scope.fingerprint(),
             history_ref=self.scope.history_ref, origin_id=self.scope.origin_id,
             runtime_token=self._runtime_token(), context_version=self._ctx.context_version,
@@ -161,23 +261,40 @@ class OpportunityEngine:
             view_fingerprints=tuple(view_fingerprints),
         )
 
-        in_scope = (action.action_type in self.scope.declared_actions
-                    and action.stage == self.scope.stage)
-        if not in_scope:
+        out_reason = self._scope_out_reason_pre(action, rule)
+        if out_reason is not None:
             return OpportunityRecord(premise_verdict=None, verdicts=(), quantifier="undetermined",
-                                     completion="unsupported", in_scope=False, source="out-of-scope", **common)
+                                     completion="unsupported", in_scope=False,
+                                     source=f"out-of-scope:{out_reason}", **common)
 
-        if ledger.remaining == 0:
+        self._check_ctx_bound()
+        self._check_identity(action, rule, proposal)
+
+        out_reason = self._scope_out_reason_post(action, t_at)
+        if out_reason is not None:
+            return OpportunityRecord(premise_verdict=None, verdicts=(), quantifier="undetermined",
+                                     completion="unsupported", in_scope=False,
+                                     source=f"out-of-scope:{out_reason}", **common)
+
+        caps = []
+        if self.scope.combination_budget is not None:
+            caps.append(max(0, self.scope.combination_budget - self._spent_combinations))
+        if ledger.remaining is not None:
+            caps.append(ledger.remaining)
+        budget_arg = min(caps) if caps else None
+
+        if budget_arg == 0:
             ledger.counters["budget_skips"] += 1
+            if ledger is not self._ledger:
+                self._ledger.counters["budget_skips"] += 1
             return OpportunityRecord(
                 premise_verdict=None, verdicts=(), quantifier="undetermined", completion="budget-exhausted",
                 in_scope=True, source="pr06-lazy-budget-skip", pr06_value_state=ValueState.BUDGET_EXHAUSTED,
                 pr06_global_consistency="unverified", pr06_coverage_complete=False,
                 metrics=dict(_ZERO_METRICS), pr06_metrics=dict(_ZERO_METRICS), **common)
 
-        dep = dependency or RuleDependency.from_event_rule(rule, complete=True)
-        budget_arg = ledger.remaining
-        res = self._ctx.evaluate_event(rule, proposal, dependency=dep, budget=budget_arg, stage=action.stage)
+        res = self._ctx.evaluate_event(rule, proposal, dependency=dependency, budget=budget_arg, stage=action.stage)
+        self._spent_combinations += int(res.metrics.get("combination_enumerations", 0))
         ledger.record_pr06(res.metrics)
 
         records = list(res.records)
@@ -188,10 +305,10 @@ class OpportunityEngine:
             completion = "budget-exhausted"
         elif res.global_consistency == "no-global-compatible" or res.value_state == ValueState.UNSATISFIABLE or res.complete_worlds == 0:
             completion = "global-unsatisfiable"
+        elif res.value_state == ValueState.UNSUPPORTED:
+            completion = "unsupported" if res.global_consistency != "unverified" or res.reason != "全局相容性未验证" else "global-unverified"
         elif res.value_state == ValueState.BOTH:
             completion = "complete"
-        elif res.value_state == ValueState.UNSUPPORTED and res.global_consistency != "unverified":
-            completion = "unsupported"
         elif res.global_consistency == "unverified" or not res.coverage_complete:
             completion = "global-unverified"
         elif res.coverage_complete and res.value_state == ValueState.RESOLVED:
@@ -199,14 +316,14 @@ class OpportunityEngine:
         else:
             completion = "global-unverified"
 
-        # 世界可行性把窗口纳入：窗口关闭对所有世界都不可行，但不改写 PR03 前提自身的 verdict
         n_worlds = res.complete_worlds
         if completion != "complete" or not n_worlds or not records:
             quantifier = "undetermined"
         else:
-            has_valid = any(r.outcome["verdict"] == "valid" for r in records) and window_open
-            has_rejected = (any(r.outcome["verdict"] == "rejected" for r in records) or not window_open)
-            has_indeterminate = any(r.outcome["verdict"] in ("unresolved", "conflict") for r in records)
+            has_valid = any(r.outcome["verdict"] == "valid" for r in records) and window_open is True
+            has_rejected = (any(r.outcome["verdict"] == "rejected" for r in records) or window_open is False)
+            has_indeterminate = (any(r.outcome["verdict"] in ("unresolved", "conflict") for r in records)
+                                 or window_open is None)
             if has_indeterminate:
                 quantifier = "undetermined"
             elif has_valid and has_rejected:
@@ -218,34 +335,58 @@ class OpportunityEngine:
             else:
                 quantifier = "undetermined"
 
-        feas_w = [r.to_dict()["fixed"] for r in records if r.outcome["verdict"] == "valid" and window_open]
-        infeas_w = [r.to_dict()["fixed"] for r in records if r.outcome["verdict"] == "rejected" or not window_open]
+        feas_w = [r.to_dict()["fixed"] for r in records if r.outcome["verdict"] == "valid" and window_open is True]
+        infeas_w = [r.to_dict()["fixed"] for r in records if r.outcome["verdict"] == "rejected" or window_open is False]
 
-        cond_items = []
-        if records:
-            outcome0 = records[0].outcome
-            details = outcome0.get("condition_details")
+        from simulation import Status
+        per_world = []
+        sigs_by_name = {}
+        items_by_name = {}
+        for r in records:
+            fixed_plain = r.to_dict()["fixed"]
+            details = r.outcome.get("condition_details")
+            items = []
             if details is not None:
-                from simulation import Status
                 for cd in details:
-                    cond_items.append(ConditionItem(cd["name"], Status(cd["status"]), cd.get("detail", ""),
-                                                   tuple(cd.get("origin_refs", ())),
-                                                   tuple(cd.get("support", ())), tuple(cd.get("negation", ()))))
+                    items.append(ConditionItem(cd["name"], Status(cd["status"]), cd.get("detail", ""),
+                                               tuple(cd.get("origin_refs", ())),
+                                               tuple(cd.get("support", ())), tuple(cd.get("negation", ()))))
             else:
-                from simulation import Status
-                for cname, cst in outcome0.get("conditions", ()):
-                    cond_items.append(ConditionItem(cname, Status(cst)))
+                for cname, cst in r.outcome.get("conditions", ()):
+                    items.append(ConditionItem(cname, Status(cst)))
+            items = tuple(sorted(items, key=lambda c: c.name))
+            per_world.append((fixed_plain, items))
+            for it in items:
+                sig = _condition_signature(it)
+                sigs_by_name.setdefault(it.name, set()).add(sig)
+                items_by_name.setdefault(it.name, {})[sig] = it
+        per_world.sort(key=lambda pair: canonical_json(pair[0]))
+        condition_assignments = tuple(
+            {"assignment": assignment, "conditions": [it.to_dict() for it in items]}
+            for assignment, items in per_world)
+        common_items = tuple(
+            items_by_name[name][next(iter(sigs))]
+            for name, sigs in sorted(sigs_by_name.items()) if len(sigs) == 1)
 
         return OpportunityRecord(
             premise_verdict=premise_verdict, verdicts=tuple(verdict_set), quantifier=quantifier,
-            completion=completion, conditions=tuple(cond_items), in_scope=True, source="pr06-lazy",
-            consequences=tuple(consequences), feasible_witnesses=tuple(feas_w), infeasible_witnesses=tuple(infeas_w),
+            completion=completion, conditions=common_items, condition_assignments=condition_assignments,
+            in_scope=True, source="pr06-lazy",
+            consequences=consequences, feasible_witnesses=feas_w, infeasible_witnesses=infeas_w,
             pr06_value_state=res.value_state, pr06_global_consistency=res.global_consistency,
             pr06_coverage_complete=res.coverage_complete, metrics=dict(res.metrics), pr06_metrics=dict(res.metrics),
             _pr06_query=res, **common)
 
-    def is_current(self, record: OpportunityRecord) -> bool:
-        """核对范围指纹、历史/来源、上下文版本、依赖图、运行时令牌、规则版本与角色视图版本。"""
+    def is_current(self, record: OpportunityRecord, view_for_subject=None, *, objective_only: bool = False) -> bool:
+        """核验记录是否当前有效。
+
+        - 规则注册表逐项核验：record.rule_versions 中每个规则必须在当前引擎注册表中存在且版本一致，
+          缺失或版本不符一律返回 False，绝不因过滤成空集放行。
+        - 若记录带 `view_fingerprints` 且未显式声明 `objective_only=True`，必须提供 `view_for_subject`
+          核验视图指纹，否则返回 False（避免漏验视图变化）。`objective_only=True` 是显式的仅客观部分核验入口。
+        """
+        if self._ctx.history_ref != self.scope.history_ref or _ctx_origin_id(self._ctx) != self.scope.origin_id:
+            return False
         if record.scope_fingerprint != self.scope.fingerprint():
             return False
         if record.history_ref != self.scope.history_ref or record.origin_id != self.scope.origin_id:
@@ -254,25 +395,35 @@ class OpportunityEngine:
             return False
         if record.runtime_token != self._runtime_token():
             return False
-        current_rule_versions = tuple(sorted({(r, v) for r, v in record.rule_versions if r in self._rule_versions}))
-        expected_current = tuple(sorted((r, self._rule_versions[r]) for r, _ in current_rule_versions))
-        if record.rule_versions and current_rule_versions and record.rule_versions != expected_current:
-            return False
+        if record.rule_versions:
+            for rid, ver in record.rule_versions:
+                candidates = [r for r in self._rules_by_id.values() if r.rule_id == rid]
+                if not candidates:
+                    return False
+                rule = candidates[0]
+                if rule.version != ver:
+                    return False
+                try:
+                    reg_rule = self._registry.get(rule.event_type, ver)
+                except Exception:
+                    return False
+                if reg_rule.rule_id != rid or reg_rule.version != ver:
+                    return False
         if record._pr06_query is not None and not self._ctx.is_current(record._pr06_query):
             return False
+        if record.view_fingerprints and not objective_only:
+            if view_for_subject is None:
+                return False
+            for subject_id, fp in record.view_fingerprints:
+                if view_for_subject(subject_id).fingerprint() != fp:
+                    return False
         return True
 
     def is_current_with_views(self, record: OpportunityRecord, view_for_subject) -> bool:
-        """在 is_current 基础上核对记录绑定的角色视图指纹（消息投递只影响接收人的相关记录）。"""
-        if not self.is_current(record):
-            return False
-        for subject_id, fp in record.view_fingerprints:
-            if view_for_subject(subject_id).fingerprint() != fp:
-                return False
-        return True
+        return self.is_current(record, view_for_subject=view_for_subject)
 
-    def require_current(self, record: OpportunityRecord) -> OpportunityRecord:
-        if not self.is_current(record):
+    def require_current(self, record: OpportunityRecord, view_for_subject=None, *, objective_only: bool = False) -> OpportunityRecord:
+        if not self.is_current(record, view_for_subject=view_for_subject, objective_only=objective_only):
             raise StaleOpportunityError(
-                f"机会结果已过期（scope/history/context/runtime 绑定不符）：action={record.action.key()}")
+                f"机会结果已过期或不完整核验（scope/history/origin/context/runtime/rule-registry/view 绑定不符）：action={record.action.key()}")
         return record

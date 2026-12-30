@@ -118,25 +118,36 @@ def reference_a(*, delete_reply=False, early_reply=False, swap_names=False, reus
                 "conditions": {"world": w}, "rule_version": "A-ref-v1",
             })
         for codes, dep_t in terminals:
-            stocks = {v: (10 if v == w["short"] else 20) for v in VILLAGES}
+            init_stocks = {v: (10 if v == w["short"] else 20) for v in VILLAGES}
             is_ship = codes[-1].startswith("send:")
-            central = (10 if reuse_transport else 0) if is_ship else 10
+            central_after_depart = (10 if reuse_transport else 0) if is_ship else 10
+            departed_stocks = dict(sorted(init_stocks.items()))
+            departed = {"central": central_after_depart, "in_transit": (10 if is_ship else 0),
+                        "stocks": departed_stocks}
+            arrived_stocks = dict(init_stocks)
             if is_ship:
                 dest = codes[-1].split(":", 1)[1]
-                stocks[dest] += 10
-            stocks = dict(sorted(stocks.items()))
-            resources = {"central": central, "in_transit": 0, "stocks": stocks}
-            total = sum(stocks.values()) + central
-            reached = all(stocks[v] == 20 for v in VILLAGES)
+                arrived_stocks[dest] += 10
+            arrived_stocks = dict(sorted(arrived_stocks.items()))
+            arrived = {"central": central_after_depart, "in_transit": 0, "stocks": arrived_stocks}
+            transit_ledger = {"departed": departed, "arrived": arrived}
+
+            def _tot(snap):
+                return snap["central"] + snap["in_transit"] + sum(snap["stocks"].values())
+
+            resources = arrived
+            tick_totals = [_tot(departed), _tot(arrived)]
+            reached = all(arrived_stocks[v] == 20 for v in VILLAGES)
             vis, rtext, msgs = _a_reply_visible_at(w, codes, dep_t, delete_reply=delete_reply,
                                                   early_reply=early_reply, swap_names=swap_names)
             archive_text = None if delete_reply else (a_reply_text(w, swap_names=swap_names) if codes and codes[0] == "apply" else None)
             term_records.append({
                 "key": _key_codes(w, codes), "kind": "terminal", "world_key": dict(w),
-                "prefix": list(codes), "time": dep_t + 1 if is_ship else dep_t,
+                "prefix": list(codes), "time": (dep_t + 1 if is_ship else dep_t), "decision_time": dep_t,
                 "stage": "terminal", "subject": "environment", "actor": "environment", "controller": "environment",
                 "tryable_actions": [], "order": [], "window": _a_step_window(dep_t), "window_open": False,
-                "resources": resources, "tick_totals": [total, total], "reached_goal": reached,
+                "resources": resources, "tick_totals": tick_totals, "transit_ledger": transit_ledger,
+                "reached_goal": reached,
                 "visible_experience": {"reply_visible": vis, "reply_text": rtext, "messages": msgs, "beliefs": {}},
                 "feedback": ([f"arrived:{dest}"] if is_ship else ["no-shipment"]),
                 "costs": [], "duty_changes": [], "successors": [],
@@ -235,6 +246,8 @@ def reference_b(*, approval_controller="clerk", leak_no_check=False, archive_onl
                 "prefix": (t1, "giveup"), "tryable_actions": [], "order": [], "window": {}, "window_open": False,
                 "visible_experience": _b_view_projection(w, p_codes), "successors": [],
                 "feedback": [st_g["payout"]], "resources": st_g, "costs": [], "duty_changes": [],
+                "delivery": [{"delivered_to": "jia", "text": f"赔付{st_g['payout']}", "sent_time": 3, "received_time": 4}],
+                "yi_messages": [], "yi_beliefs": {"seal_compensation:guild": "yes"},
                 "archive": {"t4_jia_notice": st_g["payout"], "mutated": archive_only_fault},
                 "conditions": {"world": w}, "rule_version": "B-ref-v1",
             })
@@ -246,6 +259,8 @@ def reference_b(*, approval_controller="clerk", leak_no_check=False, archive_onl
                     "prefix": (t1, "apply"), "tryable_actions": [], "order": [], "window": {}, "window_open": False,
                     "visible_experience": _b_view_projection(w, p_codes), "successors": [],
                     "feedback": [st_a["payout"]], "resources": st_a, "costs": [], "duty_changes": [],
+                    "delivery": [{"delivered_to": "jia", "text": f"赔付{st_a['payout']}", "sent_time": 3, "received_time": 4}],
+                    "yi_messages": [], "yi_beliefs": {"seal_compensation:guild": "yes"},
                     "archive": {"t4_jia_notice": st_a["payout"], "mutated": archive_only_fault},
                     "conditions": {"world": w}, "rule_version": "B-ref-v1",
                 })
@@ -257,7 +272,8 @@ def reference_b(*, approval_controller="clerk", leak_no_check=False, archive_onl
                     "permission_authority": "clerk",
                     "prefix": (t1, "apply"), "tryable_actions": ["approve", "reject"], "order": ["approve", "reject"],
                     "window": {"start": 2, "end": 2}, "window_open": True,
-                    "visible_experience": {"beliefs": {"seal_compensation:guild": "yes", "receipt_valid:guild": "yes"},
+                    "visible_experience": {"beliefs": {"seal_compensation:guild": "yes", "receipt_valid:guild": "yes",
+                                                      "registration:guild": "unregistered"},
                                            "messages": []},
                     "successors": sorted([f"{wk}|{t1}|apply|approve|T4", f"{wk}|{t1}|apply|reject|T4"]),
                     "feedback": [], "resources": {}, "costs": [], "duty_changes": [], "archive": {},
@@ -271,6 +287,8 @@ def reference_b(*, approval_controller="clerk", leak_no_check=False, archive_onl
                         "prefix": (t1, "apply", choice), "tryable_actions": [], "order": [], "window": {}, "window_open": False,
                         "visible_experience": _b_view_projection(w, p_codes), "successors": [],
                         "feedback": [st_c["payout"]], "resources": st_c, "costs": [], "duty_changes": [],
+                        "delivery": [{"delivered_to": "jia", "text": f"赔付{st_c['payout']}", "sent_time": 3, "received_time": 4}],
+                        "yi_messages": [], "yi_beliefs": {"seal_compensation:guild": "yes"},
                         "archive": {"t4_jia_notice": st_c["payout"], "mutated": archive_only_fault},
                         "conditions": {"world": w}, "rule_version": "B-ref-v1",
                     })

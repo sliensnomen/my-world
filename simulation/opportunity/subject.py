@@ -127,7 +127,21 @@ def build_subject_input(view: SubjectView, known_methods, subjective_rules=()) -
             sp = subjective_perspective(view, action, subjective_rules)
             items.append(SubjectMenuItem(action, method.label, sp.status, sp.detail_code, sp.source))
     items.sort(key=lambda item: (item.action.action_type, canonical_json(item.action.params_dict()), item.label))
-    public_meta = {"methods": [m.public_dict() for m in methods_sorted],
+    visible_methods_meta = []
+    for method in methods_sorted:
+        visible_lists = []
+        for name, kind, values in method.params_template:
+            if kind == "self":
+                opts = (view.subject_id,)
+            elif kind == "known_referents":
+                opts = tuple(sorted({v for v in (values if values else known_refs) if v in known_set}))
+            else:
+                opts = tuple(values)
+            visible_lists.append((name, kind, opts))
+        d = method.public_dict()
+        d["params_template"] = [[n, k, list(vs)] for n, k, vs in visible_lists]
+        visible_methods_meta.append(d)
+    public_meta = {"methods": visible_methods_meta,
                    "rules": [r.public_dict() for r in sorted(subjective_rules, key=lambda r: (r.rule_id, r.version))]}
     return SubjectDecisionInput(view.subject_id, view.to_dict(), tuple(items),
                                 content_fingerprint(canonical_json(public_meta)))
@@ -148,30 +162,38 @@ class SubjectInputComparison:
     menu_order_equal: bool
     subjective_equal: bool
     changed_fields: tuple
+    input_equal: bool = True
 
     @property
     def identical(self) -> bool:
-        return self.experience_equal and self.menu_set_equal and self.menu_order_equal and self.subjective_equal
+        """完整可见输入（含 experience、菜单项及顺序、主观判断与 rule_fingerprint 序列化）是否完全一致。"""
+        return self.input_equal
+
+
+def _subjective_map(menu) -> dict:
+    return {i.action.key(): (i.subjective_status.value, i.subjective_detail, i.subjective_source) for i in menu}
 
 
 def compare_subject_inputs(left: SubjectDecisionInput, right: SubjectDecisionInput) -> SubjectInputComparison:
     exp_eq = left.experience == right.experience
-    set_eq = sorted(_item_canon(i) for i in left.menu) == sorted(_item_canon(i) for i in right.menu)
-    ord_eq = [_item_canon(i) for i in left.menu] == [_item_canon(i) for i in right.menu]
-    subj_eq = [(i.action.key(), i.subjective_status.value) for i in left.menu] == \
-        [(i.action.key(), i.subjective_status.value) for i in right.menu]
+    left_keys = [i.action.key() for i in left.menu]
+    right_keys = [i.action.key() for i in right.menu]
+    set_eq = sorted(left_keys) == sorted(right_keys)
+    ord_eq = left_keys == right_keys
+    subj_eq = _subjective_map(left.menu) == _subjective_map(right.menu)
+    input_eq = left.to_json() == right.to_json()
     changed = []
     if not exp_eq:
         changed.append("experience")
     if not set_eq:
         changed.append("menu_set")
-    if set_eq and not ord_eq:
+    elif not ord_eq:
         changed.append("menu_order")
-    if not subj_eq and subj_eq != ord_eq and "subjective" not in changed:
-        # 主观状态变化若已经由 menu_set/menu_order 反映则不重复计入顺序项；单独标出主观项变化
-        if set_eq and ord_eq:
-            changed.append("subjective")
-    return SubjectInputComparison(exp_eq, set_eq, ord_eq, subj_eq, tuple(changed))
+    if set_eq and not subj_eq:
+        changed.append("subjective")
+    if left.rule_fingerprint != right.rule_fingerprint and "rule_fingerprint" not in changed:
+        changed.append("rule_fingerprint")
+    return SubjectInputComparison(exp_eq, set_eq, ord_eq, subj_eq, tuple(changed), input_eq)
 
 
 def experience_field_diff(left_input: SubjectDecisionInput, right_input: SubjectDecisionInput) -> tuple:
