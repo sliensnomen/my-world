@@ -171,10 +171,14 @@ def _ctx_origin_id(ctx) -> str | None:
 class OpportunityEngine:
     """绑定 AnalysisScope 与 PR06 上下文的只读机会查询引擎；没有正式世界写入权。"""
 
-    def __init__(self, *, scope: AnalysisScope, ctx: AnalysisContext, event_rules=(),
+    def __init__(self, *, scope: AnalysisScope, ctx: OpportunityContext, event_rules=(),
                  ledger: BudgetLedger | None = None, binding: ProposalBinding | None = None, registry=None):
         if not isinstance(scope, AnalysisScope):
             raise ScopeError("OpportunityEngine 需要 AnalysisScope")
+        if not isinstance(ctx, OpportunityContext):
+            raise ScopeError(
+                f"PR07 OpportunityEngine 只接受 OpportunityContext，拒绝普通 {type(ctx).__name__}"
+                f"（普通 PR06 AnalysisContext 的 _engines 缓存可能已被其他规则实现污染，本模块不改 PR06 而直接收紧入口类型）")
         if ctx.history_ref != scope.history_ref:
             raise ScopeError(f"上下文 history_ref={ctx.history_ref!r} 与范围 {scope.history_ref!r} 不一致")
         ctx_origin = _ctx_origin_id(ctx)
@@ -201,6 +205,24 @@ class OpportunityEngine:
                 if rule.event_type not in seen_types:
                     self._registry.register(rule)
                     seen_types.add(rule.event_type)
+        for r in event_rules:
+            self._assert_registry_rule_consistent(r)
+
+    def _assert_registry_rule_consistent(self, rule) -> object:
+        """核验正式注册表中同 event_type 的规则与给定规则对象身份及实现完全一致；不符抛 RuleConflictError。"""
+        if rule is None:
+            raise RuleConflictError("缺少用于正式注册表核验的规则对象")
+        try:
+            reg_rule = self._registry.get(rule.event_type)
+        except Exception as e:
+            raise RuleConflictError(
+                f"正式规则注册表未登记事件类型 {rule.event_type!r}，拒绝执行规则 {rule.rule_id!r}：{e}") from e
+        if (reg_rule.rule_id != rule.rule_id or reg_rule.version != rule.version
+                or not _same_rule_impl(reg_rule, rule)):
+            raise RuleConflictError(
+                f"正式注册表实现 {type(reg_rule).__name__}（{reg_rule.rule_id!r} v{reg_rule.version}）与规则实现 "
+                f"{type(rule).__name__}（{rule.rule_id!r} v{rule.version}）不一致：拒绝冲突实现")
+        return reg_rule
 
     @property
     def ctx(self):
@@ -251,6 +273,8 @@ class OpportunityEngine:
         return None
 
     def _check_ctx_bound(self):
+        if not isinstance(self._ctx, OpportunityContext):
+            raise ScopeError("OpportunityEngine 的上下文必须是 OpportunityContext，拒绝普通 AnalysisContext")
         if self._ctx.history_ref != self.scope.history_ref or _ctx_origin_id(self._ctx) != self.scope.origin_id:
             raise StaleOpportunityError(
                 f"上下文绑定已改变（ctx.history_ref={self._ctx.history_ref!r}, origin={_ctx_origin_id(self._ctx)!r}，"
@@ -392,6 +416,9 @@ class OpportunityEngine:
                                      completion="unsupported", in_scope=False,
                                      source=f"out-of-scope:{out_reason}", **common)
 
+        # 求值前最后核对：正式注册表中的规则实现必须与本次规范化的权威规则完全一致，零预算拦截冲突
+        self._assert_registry_rule_consistent(rule)
+
         caps = []
         if self.scope.combination_budget is not None:
             caps.append(max(0, self.scope.combination_budget - self._spent_combinations))
@@ -508,6 +535,8 @@ class OpportunityEngine:
         - 若记录带 `view_fingerprints` 且未显式声明 `objective_only=True`，必须提供 `view_for_subject`
           核验视图指纹，否则返回 False（避免漏验视图变化）。`objective_only=True` 是显式的仅客观部分核验入口。
         """
+        if not isinstance(self._ctx, OpportunityContext):
+            return False
         if self._ctx.history_ref != self.scope.history_ref or _ctx_origin_id(self._ctx) != self.scope.origin_id:
             return False
         if record.scope_fingerprint != self.scope.fingerprint():
@@ -532,7 +561,8 @@ class OpportunityEngine:
                     reg_rule = self._registry.get(rule.event_type, ver)
                 except Exception:
                     return False
-                if reg_rule.rule_id != rid or reg_rule.version != ver:
+                if (reg_rule.rule_id != rid or reg_rule.version != ver
+                        or not _same_rule_impl(reg_rule, rule)):
                     return False
         if record._pr06_query is not None and not self._ctx.is_current(record._pr06_query):
             return False

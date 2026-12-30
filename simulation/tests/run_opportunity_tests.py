@@ -1501,8 +1501,13 @@ def check_o38_rule_registry_and_view_reuse():
     assert not e_v2.is_current(r), "字段 O38_rule_version_mismatch_not_current 规则版本变 v2 后 v1 记录不得判当前"
     reg_v2_only = RuleRegistry()
     reg_v2_only.register(RuleV2())
-    e_reg_v2 = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(rule,), registry=reg_v2_only)
+    e_reg_v2 = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(rule,))
+    e_reg_v2._registry = reg_v2_only
     assert not e_reg_v2.is_current(r), "字段 O38_registry_version_mismatch_not_current 正式 registry 只有 v2 时 v1 记录不得判当前"
+    from simulation.opportunity import RuleConflictError as _RCE
+    _expect_raises(_RCE, lambda: OpportunityEngine(
+        scope=e0.scope, ctx=OpportunityContext(e0.scope.history_ref, runtime=e0.ctx._runtime, origin_id=e0.scope.origin_id),
+        event_rules=(rule,), registry=reg_v2_only), "O38_explicit_registry_ctor_mismatch")
     reg = RuleRegistry()
     reg.register(RuleV2())
     e_reg = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(), registry=reg)
@@ -2011,23 +2016,25 @@ def check_o45_lazy_conditional_preservation():
 
 
 
+class LooseCustodyRule(CustodyTransferRule):
+    """同 rule_id/version/event_type 但前置条件更宽松的规则实现（李成非保管人也能交接）。"""
+
+    def preconditions(self, proposal, world):
+        from simulation.execution.conditions import ConditionResult
+        conds = []
+        for c in super().preconditions(proposal, world):
+            if c.name == "deliverer_is_custodian":
+                conds.append(ConditionResult(c.name, Status.TRUE, detail="宽松实现跳过保管人核对"))
+            else:
+                conds.append(c)
+        return tuple(conds)
+
+
 def check_o46_rule_impl_authority_cache_isolation():
     from simulation import Status
     from simulation.execution.conditions import ConditionResult
     import simulation.opportunity as opp_mod
     RuleConflict = getattr(opp_mod, "RuleConflictError", opp_mod.OpportunityError)
-
-    class LooseCustodyRule(CustodyTransferRule):
-        """同 rule_id/version/event_type 但前置条件更宽松的规则实现（李成非保管人也能交接）。"""
-
-        def preconditions(self, proposal, world):
-            conds = []
-            for c in super().preconditions(proposal, world):
-                if c.name == "deliverer_is_custodian":
-                    conds.append(ConditionResult(c.name, Status.TRUE, detail="宽松实现跳过保管人核对"))
-                else:
-                    conds.append(c)
-            return tuple(conds)
 
     normal = CustodyTransferRule()
     loose = LooseCustodyRule()
@@ -2226,7 +2233,85 @@ def check_o48_common_presence_and_budget_premise():
         f"字段 O48_full_budget_unchanged 预算充足时部分可行结论不变：{r_full.premise_verdict}/{r_full.quantifier}"
 
 
+def check_o49_engine_requires_opportunity_context():
+    from simulation.dependency import AnalysisContext
+    from simulation.opportunity import ScopeError
+    rule = CustodyTransferRule()
+    dep = RuleDependency.from_event_rule(rule, complete=True)
+    rt = custody_runtime("wang", 5)
+    pr = prop(actor="li", receiver="wang")
+    act = handoff_ref()
+
+    # 普通 PR06 AnalysisContext 里先运行宽松规则污染其 _engines 缓存（复现审计入口一前提）
+    plain_ctx = AnalysisContext("h-root", runtime=rt, origin_id="base")
+    loose_res = plain_ctx.evaluate_event(LooseCustodyRule(), pr, dependency=dep)
+    assert loose_res.records and all(rec.outcome["verdict"] == "valid" for rec in loose_res.records), \
+        f"字段 O49_fixture_loose_polluted 普通旧上下文先跑宽松规则后应缓存了宽松执行器：{[r.outcome['verdict'] for r in loose_res.records]}"
+
+    # PR07 OpportunityEngine 必须拒绝普通 AnalysisContext（抛 ScopeError 类型化错误）
+    _expect_raises(ScopeError, lambda: OpportunityEngine(scope=handoff_scope(), ctx=plain_ctx, event_rules=(rule,)),
+                   "O49_plain_analysis_context_rejected")
+
+    # 对照：正常 OpportunityContext 正常工作且判定为 rejected
+    ok_eng = make_engine(rt, handoff_scope())
+    r_ok = ok_eng.query_action(act, rule, pr, dependency=dep)
+    assert r_ok.premise_verdict == "rejected" and ok_eng.require_current(r_ok) is r_ok, \
+        f"字段 O49_opp_context_control_ok 正常 OpportunityContext 交接应为 rejected 且可复用：{r_ok.premise_verdict}"
+
+    # 私有属性被替换为普通 AnalysisContext 时查询与复用也不得放行
+    ok_eng._ctx = plain_ctx
+    assert not ok_eng.is_current(r_ok), "字段 O49_swapped_plain_ctx_is_current_false _ctx 被换成普通上下文后旧记录不得判当前"
+    _expect_raises(ScopeError, lambda: ok_eng.query_action(act, rule, pr, dependency=dep), "O49_swapped_plain_ctx_query_raises")
+
+
+def check_o50_explicit_registry_rule_consistency():
+    from simulation.execution.rules import RuleRegistry
+    from simulation.opportunity import RuleConflictError
+    normal = CustodyTransferRule()
+    loose = LooseCustodyRule()
+    assert normal.rule_id == loose.rule_id and normal.version == loose.version and normal.event_type == loose.event_type
+
+    reg_normal = RuleRegistry()
+    reg_normal.register(normal)
+
+    # 1. event_rules 传宽松实现而显式 registry 注册正常实现：构造即拒绝（求值前）
+    ctx1 = OpportunityContext("h-root", runtime=custody_runtime("wang", 5), origin_id="base")
+    _expect_raises(RuleConflictError,
+                   lambda: OpportunityEngine(scope=handoff_scope(), ctx=ctx1, event_rules=(loose,), registry=reg_normal),
+                   "O50_conflict_registry_event_rules_ctor")
+
+    # 2. 干净构造后取得旧记录，随后正式 registry 与引擎规则实现不一致：
+    #    旧记录 is_current 必须 False、require_current 必须拒绝；新查询也必须在求值前拒绝且零预算
+    rt = custody_runtime("wang", 5)
+    ctx2 = OpportunityContext("h-root", runtime=rt, origin_id="base")
+    reg_ok = RuleRegistry()
+    reg_ok.register(normal)
+    eng = OpportunityEngine(scope=handoff_scope(), ctx=ctx2, event_rules=(normal,), registry=reg_ok)
+    dep = RuleDependency.from_event_rule(normal, complete=True)
+    r_ok = eng.query_action(handoff_ref(), normal, prop(actor="li", receiver="wang"), dependency=dep)
+    assert r_ok.premise_verdict == "rejected" and eng.require_current(r_ok) is r_ok, \
+        f"字段 O50_clean_before_swap 干净注册表下记录应先被拒绝交接且当前有效：{r_ok.premise_verdict}"
+
+    reg_loose = RuleRegistry()
+    reg_loose.register(loose)
+    eng._registry = reg_loose  # 模拟正式注册表被换为同 ID/版本但不同实现的规则表
+
+    assert not eng.is_current(r_ok), "字段 O50_old_record_reuse_rejected 注册表实现不一致后旧记录 is_current 必须 False"
+    _expect_raises(StaleOpportunityError, lambda: eng.require_current(r_ok), "O50_old_record_require_rejected")
+
+    calls = []
+    orig_outcome = ctx2._event_outcome
+    ctx2._event_outcome = lambda *a, **kw: (calls.append(1) or orig_outcome(*a, **kw))
+    spent_before = eng.ledger.spent_combinations
+    _expect_raises(RuleConflictError, lambda: eng.query_action(handoff_ref(), normal, prop(actor="li", receiver="wang"), dependency=dep),
+                   "O50_query_registry_mismatch_rejected")
+    assert calls == [] and eng.ledger.spent_combinations == spent_before, \
+        "字段 O50_registry_mismatch_zero_spend 注册表冲突拒绝必须发生在求值前且不耗预算"
+
+
 CHECKS = [
+    ("O49 引擎只接受 OpportunityContext 拒绝旧上下文", check_o49_engine_requires_opportunity_context),
+    ("O50 显式规则注册表与引擎实现一致性核验", check_o50_explicit_registry_rule_consistency),
     ("O46 规则实现注册权威与缓存隔离", check_o46_rule_impl_authority_cache_isolation),
     ("O47 行动身份参数双向完整性与非身份声明", check_o47_bidirectional_identity_params),
     ("O48 共同条件全员存在与预算下整体前提未证", check_o48_common_presence_and_budget_premise),
