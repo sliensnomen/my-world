@@ -1,18 +1,18 @@
 # simulation/opportunity/ · 行动机会与有限视野验证（PR07）
 
-**产品状态**：现行主线，部分交付（PR07 V1 只读机会查询与有限前缀比较；不含 PR08 目标/归因、PR09 复合规划或 LLM）。
+**产品状态**：现行主线，部分交付（PR07 V1 经首轮审计 R1–R7 修复后的只读机会查询与有限前缀比较；不含 PR08 目标/归因、PR09 复合规划或 LLM）。
 **一句话说明**：在一个已声明的有限世界里，少展开一些无关未知细节，同时把某人能尝试什么、谁能拒绝他、窗口何时关闭、他当时能知道什么查清楚，并能用独立参照表核对提前展开与按需展开是否保留了同样的机会。
 
 ## 它能解决什么问题
 
-官员 T1 没查档、T3 把粮车送走了。只回放已经发生的历史会得出“查档功能删了也没关系”；要发现删错了什么，必须回到 T1 检查那条没走过的路。反过来，T4 才到的回信提前给官员看，即使让运输结果更好，世界也已经失真。
+官员 T1 没查档、T3 把粮车送走了。只回放已经发生的历史会得出「查档功能删了也没关系」；要发现删错了什么，必须回到 T1 的信息条件检查那条没走过的路。反过来，T4 才到的回信提前给官员看，即使让运输结果更好，世界也已经失真；只改终局档案而没有改变当时可见经历时，档案差异与决策差异必须分开报告。
 
 ## 最小例子与入口
 
 ```bash
 python3 examples/opportunity_demo.py
 python3 simulation/tests/run_opportunity_tests.py
-python3 tools/check.py case opportunity O01
+python3 tools/check.py case opportunity O35
 python3 tools/check.py module opportunity
 ```
 
@@ -28,52 +28,137 @@ subject_input = build_subject_input(branch.cognition.view_for("li"), known_metho
 
 ## 正式支持的范围与职责边界
 
-- **稳定行动标识 `ActionRef`**：由主体 `actor`、动作类型 `action_type`、参数元组 `params`（含回应者等参数）、阶段 `stage` 与窗口 `window` 共同决定身份，同名不同对象、不同回应者或不同阶段不串号。
-- **机会窗口 `Window`**：记录起止、端点是否包含、持续时长 `duration` 与期限类型 `deadline_basis`（`departure` 发车期限看启动时刻，`arrival` 到达期限看启动+持续时长后的到达时刻）。
-- **单步机会查询 `OpportunityEngine.query_action`**：事件步骤直接调用 PR06 `AnalysisContext.evaluate_event`，内部经 `EvidenceMerger` 合并 PR01/PR03 硬证据与候选，并由 PR03 `ExecutionEngine.validate` 统一判定（含时间、因果父、规则版本和 `Both > False > Unknown > True`）。未声明动作类型或跨阶段动作返回范围外（`in_scope=False`、`completion="unsupported"`），不消耗预算。
-- **条件证据保留**：`OpportunityContext` 只继承 PR06 `AnalysisContext`，在**同一次** PR03 `validate` 结果 `vr` 上把 `ConditionResult.to_dict()` 写入 `outcome["condition_details"]`；不多跑一次验证，所以 `event_evaluations` 与 PR06 原生计数一致。
-- **四视角分离 `perspectives.py`**：
-  - `objective`（客观）：只取 `OpportunityRecord` 的 PR03 验证与覆盖结论。
-  - `subjective`（主观）：只读当事人 `SubjectView` 与 `SubjectiveRule`（显式条件→结论四值规则）；条件不足或规则缺失时返回 `Status.UNKNOWN`/`unresolved`，且已知动作仍留在主体菜单里。
-  - `considered`（实际考虑）：只读调用方提供的受版本约束 `ConsiderationRecord`；有正向记录报 `recorded`（`True`），只有 `negated=True` 的明确否认记录才报 `explicitly_denied`（`False`），无记录报 `unrecorded`（`Unknown`）。
-  - `social`（社会认知）：只读指定观察者自己的 `SubjectView` 和显式规则（`social_perspective(observer_view, ...)`），绝不回退当事人或全知视图。
-  - `perspective_integrity_error` 校验来源自洽，`perspective_is_current` 核对绑定视图指纹与本地版本。
-- **主体侧菜单 `build_subject_input`**：函数签名只收 `SubjectView`、`KnownMethod` 和 `SubjectiveRule`，不能传入 `Runtime`、`Branch` 或研究报告。参数来源分三类：`literal`（公开字面量）、`self`、`known_referents`（只从 `SubjectView` 已知指称与可见信念主语中取，不读后台实体表）。菜单顺序按公开字段确定性排序；输出不含后台失败原因、预算标签或隐藏条件。
+- **稳定行动标识 `ActionRef`**：由主体 `actor`、动作类型 `action_type`、参数元组 `params`、阶段 `stage` 与窗口 `window` 共同决定身份；同名不同对象、不同回应者或不同阶段不串号。
+- **动作—提案—规则绑定 `ProposalBinding`**：`query_action` 在验证前按三段顺序把关，**全部不耗费事件验证预算、不调用 PR06 事件求值**：
+  1. 结构性范围外（动作类型未在 `scope.declared_actions`、阶段与 `scope.stage` 不符、`scope.rule_versions` 声明的规则 ID 缺失或版本不等于规则对象版本）直接返回 `in_scope=False`、`completion="unsupported"`、`quantifier="undetermined"`。
+  2. 身份不自洽（`action.actor != proposal.actor`、映射后 `event_type` 与提案或规则不符、`proposal.rule_version != rule.version`、参与者/客体/提案参数值不符，或出现既无显式映射也不在提案字段中的动作参数）抛类型化异常 `ActionBindingError`（属于 `OpportunityError`）。参数名不同的适配器用 `ProposalBinding(event_type_map=..., param_map=...)` 声明 `participant` / `object_index` / `param` / `location` 映射；也可指定 `rule_id` 绑定。
+  3. 主体与时间范围外（动作主体不在 `scope.subjects` 中，或分析时点超过 `scope.horizon`）返回范围外 `unsupported`。
+- **horizon 单位与生效点**：`AnalysisScope.horizon` 是与世界时钟同单位的**绝对时间终点**（不是相对跨度）。生效于提案分析时点 `proposal.at`（`at` 未给时取当前世界时钟 `now`）；`t_at > horizon` 判为范围外。实验 A 的 T1–T3 是场景决策时点，终局目标探针统一在分析截面时钟 T5 评估（提案 `at=5`、`horizon=5`）。
+- **机会窗口 `Window` 与未知窗口时间**：记录起止、端点是否包含、持续时长 `duration` 与期限类型 `deadline_basis`（`departure` 看启动时刻，`arrival` 看启动+持续后的到达时刻）。窗口时间未知（`proposal.at` 与当前时钟都不可得）时 `OpportunityRecord.window_open` 为 `None` 而不是 `False`，不会直接认定窗口已关闭，`quantifier` 保持 `undetermined`。
+- **PR06 依赖保守透传与预算**：
+  - `dependency` 省略时原样传 `None` 给 `AnalysisContext.evaluate_event`，由 PR06 使用**上下文已登记依赖**（含 `complete=False`、`extra_addresses` 等）或 PR06 默认 `RuleDependency.from_event_rule`（默认 `complete=False`）；PR07 不偷造 `complete=True`。不完整依赖得到 `completion="unsupported"` 与 PR06 原始 `value_state`。
+  - `BudgetLedger` 管组合预算，引擎另记录累计 `combination_enumerations` 消耗：有效预算取「`scope.combination_budget` 扣除本引擎累计已花后的余额」与「传入账本 `remaining`」的较小者（非空项取 min）。因此 `scope.combination_budget=0` 不能被外部宽松账本绕过，同一引擎累计花费也不能突破声明的 scope 组合上限。零组合预算下不调用 PR06 验证、不枚举候选，仍允许返回窗口、成本等已有元数据。
+  - `PrefixBudget`（在 `compare.py`）是可跨多次 `expand_prefix_tree` 共享的前缀扩展账本；`run_a_candidate(prefix_budget=...)` 把同一个 `PrefixBudget` 传给全部世界，整次扩展数不超过该上限（每世界独立限额属于另一口径，本轮未默认开启）。
+- **有效期、重绑定、规则注册表与视图指纹**：
+  - 构造与每次查询都核对 `ctx.history_ref == scope.history_ref` 与 `ctx` 的 `origin_id == scope.origin_id`（不一致在构造时抛 `ScopeError`）。引擎创建后若调用 `ctx.rebind(...)` 或改变 origin，旧记录 `is_current` 为 `False`，继续用旧引擎 `query_action` 抛 `StaleOpportunityError`——要求按新历史重建引擎（或同步重绑范围）后再查。
+  - `is_current` 逐项核对记录 `rule_versions` 在当前引擎 `event_rules` 与 `RuleRegistry`（可经 `registry=` 显式传入）中存在且版本一致；规则缺失或版本不符返回 `False`，绝不因过滤成空集放行。
+  - 若记录带 `view_fingerprints`：`is_current(record)` / `require_current(record)` 未提供 `view_for_subject` 时返回 `False` / 抛 `StaleOpportunityError`，不会漏验视图。公开完整复用入口是 `is_current(record, view_for_subject=...)` 或 `require_current(record, view_for_subject=...)`（`is_current_with_views` 同义）。显式传 `objective_only=True` 只核验客观部分（范围、历史、上下文、运行时、规则表），用于明确的客观-only 消费边界。
+- **PR03/PR06 边界**：事件步骤调用 PR06 `evaluate_event`，内部经 `EvidenceMerger` 合并硬证据与候选并由 PR03 `ExecutionEngine.validate` 统一判定；`OpportunityContext._event_outcome` 在同一次验证结果 `vr` 上附带 `condition_details` 与 `reads`（真实读取的轴与主体），不多跑一次验证。机会查询本身不写正式世界；正式提交仍须由调用方走 `Branch.execute_event` 并由 PR03 执行器重新验证。
 
-## 怎样理解结果
+## 四视角分离与主体侧菜单
 
-### 三栏结论分开
+### 四视角（`perspectives.py`）
 
-| 栏 | 取值 | 含义 |
-|---|---|---|
-| `premise_verdict` / `verdicts` | `valid` / `rejected` / `unresolved` / `conflict`（或 `None`） | PR03 当前条件下事件前提判定；多世界分歧时 `premise_verdict=None`，`verdicts` 给出出现的判定集合；每条前提的完整证据在 `ConditionItem` / `condition_details` |
-| `quantifier`（量化结论） | `all_feasible`（全部可行）、`partial_feasible`（部分可行）、`all_infeasible`（全部不可行）、`undetermined`（尚未判定） | 只有在相容世界非空、全局相容、覆盖完整且相关结论确定时才给前三种确定结论；窗口关闭纳入可行性但不篡改 PR03 `premise_verdict`；预算不足即使找到成功见证也只把见证放进 `feasible_witnesses` 而 `quantifier` 保持 `undetermined` |
-| `completion`（计算完成度） | `complete`、`budget-exhausted`、`unsupported`、`global-unsatisfiable`、`global-unverified` | 映射并保留 PR06 原始 `value_state`、`global_consistency`、`coverage_complete` 与完整 `metrics`；空域/全局无解不会产出真空“全部可行”，Both 保留 `conflict` 不拆成两条真值分支 |
+- `four_perspectives` 要求 `objective_record.action.key() == action.key()` 且 `subject_view.subject_id == action.actor`，否则抛 `PerspectiveError`。所有视角结果都带 `action_key` 供核对。
+- `objective`（客观）：`status` 映射 PR03 前提真值（`valid→True`、`rejected→False`、`unresolved→Unknown`、`conflict→Both`），**单读 `status` 不等于「现在能做」**；同时返回 `premise_verdict`、`quantifier`、`completion`、`window_open`（窗口关闭可以同时出现前提 `valid` 与量化 `all_infeasible`）。
+- `subjective`（主观）：只读当事人 `SubjectView` 与 `SubjectiveRule`；视图主体与动作主体不一致抛 `PerspectiveError`；无匹配规则或条件证据不足返回 `Unknown` 并保留菜单尝试入口。
+- `considered`（实际考虑）：只读 `ConsiderationRecord`，按 `as_of`（缺省为 `action.window.end`）过滤掉 `time > as_of` 的未来记录；`version` 显式指定时只取该版本，`version=None` 且版本均为整数时先取最大版本；再取最新有效时点 `t_max` 的记录：
+  - 仅正记录报 `recorded`（`True`）；仅负记录报 `explicitly_denied`（`False`）；同一有效时点正反并存报 `Status.BOTH`、`detail_code="conflicted"`，并在 `sources` 保留双方全部来源，`source` 标为 `consideration-conflict`；无记录报 `unrecorded`（`Unknown`）。正反两种来源记录都有 `perspective_integrity_error` 校验。
+- `social`（社会认知）：只读指定观察者 `observer_view` 与 `social_rules`，不回退当事人或全知视图。`SubjectiveRule` 条件支持 `$actor`（目标行动主体）、`$self`（视图主体）、`$param:<参数名>`（动作参数值）占位符，以及 `match_params`（按对象/回应者参数筛选适用规则）和 `subject_scoped=True`（要求条件主体全部使用 `$` 占位符，禁止硬编码他人 ID）。因此观察者相信「li 有权」不会让「wang 有权」的社会判断变成 `True`，缺少对应依据时保留 `Unknown`。
 
-### 比较报告与成本
+### 主体侧菜单（`subject.py`）
 
-- 两个量词分开：本模块通用内核承诺**机会查询与有限前缀比较**，不宣称“存在一套只看本人经历的统一策略在所有世界成功”；后者只在实验 C 这类显式有限集合中用 `check_uniform_policy_consistency` 单独核对，杜绝把各世界事后最优答案拼成全知策略。
-- `compare_records` 双向核对缺失（`missing_keys`）与多余（`extra_keys`）以及字段差异，状态为 `consistent`（声明范围内已核对一致）/ `different`（已发现差异）/ `unproven`（一侧未算完，附 `reason`）。差异按 `layer` 分列：`decision`（行动者、控制者、可见经历、可尝试动作、窗口）、`consequence`（反馈、资源、成本、职责变化、后继）、`order`（顺序）、`archive`（事后档案；档案一旦进入后续决策的可见经历就会体现在 `decision` 层）。`first_counterexample` 给出受影响主体、时点、前缀、具体字段、两侧值、适用条件与规则版本，只交研究者。
-- `verify_condition_coverage` 用调用方给的 `ctx.matches` 核对：每个相容世界恰好命中 1 条记录、非法世界命中 0 条、无孤儿记录；mismatch 项必带 `assignment`（完整赋值）、`path`、`hits` 与 `expected_hits`——总记录数不变的错配也能查出。
-- `BudgetLedger` 与 `expand_prefix_tree` 分别管 PR06 组合预算与前缀扩展预算；预算扣减按真实 `combination_enumerations` 累加，`global_constraint_checks` 单列。零组合预算下不调用 PR06 验证、不枚举候选，但允许返回窗口、控制权、成本等已有元数据；零前缀预算下不调用 `next_states`。
+- `build_subject_input` 签名只收 `SubjectView`、`KnownMethod`、`SubjectiveRule`，不接收 `Runtime`、`Branch` 或研究报告。参数来源分 `literal`（公开字面量）、`self`、`known_referents`（只从 `SubjectView` 已知指称解析）。
+- `known_referents` 的 `values` 视为**待过滤的后台候选池**：`rule_fingerprint` 只对**过滤后可见的参数取值集合**与公开规则/方法元数据计算，不随未通过过滤的后台候选名变化。`literal` 参数属于公开输入，变化会体现在可见菜单与指纹中。
+- `compare_subject_inputs` 的比较契约：
+  - `menu_set_equal` 按 `action.key()` 多重集合比较；`menu_order_equal` 按 `action.key()` 序列比较；`subjective_equal` 按 `{action.key(): (subjective_status, detail, source)}` 映射比较。纯换序只报 `menu_order` 且 `subjective_equal=True`；只改一个动作的主观判断只报 `subjective` 且 `menu_set_equal=True`。
+  - `identical` 等于 `input_equal`（即完整 `to_json()` 完全一致，含 `experience`、菜单顺序与各字段、`rule_fingerprint`）。只要可见序列化输入有任何差异（例如仅 `rule_fingerprint` 不同），`identical` 就是 `False`。
+
+## 条件记录、深冻结与比较器语义
+
+- **条件证据矩阵与共同摘要**：`OpportunityRecord.condition_assignments` 按条件赋值规范 JSON 排序保存每项 `assignment`（固定变量键为 `AttributeAddress.key()` 字符串）及对应全部 `ConditionItem`（状态、`detail`、`origin_refs`、`support`、`negation`），候选顺序改变不影响结果。`conditions` 只放跨全部记录**状态与证据签名完全一致**的共同条件摘要，世界间分歧不会汇成单个 `Both`。
+- **深层不可变与独立导出**：`costs`、`responder_options`、`possible_feedback`、`consequences`、`condition_assignments`、见证与指标字段都经 `_freeze_json` 递归冻结为 `MappingProxyType`/`tuple`（外部改原输入嵌套字典不会改到记录内部）。`to_dict()` 经 `thaw_json` 每次生成全新的独立嵌套字典/列表副本。
+- **默认核对字段**：`DEFAULT_LAYER_FIELDS` 的 `decision` 层默认包含 `actor`、`controller`、`time`、`subject` 等字段；`time` 不只用于反例排序。实验 A/B 的显式比较字段也纳入了 `time`、`subject` 以及对应的账本/投递字段。
+- **确定缺失 vs 尚未展开**：`compare_records` 可接收 `expansions`（`PrefixExpansion` 序列）与 `unexpanded_match(entry, rec)`。展开结果自带的 `unexpanded_entries`（未展开前沿路径）覆盖到的缺失键进入 `unverified_keys`，**不构造 `missing_record` 反例**、不进入 `missing_keys`；只有未被未展开区域覆盖的确定缺失才进入 `missing_keys` 并报 `missing_record`。
+- **已证差异不被未证掩盖**：只要存在确定反例，`status` 就是 `different`（保留反例与分层计数）；若同时存在未验证范围，`earliest_is_proven=False` 且 `reason` 注明仅为已见差异、不保证全局最早。没有确定反例但有未验证范围时才是 `unproven`（附 `reason` 与 `unverified_count`）；两者都无才为 `consistent`。
+- **零预算前缀展开**：`expand_prefix_tree` 用迭代器与惰性缓冲按需取根节点；零前缀预算下不调用 `next_states`、不调用 `record_for`、不预先物化全部根列表，只保留已知未展开前沿条目供未证范围核对。
+- **局部覆盖与整组任务覆盖分开**：`run_a_candidate` 返回的 `summary` 中，`local_coverage_ok` 表示已求值子查询的条件记录无重、无孤儿、非法赋值 0 命中且标记 `complete` 的子查询完整覆盖；`task_coverage_complete` 表示全部 160 个终局 `reached_goal` 都已确定且前缀全部展开。`coverage_ok` 为两者同时成立。小组合预算下未探索世界 `reached_goal` 保留 `None`（不抛断言错误、不把未算当成 False），已求值部分正常保留。
+- **条件记录覆盖核对 `verify_condition_coverage`**：逐赋值核对恰命中 1 条、非法赋值命中 0 条、无孤儿记录；mismatch 每项含 `assignment`（完整赋值）、`path`、`hits` 与 `expected_hits`。
+
+## 实验与成本口径（首轮审计 R5–R7 修订后）
+
+### 实验 A（双村粮车）
+
+- 16 个外生世界；每世界 5 个决策前缀、10 个终局。参照共 80 决策 + 160 终局 = 240 条。比较字段包含 `time`、`decision_time`、`subject`。
+- **终局时刻语义**：`send:` 终局的 `decision_time` 为发车时刻（T2 或 T3），`time` 为抵达观察截面（`decision_time + 1`）；`none`（不发）在 T3 结束，故 `decision_time = time = 3`。决策时点可见信息按 `decision_time` 截面计算，T4 迟信只进档案查询，不进 T3 决策可见经历。
+- **两段资源账 `transit_ledger`**：每个终局同时记录 `departed`（发车后即刻）与 `arrived`（抵达后）两个截面，128 个发车终局在 `departed` 均为中央 0、在途 10、村庄库存未变，在 `arrived` 均为在途 0、目的村库存 +10；`tick_totals` 分别为两个截面各自的「中央+在途+村庄库存」之和（均为 `[40, 40]`，不是把终局总量重复两次）。只破坏途中在途数而保持终局正确的变异会被 `transit_ledger` 与 `tick_totals` 在 128 条上全部检出。除账本变异外，O43 还用真实 PR03 规则与 `Branch.execute_event` 验证首次运输提交后二次运输机会查询 `rejected` 且正式执行被拒。
+- **固定策略对照**：默认青河或默认白石下，正常 / 删回信 / 早回信 / 村名写反达标次数均为 `9 / 8 / 10 / 7`（分母均 16，两默认共 128 次）；早回信各有 8 例信息违规，`info_legal=False`。
+- **按需档案**：`_archive_by_t4` 内部计数器实测——非按需模式 240 次；开启 `archive_on_demand=True` 后首次显式调用 `get_archive` 前为 **0 次**，查完 160 个终局档案后恰为 160 次且值与基线一致，T1–T3 决策字段与资源结果不变。
+
+### 实验 B（港口行会）
+
+- 参照与候选均为 8 决策 + 10 终局 = 18 条。审批节点由登记官 `clerk` 控制，登记官视图同时包含 `receipt_valid:guild=yes` 和 `registration:guild=unregistered`（以及初始 `seal_compensation:guild=yes`）。
+- **消息因果**：候选先推进世界时钟到 T3 完成赔付结算（`payout`），再以 `sent_time=3`、`deliver_at=4` 发送「赔付」消息，T4 投递后甲 `SubjectView` 收到 `sent_time=3, received_time=4` 且 `text` 等于结算结果的 `赔付{payout}`。
+- 终局记录带 `delivery`（甲真实回执的送达主体、文本、发送/收到时刻）、`yi_messages` 与 `yi_beliefs`（乙完整信念内容字典，不只是条数）。O44 分别只改 `sent_time`、收件人（改成 `yi`）、消息文本做独立变异，并先断言变异到达再核对 `delivery` / `yi_messages` 指定字段；同条数改乙信念值的反例也被 `yi_beliefs` 检出。
+
+### 实验 C（接线表）
+
+抄本策略只看 `SubjectView` 在 4 世界 `4/4` 成功且通过 `check_uniform_policy_consistency`；无抄本穷举 4 种只看信号的统一映射最大成功 `2/4`，事后 oracle 被判 `uniform=False` 并给出成对反例；两组地名换名结果保持对应。
+
+### R6 同任务成本表（目标查询成本）
+
+同一 `AReachRule`、4 个二值变量（缺粮村、有无副本、是否获准、回信到达时刻，共 16 个完整赋值）与 3 个目标（青河、白石、不发）。每目标都在全新上下文运行 PR06 `full_expansion_baseline` 与 `evaluate_event`；提前组另真实逐赋值调用 PR03 求值以取得结果对象、去重结果与读取数，延迟组用 `ctx.matches` 将 16 个赋值逐一匹配回条件记录，并与「目的地非空且等于缺粮村」独立判据核对。编码为 `json.dumps(..., ensure_ascii=False, sort_keys=True).encode("utf-8")`。
+
+每目标明细（三个目标数值相同，除序列化字节略异）：
+
+| 指标 | 完整展开（含 `full_expansion_baseline`） | 提前展开后按内容去重 | 延迟展开（`evaluate_event`） |
+|---|---:|---:|---:|
+| 每目标事件求值次数 | 16（与 `baseline.evaluation_calls` 一致） | 16 | 2 |
+| 三目标合计事件求值次数 | 48 | 48 | 6 |
+| 三目标合计组合枚举数 | 48 | 48 | 6 |
+| 三目标合计变量读取次数 | 48 | 48 | 6 |
+| 判断符合独立判据（三目标合计） | 48/48 | 48/48 | 48/48 |
+| 三目标合计存储对象数 | 48 | 6（每目标去重后 2 个之和） | 6（条件记录数之和） |
+| 三目标合计存储对象序列化字节 | 59,872 | 5,942 | 7,259 |
+| 三目标合计重建索引字节 | 0（直接按世界存） | 12,768 | 12,720 |
+
+各目标存储对象序列化字节分别为：完整展开 `19,944 / 19,944 / 19,984`，按内容去重 `1,979 / 1,979 / 1,984`，延迟展开 `2,418 / 2,418 / 2,423`；去重索引字节每目标 `4,256`，延迟重建索引字节每目标 `4,240`。
+
+读表纪律：事件求值、组合枚举与变量读取在同任务下延迟展开确实从 48 降到 6；但延迟条件记录携带上下文与证据元数据，单条字节多于纯结果内容，因此去重后的纯结果字节（5,942）小于延迟条件记录字节（7,259），重建索引字节（12,768 对 12,720）也接近——**不能笼统宣称延迟展开在所有存储指标上都更省**。
+
+### 完整场景成本与 R7 真机会保持对照（与目标查询成本拆表）
+
+「目标查询成本」只证明三个目标查询在 4 变量下的延迟求值性质，不能外推成未走决策路径的机会保持。为此测试侧新增 `run_a_lazy_decision_prefixes()`，**只构造条件前缀而不逐一建立 16 个完整世界**：
+
+- 覆盖 T1 申请/等待、T2 反馈窗口（申请后早信/迟信、等待后）及 T3 暂缓后的反馈窗口共 **5 个声明决策前缀**、7 组条件分支上下文，由 PR06 生成 **21 条条件决策记录**（21 次真实 `event_evaluations`、21 次 `combination_enumerations`、66 次 `variable_reads`）。条件记录本身可 `json.dumps` 序列化（实测约 29,550 UTF-8 字节），不依赖后台 `meta`；世界匹配验证通过各分支 `ctx.matches` 完成。
+- **读集证据来自真实验证**：T1 根节点与两条 `wait` 路径的条件记录 `read_axes == []` 且 `expanded_addresses == []`（不读取副本、审批或其他隐藏属性）；申请但迟信（`reply_arrival=4`）分支只读 `reply_arrival`，`condition_values` 仅含该一项，不读也不计算信件文本；申请且 T2 早信（`reply_arrival=2`）分支真实读取 `has_copy`、`approved`、`short_village`、`reply_arrival` 四个轴。
+- **逐世界验证（全量穷举只用于参照和验证）**：对全部 16 个完整赋值 × 5 个前缀共 80 对，各前缀内 `verify_condition_coverage` 均通过（每个赋值恰命中 1 条对应条件记录、非法赋值命中 0 条、无孤儿记录）。把这 80 对投影后与独立参照表核对 `actor`、`tryable_actions`、`order`、`visible_experience`、`time`、`window`、`window_open` 及后继（映射到对应子条件记录后核对哪些在世界内成立），`status` 为 `consistent`。
+- **抹查档变异**：`erase_apply_option=True` 抹掉 T1 申请动作及其后继关联，同时保持终局答案列表逐项不变。比较器在决策层报 `different`、`layer_counts["decision"] == 16`，并给出 `time=1` 的 `tryable_actions` 反例——即使终局答案完全没变、条件记录覆盖依然完整，也能发现查档机会被删。
+- **未覆盖的保证范围如实列明**：条件前缀模块只覆盖上述 5 个决策前缀上的行动者、尝试集合、可见经历、顺序、时间、窗口与条件后继；**没有**把粮车运输、库存转移或所有终局后果都改造成通用 PR06 延迟状态转移。终局目标判定的同任务延迟性质由上面的 R6 目标查询成本单独证明；完整场景的两行规模与字节对照（含未测项标「未测」）在实验 A 断言中单独输出：
+  - 场景候选展开（16 世界逐条记录）：80 决策 + 160 终局记录，PR06 目标探针求值 6 次（`variable_reads` 6），场景记录 JSON 字节 280,368；重建索引字节未测。
+  - 条件决策前缀模块：21 条条件决策记录、7 个分支上下文，PR06 事件求值 21 次，条件记录 JSON 字节 29,550；恢复「世界×前缀→条件记录」映射所需的完整索引字节未测（测试逐对核对过映射正确，但未把该映射序列化成索引文件测字节）。
+  - 两行记录形态不同、第二行未含终局转移逻辑，**不做跨口径的字节压缩率宣称**；场景候选行中的 `event_evaluations` 只是终局目标探针的 PR06 求值数，不含场景适配器自身的账本推演（标为 `scenario-adapter` 边界）。
+
+### 跨 PR03–06 真实接口集成（实验 D）
+
+- 未定保管人 `li`/`zhang` 下 `quantifier="partial_feasible"`，无关 `appearance` 变量保持未展开（不在 `expanded_addresses`）。
+- 真实 `HistoryManager` 分叉后一侧 `branch.execute_event` 提交交接 `Committed`，该分支旧机会记录失效、重查 `rejected`，原支与兄弟分支保管人不变，查询不写管理审计；`ctx.matches` 拒绝跨上下文记录。
+- 只投递消息且时钟不变时，接收人旧主观结果失效、他人信念与输入不变、客观记录仍当前；同时现在严格核对 `SubjectView` 主体与动作主体一致。时钟、规则版本、依赖图、剧目、关心范围、来源或阶段变化均使旧结果不可作当前结论复用。
 
 ## 现在明确做不到的事（边界）
 
 - 不做一般行动机会搜索或无限规划（PR09）；不做动机、利益、归因与目标生成（PR08）；不接 LLM，不做通用反事实自动求解或责任裁决。
-- 非 PR03 规则的有限场景转移由显式场景适配器提供，在本模块记录/报告中标为 `scenario-adapter` 边界；PR06 观察核验只说明“可能看见”，实际消息送达与角色视图更新必须走 PR04。
-- 判断结果依赖声明的 `RuleDependency.complete` 与注册变量范围；声明外的后台变量不被读取。机会查询本身不写正式世界，但如果调用方随后拿提案去 `Branch.execute_event`，正式提交仍由 PR03 执行器重新验证。
-- `OpportunityEngine` 绑定构建时的 `AnalysisScope` 与上下文；跨进程或换分支后应新建上下文，旧记录复用前必须经 `is_current` / `require_current` 检查。
+- 非 PR03 规则的有限场景转移（粮车库存账、行会审批/赔付结果、接线信号等）由显式场景适配器提供，标为 `scenario-adapter`；PR06 观察核验只说明「可能看见」，实际送达与主体输入必须走 PR04。
+- 判断依赖显式声明的 `RuleDependency.complete` 与注册变量范围：声明不完整或未声明时保守返回 `unsupported`；声明漏了真实读取的后台变量则超出本模块保证范围。跨阶段动作一律范围外处理。
+- 机会上下文与条件前缀分支上下文为进程内对象，不跨进程恢复；跨进程或换分支后须新建上下文重新查询。
+- 条件决策前缀模块只覆盖实验 A 声明的 5 个决策前缀，不是通用行动规划器或完整未来状态模拟器。
 
 ## 维护地图
 
-| 要改什么 | 主要代码 | 测试证据（`simulation/tests/run_opportunity_tests.py`） |
-|---|---|---|
-| 行动标识与窗口 | `model.py` | O20、O21、O05 |
-| 范围声明 | `scope.py` | O20、O25、D 集成 |
-| 三栏记录、条件证据与查询预算 | `engine.py`、`records.py` | O22、O23、O24、O13 |
-| 四视角与来源完整性 | `perspectives.py` | O08、O10、O28 |
-| 主体侧菜单与顺序/集合比较 | `subject.py` | O03、O04、O29 |
-| 有限前缀比较、反例与覆盖核对 | `compare.py` | O01、O02、O06、O07、O14、O32 |
-| 实验 A–D 独立参照与候选管线 | 测试侧 `simulation/tests/opportunity_reference.py`（纯规则独立表，禁导 PR07）与 `opportunity_candidate.py`（PR03/04/05/06 + PR07） | `实验 A`、`实验 B`、`实验 C`、`实验 D`、O01–O14、O31 |
+测试证据均在 `simulation/tests/run_opportunity_tests.py`（41 项检查：`O01`–`O14`、`O20`–`O25`、`O28`、`O29`、`O31`–`O45` 与 `实验 A`–`实验 D`，唯一编号、字面 `CHECKS` 表，支持 `case opportunity <编号>` 精确匹配）：
 
-文档入口：本 README 为模块功能底账与维护入口；完整使用/测试纪律见仓库根 `CONTRIBUTING.md` 第 4 节；运行 `python3 examples/opportunity_demo.py` 可直接查看一份最小只读查询输出。
+| 要改什么 | 主要代码 | 测试证据 |
+|---|---|---|
+| 行动标识、参数绑定映射与窗口 | `model.py` | O20、O21、O35、O05 |
+| 范围声明、horizon 单位 | `scope.py` | O20、O25、O35 |
+| 三栏记录、条件矩阵、共同摘要与深冻结 | `records.py`、`engine.py` | O22、O23、O39 |
+| 查询绑定/范围校验、预算上限、rebind、规则表与视图复用 | `engine.py` | O24、O25、O35、O37、O38、O41、O11 |
+| 四视角、考虑时点/Both、社会规则占位与参数 | `perspectives.py` | O28、O36、O40、O08、O10 |
+| 主体侧菜单、可见参数指纹与集合/顺序/主观比较 | `subject.py` | O03、O04、O29、O40 |
+| 有限前缀比较、确定缺失 vs 未展开、共享前缀预算 | `compare.py` | O01、O02、O06、O07、O14、O32、O42 |
+| 实验 A/B/C 独立参照（禁导 PR07） | 测试侧 `simulation/tests/opportunity_reference.py` | 实验 A–C、O01–O14、O43、O44 |
+| 场景适配器与 R7 条件决策前缀模块 | 测试侧 `simulation/tests/opportunity_candidate.py` | 实验 A–D、O41、O43、O44、O45 |
+
+首轮审计新增用例分工：O35（绑定/范围/horizon/未知窗口）、O36（同动作四视角与错配负例、社会主体隔离）、O37（四类依赖与 rebind/origin）、O38（规则注册表与视图指纹复用入口）、O39（条件矩阵与深冻结）、O40（考虑时点/Both/版本与菜单比较契约）、O41（共享组合与作用域预算、局部/全局覆盖分离）、O42（确定缺失 vs 未展开、已证差异与默认时间/主体核对）、O43（途中两段账变异、按需档案 0 预取、真实二次运输拒绝）、O44（行会消息因果三类独立变异与乙完整信念）、O45（条件前缀覆盖、读集与抹查档决策层检出）。
+
+文档入口：本 README 为模块功能底账与维护入口；完整测试纪律与 CI 分级见仓库根 `CONTRIBUTING.md` 第 4 节。
