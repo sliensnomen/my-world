@@ -1183,10 +1183,10 @@ def check_o33_tiered_runner_integration():
         "simulation/tests/run_cognition_tests.py",
         "simulation/tests/run_execution_tests.py",
     }, f"字段 O33_module_plan module opportunity 必须覆盖机会/依赖/认知/执行四套：{mod_plan.scripts}"
-    assert len(tc.FAST_SCRIPTS) == 7 and "simulation/tests/run_opportunity_tests.py" in tc.FAST_SCRIPTS, \
-        "字段 O33_fast_7 fast 清单应扩为 7 套并含机会套件"
-    assert len(tc.FULL_SCRIPTS) == 17 and "simulation/tests/run_opportunity_tests.py" in tc.FULL_SCRIPTS, \
-        "字段 O33_full_17 full 清单应扩为 17 套并含机会套件"
+    assert len(tc.FAST_SCRIPTS) == 8 and {"simulation/tests/run_opportunity_tests.py", "simulation/tests/run_motivation_tests.py"} <= set(tc.FAST_SCRIPTS), \
+        "字段 O33_fast_7 fast 清单接入 PR08 后应为 8 套且同时含机会与动力套件"
+    assert len(tc.FULL_SCRIPTS) == 18 and {"simulation/tests/run_opportunity_tests.py", "simulation/tests/run_motivation_tests.py"} <= set(tc.FULL_SCRIPTS), \
+        "字段 O33_full_17 full 清单接入 PR08 后应为 18 套且同时含机会与动力套件"
     errs = tc.validate_manifest()
     assert errs == [], f"字段 O33_manifest_consistent 工作流/贡献文档/调度器/磁盘清单三方核对失败：{errs}"
     exp = tc.expected_cases_for_script("simulation/tests/run_opportunity_tests.py")
