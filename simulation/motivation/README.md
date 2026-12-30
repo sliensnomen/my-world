@@ -82,12 +82,11 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
   - 办法受阻（申请被拒/窗口关闭）：`failure_policy="keep_goal"` 保留目标与采纳状态继续追（只把受阻办法移出可用列表）；`"cautious_pause"` 在唯一办法且无未受阻替代办法时暂缓。一次受挫不改变人格或长期责任，也不把拒信等同于放弃口粮目标（G17、M06）。
   - 批准未到账：`approved_unpaid` 只更新办法进度 `method_progress`，自评不因此变 `True`，不关闭目标；本人自评达成关闭（`self_satisfied`）与客观交付分离（G18）。
   - **完成事实五问唯一事实源原则（含 R14 及再审丢失修复）**：是否曾经达成（当前仍有效的历史证据窗口）、首次达成时间（最早仍有效满足时点 `satisfied_fact_time`，当前不满足时也不清空）、获知时间（该窗口支持证据的接收时间 `satisfied_learned_time`）、是否按时达成（首次达成时点对照 `goal.deadline` 的 `met_on_time`）、当前是否满足（当前信念窗口 `progress_status`）——**全部只在 `criteria.py` 的 `evaluate_subjective_goal` 中按当前证据一次算出**（连同 `ever_satisfied` 标记），`engine.py` 的 `achieve` 生命周期分支只负责决定 `state`/`end_reason`/是否继续追求（`pursuing`）并直接引用 `se` 的这些字段，**不再重算或覆盖满足字段，消除「判据清空 + 部分分支补找」双路径**。因此：① T2 送达、T4 转走时，无论 T2 是否中途审议、经历多少次零预算或再审一次无反馈审议，都收敛到同一业务字段（`closed`/`fulfillment_lost_after_satisfaction`、`satisfied_fact_time=2`、`satisfied_learned_time=2`、`progress_status=False`）；② 原依据已被更正否定且当前无其他有效满足窗口（`satisfaction_basis_corrected`）时，当前满足时点按统一证据源为 None（原旧时点保留在修订 `before` 供审计）；③ 迟到满足 `satisfied_after_deadline_late` 记实际迟到满足时点（如 5）与对应获知时间；④ 客观非瞬时维持/避免区间、零预算幂等待审与 R14 7 日程矩阵原则继续成立（G94/G95/G102，另经 200 条随机审议/预算日程压力核对视图指纹唯一且业务字段完全一致——只有审计计数用的 `entry_version` 因历史变更次数不同而不同）。
-  - 达成时点与三判断补充（与 R14 纯证据规则配合）：先前自认达成关闭（`self_satisfied`）的目标改判时**分开判断①原完成依据是否仍有效（查 `satisfied_fact_time` 事实时点上的信念状态、原满足证据是否被撤回、反证是否针对原时点或更早）、②原期限是否满足、③当前状态是否满足（用 `prior_entry=None` 重算当前窗口的满足事实时点，不继承旧 T2 时点）**，三者不互相覆盖：
-    - 原依据有效且无后来丧失 → 保持原关闭与满足时点不动（无关天气或后续确认不篡改首次达成）；
-    - 原依据有效但出现更晚事实时点的状态丧失证据且当前不再满足 → `fulfillment_lost_after_satisfaction`（保留原 `satisfied_fact_time`，曾经按时达成）；
-    - 原依据被推翻且截止前 → 重开同一 `goal_id`（`reopen_before_deadline_on_counterevidence`）；
-    - 原依据被推翻、已过截止且**后来才真实满足**（如 T2 错收据、T4 更正、T5 才到货一起重审）→ `satisfied_after_deadline_late`，新满足事实时点记为迟到时点（如 5），按时自评 `subjective_satisfied=False`、当前进度 `progress_status=True`，**绝不保留 `self_satisfied` + T2 的假象**，原 T2 关闭记录在修订 `before` 中保留可审计（G89）；
-    - 原依据被推翻、已过截止且当前仍未满足 → `satisfaction_basis_corrected`（G65、G67、G89）。
+  - 达成时点与生命周期裁决补充（所有满足字段一律引用 `se`，不另起第二套计算）：`criteria.py` 算出的 `se["raw_belief_status"]`（当前是否仍相信满足）、`se["ever_satisfied"]`/`se["satisfied_fact_time"]`/`se["satisfied_learned_time"]`（当前证据中仍有效的历史满足窗口及最早时点/对应获知时点）、`se["met_on_time"]`（首次有效满足时点与期限比较）分别回答「当前满足、曾经达成、按时达成」，生命周期只据此决定关闭原因与追求状态：
+    - 当前仍相信满足且按时 → `closed` / `self_satisfied`（迟到则 `satisfied_after_deadline_late` 或保留原 `expired_unfulfilled_at_deadline`；事实时点未知则不冒充按时完成，字段同样取 `se`）；
+    - 当前不再相信满足但 `se["ever_satisfied"]` 且 `satisfied_fact_time` 非空（历史窗口仍有效、后来被转移）→ `fulfillment_lost_after_satisfaction`，时点与获知时间直接沿用 `se`（如 2 与 2），与是否中途审议、是否再审一次无关（G100、G102）；
+    - 当前不再满足且无任何仍有效的历史满足窗口，且原目标属于已完成关闭类条目（含 `satisfaction_basis_invalidated_pending_review` 待审标记）：有待审标记或有效反证/撤回时，截止前重开同一 `goal_id`（`reopen_before_deadline_on_counterevidence`），截止后判 `satisfaction_basis_corrected`（满足时点取 `se` 的 None，原旧时点保留在修订 `before` 中供审计）；
+    - T2 错收据→T4 更正→T5 才真实到货一起重审时，`se` 直接给出 T5 有效满足时点（`satisfied_fact_time=5`），故记 `satisfied_after_deadline_late`、按时自评 False、当前进度 True，原 T2 关闭记录留在修订 `before` 中（G89）。
   - 截止后到期与有来源补救：仍在采纳的目标在截止后收到本人可见的 `late_failure_notice` 且当前未自评达成时，才保留原到期关闭记录（`expired_unfulfilled_at_deadline`）；补救目标只在匹配模板显式声明 `remedy_deadline_offset`（正数）且目标/模板有办法来源时才生成，期限按规则 `当前感知时点 + offset` 计算，不再无条件派生固定「次日补救」（G20、G70）。
   - 主动改变主意与干预来源：`mind_changed` 支持 `suspended`、`abandoned`、`rejected`，只作用于指定 `goal_id`（或全局未指定目标），不波及兄弟目标（G53）。当任一正式反馈携带 `origin_kind="intervention"`（作者明确干预）或策略 `external_intervention=True` 时，预览 `decision_origin` 即为 `external_intervention`，并贯穿新承诺 `commitment.origin="external"`、修订 `RevisionRecord.origin="external_intervention"`、应用记录 `AppliedDecision.decision_origin`、账本 `last_decision_origin` 与回放结果；`intrinsic` 内在改意在未开策略开关时保持 `spontaneous`（G88）。
 - **菜单参与预算上下文与真实判据缓存**：增量续跑上下文摘要包含 `menu_digest`（PR07 行动菜单）、`view_fingerprint`、`profile_digest`、`config_digest`、`strategy_digest`、`time_capacity` 和反馈/外部提议——只改菜单不改视图（如把口粮申请从菜单撤下）也会使旧进度与缓存失效（`review_progress_invalidated=True`），且在**零预算下绝不进入新竞争选赢家**（`completion="budget-exhausted"`、保留原采纳集合，G91）。
@@ -184,7 +183,7 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 
 - **唯一事实源**：`criteria.py` 的 `evaluate_subjective_goal` 现在对 `achieve` 无条件计算 `ever_satisfied`、`satisfied_fact_time`（最早有效满足时点，当前不满足也保留）、`satisfied_learned_time`（对应证据 `learned_time`）、`met_on_time`（时点对照期限）、`progress_status`（当前信念窗口），并返回 `ever_satisfied`；`engine.py` 基础刷新直接写 `se` 的满足字段，所有生命周期分支只做 `state`/`end_reason`/`pursuing` 裁决，不再出现某条路径重找时点、另一条路径用 `None` 覆盖。
 - **待审标记与 `pending_review_keys` 不变量**：凡条目 `end_reason == "satisfaction_basis_invalidated_pending_review"`，在预算未完成返回与 `apply_decision` 落账两层都把其 `goal_id` 并入 `pending_review_keys`；完整预算完成路径会把待审标记条目转为正常生命周期结束原因并清空 `pending_review_keys`，杜绝「标记为等待重审但待审列表为空」（G102 对零预算→部分预算→满预算链逐步核验，并在完成后断言无遗留标记且待审为空）。
-- **G102 覆盖**：任务书同款 2（是否 T2 提前审议）× 3（0/1/5 次零预算）× 2（是否再审一次）= **12 种运行方式** 交叉矩阵，断言最终 `view.fingerprint()` 完全一致、12 行业务字段（状态、关闭原因、曾经达成时点、获知时间、当前是否满足、按时自评、是否追求）完全相同；另附预算暂停恢复链的标记不变量检查。修复前本矩阵在本仓库实测复现了再审一次后 `satisfied_fact_time` 由 2 变 `None` 的分叉，修复后 12/12 收敛同一结果。
+- **G102 覆盖**：任务书同款 2（是否 T2 提前审议）× 3（0/1/5 次零预算）× 2（是否再审一次）= **12 种运行方式** 交叉矩阵，断言最终 `view.fingerprint()` 完全一致、12 行业务字段（状态、关闭原因、曾经达成时点、获知时间、当前是否满足、按时自评、是否追求）完全相同；另附单标记目标的零预算→部分预算→满预算恢复链标记不变量检查，以及「1 个已标待重审标记目标 + 2 个未审活跃候选」强制进入部分预算分支（`review_budget=1 < len(remaining)=2`）时预览层 `pending_review_keys` 与落账层 `pending_review_keys` 双层保留标记目标直至重审清空的不变量检查。修复前本矩阵在本仓库实测复现了再审一次后 `satisfied_fact_time` 由 2 变 `None` 的分叉，修复后 12/12 收敛同一结果。
 
 ### 第四轮审计修复覆盖（G99–G101，对应 R17–R19）
 
@@ -272,36 +271,39 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 | M11（G51） | 部分预算 `winner_goal_ids=[]` 且无 `suspended` 等待条目 → 故障摘要写入首候选为赢家并塞入暂缓条目 | 预算语义字段组合判定故障为真、干净为假（`M11_budget_semantic_guard_fields`） | 干净 `completion="budget-exhausted"`、无胜者、无自愿等待、世界时钟未变 |
 | M12（G52） | 预览后账本摘要不变、重复应用被拒、修订只追加 → 故障账本直接多增一版并丢弃旧修订前缀 | 版本号差 +1 且摘要不同（`M12_version_count_diff`）；`clean_prefix_ok=True` vs `fault_prefix_ok=False`；生产 `apply_decision` 追加核验 `M12_clean_append_preserved` 与回放链精确还原 | 干净预览零写入、重复提交抛错、修订前缀完整、回放摘要一致 |
 
-**第二类：生产源码定向变异（第四轮审计修复后最终生产代码实测，SM01–SM22，22/22 命中指定语义字段）**。迭代后此前各轮 SM 表的行号与部分锚点已过期，**一律以本节针对最终生产代码重跑的 22 项为准，不沿用旧表凑数**。其中 SM01–SM05 直接攻击本轮 R17–R19 新守卫（非达成通用达成关闭、曾经达成时点从纯证据历史读出、后来丧失保留满足时点、重复零预算保留待审义务幂等、零预算恒 `budget-exhausted`），SM06–SM22 抽查 R14/R13/R7–R12/R3–R6 关键守卫及第 1–4 轮回归保护。
+**第二类：生产源码定向变异（第五轮审计修复后最终生产代码实测，SM01–SM25，25/25 命中指定语义字段）**。此前各轮 SM 表的行号与部分锚点已随重构过期，**一律以本节针对最终生产代码重跑的 25 项为准，不沿用旧表凑数**。其中 SM01–SM07 直接攻击本轮「统一满足事实源 + 待审标记一致」守卫（判据层在当前不满足时清空首次达成时点/获知时间、把曾经达成绑到当前满足、后来丧失从旧账本而非 `se` 取时点、部分预算预览漏并标记目标、零预算落账清空待审列表、零预算失效依据不标待审），SM11 攻击 `satisfaction_basis_corrected` 不得保留无效旧时点，SM08–SM10 与 SM12–SM25 抽查非达成关闭、零预算幂等、R14/R13/R7–R12/R3–R6 关键守卫。
 
-方法与判定标准：在 `/tmp/pr08-src-mut-r4-*` 临时副本中**只改临时副本的 `simulation/motivation/*.py`**（仓库跟踪文件零改动，跑完临时目录删除，脚本前后 `git status --short` 均为空）；子进程 `python -B` 与 `PYTHONDONTWRITEBYTECODE=1`，用 `MOTIVATION_CASE_ID` 精确跑目标单用例并清除筛选与 `GITHUB_ACTIONS`。命中需同时满足：锚点 `count==1`、`compile()` 通过、干净临时副本基线 `rc=0`、变异副本 `rc=1` 且 `FAIL` 行精确包含指定标签。守卫绕过类的「期望抛出…实际未抛出」或后续字段差异证明控制流穿过被关闭守卫到达断言。测量基准提交 `f61c4e0`（其后仅 README 文档提交，生产与测试 `.py` 未变），JSON 留存在本地 `.review-scratch/pr08-source-mutations-r4.json`。
+方法与判定标准：在 `/tmp/pr08-src-mut-r5-*` 临时副本中**只改临时副本的 `simulation/motivation/*.py`**（仓库跟踪文件零改动，跑完临时目录删除）；子进程 `python -B` 与 `PYTHONDONTWRITEBYTECODE=1`，用 `MOTIVATION_CASE_ID` 精确跑目标单用例并清除筛选与 `GITHUB_ACTIONS`。命中需同时满足：锚点 `count==1`、`compile()` 通过、干净临时副本基线 `rc=0`、变异副本 `rc=1` 且 `FAIL` 行精确包含指定标签。首轮 SM01 曾因 `ever_satisfied=True` 而时点为 None 触发下游 `None <= int` 的 TypeError（未命中标签，判 MISS），已改为同块同步以有效时点判 `met_on_time`、仅让输出时点为 None 的纯语义变异后重跑命中，不以异常退出凑 HIT。测量基准代码提交 `765be2896e7ef541de70720a1700de947c4aba7f`（其后仅本 README 文档提交，生产与测试 `.py` 未变），JSON 留存在本地 `.review-scratch/pr08-source-mutations-r5.json`。
 
 | 编号 | 生产位置 | 改动摘要（单行，before → after） | 用例 | 命中标签 | 基线→变异退出码 |
 |---|---|---|---|---|---|
-| SM01 | `engine.py:817` | `if se["status"] is Status.TRUE and e2.state != "closed": closed_ok = rep` → `if False: closed_ok = replace(` | G99 | `G99_non_achieve_close_on_satisfied_maintain` | 0→1 |
-| SM02 | `engine.py:759` | `orig_ft = ev_hist_ft if ev_hist_ft is not None else e2.satisfied_fact_ti` → `orig_ft = e2.satisfied_fact_time` | G100 | `G100_loss_frequency_invariant` | 0→1 |
-| SM03 | `engine.py:773` | `satisfied_fact_time=orig_ft, satisfied_learned_time=e2.satisfied_learned` → `satisfied_fact_time=None, satisfied_learned_time=e2.satisfied_learned_ti` | G100 | `G100_loss_control_expected` | 0→1 |
-| SM04 | `engine.py:562` | `if ze.end_reason == "satisfaction_basis_invalidated_pending_review": # 已` → `if ze.end_reason == "satisfaction_basis_invalidated_pending_review": # 已` | G101 | `G101_zero_round_guard_2_1` | 0→1 |
-| SM05 | `engine.py:596` | `completion="budget-exhausted", reviews_performed=0, deliberations=0,` → `completion="complete", reviews_performed=0, deliberations=0,` | G101 | `G101_zero_round_guard_1_0` | 0→1 |
-| SM06 | `criteria.py:53` | `satisfied_fact_time = true_fts[0] if true_fts else None` → `satisfied_fact_time = group_fts[-1] if group_fts else None` | G95 | `G95_timely_case_T1位置更正不推翻T2` | 0→1 |
-| SM07 | `engine.py:709` | `if cur_p_st is Status.TRUE: if se["met_on_time"] is True:` → `if cur_p_st is Status.TRUE and e2.end_reason != "satisfaction_basis_corr` | G94 | `G94_review_frequency_invariance` | 0→1 |
-| SM08 | `checkpoint.py:282` | `branch_runtime_id=str(branch.runtime.runtime_id), restored_from_checkpoi` → `branch_runtime_id=led.branch_runtime_id, restored_from_checkpoint_id=pai` | G93 | `G93_restored_bound_to_current_runtime_fork` | 0→1 |
-| SM09 | `apply.py:109` | `if ledger.branch_runtime_id and ledger.branch_runtime_id != branch_rt:` → `if False:` | G85 | `G85_rebound_future_apply_rejected` | 0→1 |
-| SM10 | `apply.py:112` | `if canon(subject_input.prior_goals) != canon([e.to_dict() for e in ledge` → `if False:` | G87 | `G87_prior_goals_substitution_rejected` | 0→1 |
-| SM11 | `feedback.py:200` | `if dl is not None and ft < dl: continue` → `if False: continue` | G96 | `G96_old_must_not_expire` | 0→1 |
-| SM12 | `feedback.py:213` | `(not p[3]) and # 结构化命题极性必须为肯定断言；negate=True（“未被拒绝”）不得当拒绝` → `True and` | G90 | `G90_structured_negated_polarity_rejected` | 0→1 |
-| SM13 | `feedback.py:227` | `candidate_notes.append({` → `formal_list.append(fb) or candidate_notes.append({` | G90 | `G90_negation_text_not_formal_reject` | 0→1 |
-| SM14 | `engine.py:381` | `decision_origin = "external_intervention" if (strategy.external_interven` → `decision_origin = "external_intervention" if strategy.external_intervent` | G88 | `G88_intervention_origin_propagated` | 0→1 |
-| SM15 | `input.py:53` | `if ar.actor != self.subject_id or ar.key() != act_d.get("key") or canon(` → `if False:` | G97 | `G97_swapped_key_must_reject` | 0→1 |
-| SM16 | `apply.py:153` | `if recomputed.to_dict() != preview.to_dict():` → `if False:` | G61 | `G61_drop_all_entries_rejected` | 0→1 |
-| SM17 | `engine.py:274` | `if bound_info is not None and not bound_info[0]:` → `if False:` | G76 | `G76_empty_menu_no_viable_method_from_aux` | 0→1 |
-| SM18 | `engine.py:890` | `need_contention = contends or bool(mutex_pairs)` → `need_contention = contends` | G71 | `G71_mutex_not_coexist_any_capacity` | 0→1 |
-| SM19 | `criteria.py:87` | `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.FALSE` → `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.BOTH)` | G68 | `G68_maintain_interval_breach_false` | 0→1 |
-| SM20 | `engine.py:410` | `if allow_prior_cache and gid is not None and gid in prior_cache_by_goal:` → `if False:` | G92 | `G92_resume_real_savings_proven` | 0→1 |
-| SM21 | `templates.py:40` | `if st is Status.TRUE:` → `if st is not Status.FALSE:` | G06 | `G06_only_roster_goal` | 0→1 |
-| SM22 | `input.py:67` | `"ledger_version": self.ledger_version,` → `"ledger_version": self.ledger_version, "ledger_digest": self.ledger_dige` | G75 | `G75_raw_proposer_dict_identical_across_branches` | 0→1 |
+| SM01 | `criteria.py:54` | `satisfied_fact_time = true_fts[0] if ever_satisfied else None win_su…` → `satisfied_fact_time = (true_fts[0] if (ever_satisfied and st is Stat…` | G102 | `G102_all12_same_business_facts` | 0→1 |
+| SM02 | `criteria.py:59` | `satisfied_learned_time = lts_win[0] if lts_win else None` → `satisfied_learned_time = (lts_win[0] if st is Status.TRUE else None)` | G102 | `G102_all12_same_business_facts` | 0→1 |
+| SM03 | `criteria.py:53` | `ever_satisfied = bool(true_fts)` → `ever_satisfied = (st is Status.TRUE)` | G102 | `G102_all12_same_business_facts` | 0→1 |
+| SM04 | `engine.py:735` | `lost_e = replace(new_e, state="closed", end_reason="fulfillment_lost…` → `lost_e = replace(new_e, state="closed", end_reason="fulfillment_lost…` | G102 | `G102_all12_same_business_facts` | 0→1 |
+| SM05 | `engine.py:625` | `pending = tuple(sorted(set(remaining[review_budget:]) \| marker_gids…` → `pending = tuple(sorted(set(remaining[review_budget:])))` | G102 | `G102_partial_budget_preview_pending_marker` | 0→1 |
+| SM06 | `apply.py:163` | `new_pending = tuple(sorted(set(preview.pending_review_keys) \| marke…` → `new_pending = ()` | G102 | `G102_pending_marker_consistent_` | 0→1 |
+| SM07 | `engine.py:575` | `z_new = replace(ze, end_reason="satisfaction_basis_invalidated_pendi…` → `z_new = replace(ze, end_reason="self_satisfied",` | G98 | `G98_basis_invalidated_marked_pending` | 0→1 |
+| SM08 | `engine.py:788` | `if se["status"] is Status.TRUE and e2.state != "closed": closed_ok =…` → `if False: closed_ok = replace(` | G99 | `G99_non_achieve_close_on_satisfied_maintain` | 0→1 |
+| SM09 | `engine.py:597` | `completion="budget-exhausted", reviews_performed=0, deliberations=0,` → `completion="complete", reviews_performed=0, deliberations=0,` | G101 | `G101_zero_round_guard_1_0` | 0→1 |
+| SM10 | `criteria.py:54` | `satisfied_fact_time = true_fts[0] if ever_satisfied else None` → `satisfied_fact_time = (group_fts[-1] if group_fts else None)` | G95 | `G95_timely_case_T1位置更正不推翻T2` | 0→1 |
+| SM11 | `engine.py:760` | `out_e = replace(new_e, state="closed", end_reason="satisfaction_basi…` → `out_e = replace(new_e, state="closed", end_reason="satisfaction_basi…` | G67 | `G67_false_basis_corrected_marked` | 0→1 |
+| SM12 | `checkpoint.py:282` | `branch_runtime_id=str(branch.runtime.runtime_id), restored_from_chec…` → `branch_runtime_id=led.branch_runtime_id, restored_from_checkpoint_id…` | G93 | `G93_restored_bound_to_current_runtime_fork` | 0→1 |
+| SM13 | `apply.py:109` | `if ledger.branch_runtime_id and ledger.branch_runtime_id != branch_r…` → `if False:` | G85 | `G85_rebound_future_apply_rejected` | 0→1 |
+| SM14 | `apply.py:112` | `if canon(subject_input.prior_goals) != canon([e.to_dict() for e in l…` → `if False:` | G87 | `G87_prior_goals_substitution_rejected` | 0→1 |
+| SM15 | `feedback.py:200` | `if dl is not None and ft < dl: continue` → `if False: continue` | G96 | `G96_old_must_not_expire` | 0→1 |
+| SM16 | `feedback.py:213` | `(not p[3]) and # 结构化命题极性必须为肯定断言；negate=True（“未被拒绝”）不得当拒绝` → `True and` | G90 | `G90_structured_negated_polarity_rejected` | 0→1 |
+| SM17 | `feedback.py:227` | `candidate_notes.append({` → `formal_list.append(fb) or candidate_notes.append({` | G90 | `G90_negation_text_not_formal_reject` | 0→1 |
+| SM18 | `engine.py:381` | `decision_origin = "external_intervention" if (strategy.external_inte…` → `decision_origin = "external_intervention" if strategy.external_inter…` | G88 | `G88_intervention_origin_propagated` | 0→1 |
+| SM19 | `input.py:53` | `if ar.actor != self.subject_id or ar.key() != act_d.get("key") or ca…` → `if False:` | G97 | `G97_swapped_key_must_reject` | 0→1 |
+| SM20 | `apply.py:153` | `if recomputed.to_dict() != preview.to_dict():` → `if False:` | G61 | `G61_drop_all_entries_rejected` | 0→1 |
+| SM21 | `engine.py:274` | `if bound_info is not None and not bound_info[0]:` → `if False:` | G76 | `G76_empty_menu_no_viable_method_from_aux` | 0→1 |
+| SM22 | `engine.py:861` | `need_contention = contends or bool(mutex_pairs)` → `need_contention = contends` | G71 | `G71_mutex_not_coexist_any_capacity` | 0→1 |
+| SM23 | `criteria.py:89` | `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.F…` → `violation_fact_times = tuple(ft for ft in pts if pst[ft] is Status.B…` | G68 | `G68_maintain_interval_breach_false` | 0→1 |
+| SM24 | `engine.py:410` | `if allow_prior_cache and gid is not None and gid in prior_cache_by_g…` → `if False:` | G92 | `G92_resume_real_savings_proven` | 0→1 |
+| SM25 | `templates.py:40` | `if st is Status.TRUE:` → `if st is not Status.FALSE:` | G06 | `G06_only_roster_goal` | 0→1 |
 
-结果与还原：22/22 全部按预定标签命中（干净基线全部 `rc=0`、变异后全部 `rc=1`）。还原由临时副本用完即删保证；最终干净 HEAD 下套件 G01–G102 共 **102** 项全通过，第四轮官方探针 8/8 PASS、第三轮 14/14 PASS、第二轮 8/8 PASS（退出码均为 0）。
+结果与还原：25/25 全部按预定标签命中（干净基线全部 `rc=0`、变异后全部 `rc=1`）。还原由临时副本用完即删保证；最终干净 HEAD 下套件 G01–G102 共 **102** 项全通过，第 2/3/4 轮官方探针分别为 8/8、14/14、8/8 PASS（退出码均为 0）。
 
 ## 现在明确做不到的事
 
