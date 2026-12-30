@@ -1,15 +1,17 @@
 """显式应用决定与版本账本链式回放（后台层）：只改本模块 GoalLedger，绝不写 PR03/04/05 正式状态。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dc_fields, replace
 
 from simulation.history import Branch
 
-from .engine import DecisionPreview, config_digest_of
+from .binding import branch_world_state_digest
+from .engine import (DecisionPreview, config_digest_of, preview_decision,
+                     preview_kwargs_from_context, strategy_digest_of)
 from .errors import DuplicateDecisionError, LedgerConflictError, MotivationError, MotivationLedgerError
 from .ledger import GoalLedger, export_ledger, load_ledger
 from .model import SubjectProfile, MotivationStrategy
-from .util import freeze_json, thaw_json
+from .util import digest, freeze_json, thaw_json
 
 APPLIED_RECORD_FORMAT = "canonlint-pr08-applied-decision-v1"
 
@@ -28,11 +30,20 @@ class AppliedDecision:
     changed: bool
     decision_origin: str  # spontaneous 或 external_intervention
     result_ledger_export: tuple
+    record_digest: str = ""
 
     def __post_init__(self):
         object.__setattr__(self, "result_ledger_export", freeze_json(thaw_json(self.result_ledger_export)))
+        if self.decision_origin not in ("spontaneous", "external_intervention"):
+            raise MotivationLedgerError(f"非法 decision_origin：{self.decision_origin!r}")
+        if not isinstance(self.changed, bool):
+            raise MotivationLedgerError("changed 必须是布尔值")
+        expected = self.compute_digest()
+        if self.record_digest and self.record_digest != expected:
+            raise MotivationLedgerError("AppliedDecision 记录摘要 record_digest 与内容不符（记录被篡改）")
+        object.__setattr__(self, "record_digest", expected)
 
-    def to_dict(self) -> dict:
+    def _core(self) -> dict:
         return {
             "format": APPLIED_RECORD_FORMAT, "decision_id": self.decision_id,
             "subject_id": self.subject_id, "branch_history_ref": self.branch_history_ref,
@@ -41,6 +52,12 @@ class AppliedDecision:
             "changed": self.changed, "decision_origin": self.decision_origin,
             "result_ledger_export": thaw_json(self.result_ledger_export),
         }
+
+    def compute_digest(self) -> str:
+        return digest(self._core())
+
+    def to_dict(self) -> dict:
+        return {**self._core(), "record_digest": self.record_digest}
 
     @classmethod
     def from_dict(cls, d: dict) -> "AppliedDecision":
@@ -51,6 +68,7 @@ class AppliedDecision:
             from_ledger_version=d["from_ledger_version"], to_ledger_version=d["to_ledger_version"],
             ledger_digest_before=d["ledger_digest_before"], ledger_digest_after=d["ledger_digest_after"],
             changed=d["changed"], decision_origin=d["decision_origin"], result_ledger_export=d["result_ledger_export"],
+            record_digest=d.get("record_digest", ""),
         )
 
 
@@ -72,11 +90,15 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
                    profile: SubjectProfile, strategy: MotivationStrategy, templates, methods=()) -> ApplyOutcome:
     """外层核验全部绑定后显式应用一次预览结果；不产生任何分支/认知/时钟副作用。
 
-    核验项：分支与账本 `history_ref` 一致、输入与预览对应、账本版本与内容摘要未过期、当前分支 `SubjectView`
-    指纹与预览时一致、档案与策略/模板/办法配置摘要一致、决定未重复应用。无实质变化时复用原账本对象。
+    除绑定核对外，按 `subject_input`、`strategy`、`templates`、`methods` 与预览上下文重算一次纯预览，
+    要求完整输出与 `preview` 逐字段一致；冻结或只读分支拒绝正式应用。
     """
     if not isinstance(branch, Branch):
         raise LedgerConflictError("apply_decision 的 branch 必须是真实 PR05 Branch")
+    if branch.read_only:
+        raise LedgerConflictError(f"分支 {branch.history_id} 为只读分支，拒绝正式应用决定（可只读预览/验证）")
+    if branch.lifecycle != "active":
+        raise LedgerConflictError(f"分支 {branch.history_id} 生命周期为 {branch.lifecycle}，冻结/归档分支拒绝正式应用决定")
     if not isinstance(ledger, GoalLedger) or not isinstance(preview, DecisionPreview):
         raise LedgerConflictError("ledger 必须是 GoalLedger 且 preview 必须是 DecisionPreview")
     if not isinstance(subject_input.__class__, type) or subject_input.__class__.__name__ != "SubjectMotivationInput":
@@ -89,8 +111,9 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
         raise LedgerConflictError("账本、主体输入与预览的主体不一致")
     if subject_input.profile.to_dict() != profile.to_dict():
         raise LedgerConflictError("应用时传入的档案与预览输入中的档案不一致")
-    if preview.strategy_version != strategy.version:
-        raise LedgerConflictError("策略版本变化，旧预览不得继续应用")
+    if preview.strategy_version != strategy.version or not preview.strategy_digest or \
+            preview.strategy_digest != strategy_digest_of(strategy):
+        raise LedgerConflictError("策略版本或完整策略内容（含 failure_policy/external_intervention 等）与预览时不一致")
     if preview.config_digest != config_digest_of(templates, methods):
         raise LedgerConflictError("模板或已知办法配置变化，旧预览不得继续应用")
     if preview.decision_id in ledger.applied_decision_ids:
@@ -108,13 +131,20 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
     if current_view.fingerprint() != preview.view_fingerprint or current_view.fingerprint() != subject_input.view_fingerprint:
         raise LedgerConflictError("分支上当前 SubjectView 已变化，预览/输入绑定的视图指纹过期")
 
+    # 按绑定的输入、策略、模板、办法和已记录预览上下文重算纯预览，核对决定与待写入内容完全一致
+    recomputed = preview_decision(
+        subject_input, strategy=strategy, templates=templates, methods=methods,
+        **preview_kwargs_from_context(preview.preview_context))
+    if recomputed.to_dict() != preview.to_dict():
+        raise LedgerConflictError("预览结果与按绑定输入/策略/方法/反馈重算的完整预览不一致，拒绝被篡改或拼接的预览输出")
+
+    origin = "external_intervention" if strategy.external_intervention else "spontaneous"
+
     if preview.completion == "budget-exhausted":
-        # 预算未完成：只更新待办记录（不改变任何目标采纳状态或写自愿不作为）；无待办变化则账本不变
         new_pending = tuple(sorted(set(preview.pending_review_keys)))
         material_change = new_pending != tuple(ledger.pending_review_keys)
     else:
         new_pending = ()
-        new_revs = _finalize_revisions(ledger, preview)
         material_change = (
             preview.proposed_entries != ledger.entries or
             preview.drives != ledger.drives or
@@ -139,9 +169,12 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
             pending_review_keys=new_pending, last_review_perceived_time=subject_input.perceived_time,
             parent_ledger_digest=ledger.content_digest(),
             review_round_count=ledger.review_round_count + (1 if preview.completion == "complete" and preview.triggered else 0),
+            world_state_digest=branch_world_state_digest(branch),
+            last_applied_clock_now=branch.runtime.clock().now,
+            restored_from_checkpoint_id="", restored_pair_digest="", restored_world_state_digest="",
+            last_decision_origin=origin,
         )
 
-    origin = "external_intervention" if strategy.external_intervention else "spontaneous"
     rec = AppliedDecision(
         decision_id=preview.decision_id, subject_id=ledger.subject_id, branch_history_ref=bref,
         from_ledger_version=ledger.ledger_version, to_ledger_version=new_ledger.ledger_version,
@@ -152,7 +185,7 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
 
 
 def replay_decisions(initial_ledger: GoalLedger, records) -> GoalLedger:
-    """按已应用决定记录做哈希链回放：核对每条前后摘要与版本连续性，任意篡改、漏条或换序都会失败。"""
+    """按已应用决定记录做哈希链回放：核对记录自身摘要、决定 ID、来源、前后版本与结果账本内容互相对应。"""
     if not isinstance(initial_ledger, GoalLedger):
         raise MotivationLedgerError("initial_ledger 必须是 GoalLedger")
     cur = initial_ledger
@@ -160,16 +193,27 @@ def replay_decisions(initial_ledger: GoalLedger, records) -> GoalLedger:
         r = AppliedDecision.from_dict(raw) if isinstance(raw, dict) else raw
         if not isinstance(r, AppliedDecision):
             raise MotivationLedgerError("回放记录必须是 AppliedDecision 或其导出字典")
+        if r.record_digest != r.compute_digest():
+            raise MotivationLedgerError("回放记录 record_digest 与内容不符，记录被篡改")
         if r.branch_history_ref != cur.history_ref or r.subject_id != cur.subject_id:
             raise MotivationLedgerError("回放记录属于其他主体或分支，拒绝跨链回放")
+        if r.decision_origin not in ("spontaneous", "external_intervention") or not r.decision_id:
+            raise MotivationLedgerError("回放记录 decision_origin 或 decision_id 非法")
         if r.ledger_digest_before != cur.content_digest() or r.from_ledger_version != cur.ledger_version:
             raise MotivationLedgerError(f"回放哈希链在版本 {cur.ledger_version} 处断裂或记录被换序/篡改")
+        expected_to_ver = cur.ledger_version + (1 if r.changed else 0)
+        if r.to_ledger_version != expected_to_ver:
+            raise MotivationLedgerError("回放记录 to_ledger_version 与 changed 标志的递增关系不符")
         nxt = load_ledger(thaw_json(r.result_ledger_export))
-        if nxt.content_digest() != r.ledger_digest_after:
-            raise MotivationLedgerError("回放结果快照与记录结果摘要不符")
+        if nxt.content_digest() != r.ledger_digest_after or nxt.ledger_version != r.to_ledger_version:
+            raise MotivationLedgerError("回放结果快照与记录结果摘要或目标版本不符")
         if r.changed:
             if nxt.parent_ledger_digest != cur.content_digest() or nxt.ledger_version != r.to_ledger_version:
                 raise MotivationLedgerError("变更回放记录的父摘要或目标版本号不符")
+            if r.decision_id not in nxt.applied_decision_ids or r.decision_id in cur.applied_decision_ids:
+                raise MotivationLedgerError("回放决定 ID 与结果账本 applied_decision_ids 不对应（替换决定 ID 被拒）")
+            if nxt.last_decision_origin != r.decision_origin:
+                raise MotivationLedgerError("回放记录 decision_origin 与结果账本记录的 last_decision_origin 不符")
         else:
             if nxt.content_digest() != cur.content_digest() or nxt.ledger_version != cur.ledger_version:
                 raise MotivationLedgerError("未变更回放记录不得改变账本内容或版本")
@@ -178,10 +222,12 @@ def replay_decisions(initial_ledger: GoalLedger, records) -> GoalLedger:
 
 
 def rebind_ledger_for_branch(ledger: GoalLedger, new_branch_or_ref, *, preserve_version=True) -> GoalLedger:
-    """把检查点处继承的目标账本绑定到（新）分支前缀：共享旧条目与旧修订记录，不修改原账本。"""
+    """工作账本的手动跨支重绑定：只改工作副本 `history_ref` 并清除恢复标记，不赋予已核验恢复身份。"""
     ref = str(new_branch_or_ref.history_id) if isinstance(new_branch_or_ref, Branch) else str(new_branch_or_ref)
     if not ref:
         raise LedgerConflictError("重绑定的新分支标识不得为空")
-    if ledger.history_ref == ref:
+    if ledger.history_ref == ref and not ledger.restored_from_checkpoint_id:
         return ledger
-    return replace(ledger, history_ref=ref, parent_ledger_digest=ledger.content_digest())
+    return replace(ledger, history_ref=ref, parent_ledger_digest=ledger.content_digest(),
+                   restored_from_checkpoint_id="",
+                   restored_pair_digest="", restored_world_state_digest="")

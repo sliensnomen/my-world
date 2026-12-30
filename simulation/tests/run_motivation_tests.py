@@ -855,7 +855,12 @@ def check_g24_preview_pure_and_budget_no_premature_winner():
         all(e.state != "adopted" for e in p_part.proposed_entries) and p_part.pending_review_keys and \
         list(p_part.competition_summary["winner_goal_ids"]) == [], \
         f"字段 G24_partial_budget_no_winner 部分预算不得把先算候选承诺为赢家：{p_part.competition_summary}"
-    assert p_full.completion == "complete" and p_full.proposed_entries == p_full.proposed_entries
+    p_full_again = preview_decision(build_input_for(v, prof, initial_ledger("officer", "h-pure")),
+                                    strategy=MotivationStrategy(inertia_on_tie=False), templates=ts, methods=METHOD_INFOS_A,
+                                    time_capacity=1, review_budget=None)
+    assert p_full.completion == "complete" and p_full_again.completion == "complete" and \
+        p_full.proposed_entries == p_full_again.proposed_entries and p_full.to_dict() == p_full_again.to_dict(), \
+        "字段 G24_full_preview_cross_run_equal 两次独立运行同一预览结果逐字段一致"
     # 预览全程不修改账本/档案/视图时间
     assert json.dumps(prof.to_dict(), sort_keys=True, ensure_ascii=False) == prof_dict0 and led0.to_dict() == led_dict0 and v.perceived_time == rt_clock_before
     expect_raises(SubjectInputError, lambda: preview_decision(
@@ -1061,7 +1066,11 @@ def check_g30_fork_early_checkpoint_no_future_commitment():
     assert child_led.history_ref == str(child.history_id) and child_led.ledger_version == led_early.ledger_version and \
         len(child_led.revisions) == len(led_early.revisions) and child_led.entries == led_early.entries, \
         "字段 G30_no_future_in_fork_from_early 早期点分叉不得继承父支未来承诺与修订"
-    assert child_led.revisions == led_early.revisions and led_future.ledger_version == led_future.ledger_version
+    child2 = mgr.fork(str(p.history_id), at_checkpoint_id=pair_early.world_checkpoint_id, history_id="h-from-early-sibling")
+    child_led2 = restore_ledgers_for_branch(mgr, pair_early, child2, subjects=("officer",))["officer"]
+    assert child_led.revisions == led_early.revisions and child_led2.entries == child_led.entries and \
+        child_led2.revisions == child_led.revisions and len(led_future.revisions) > len(child_led.revisions), \
+        "字段 G30_cross_fork_restore_consistent_and_future_differs 跨分叉恢复结果一致且与父支未来修订数不同"
 
     # 子支恢复后的账本可以在子支继续应用新决定而不污染父支账本
     v_child = child.cognition.view_for("officer")
@@ -2517,6 +2526,363 @@ def check_g54_demo_script_and_standalone_subject_reuse():
         "字段 G54_standalone_subject_preview 独立主体侧输出可交给预览器使用"
 
 
+def _r_apply(br, prof, led, *, templates=None, methods=None, strategy=None, feedback=(), trigger_kind="review",
+             time_capacity=1, review_budget=None, subj="officer"):
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE) if templates is None else templates
+    ms = METHOD_INFOS_A if methods is None else methods
+    st = MotivationStrategy() if strategy is None else strategy
+    v = br.cognition.view_for(subj)
+    inp = build_input_for(v, prof, led, infos=ms)
+    prev = preview_decision(inp, strategy=st, templates=ts, methods=ms, time_capacity=time_capacity,
+                            feedback=feedback, trigger_kind=trigger_kind, review_budget=review_budget)
+    out = apply_decision(br, inp, prev, led, profile=prof, strategy=st, templates=ts, methods=ms)
+    return out, inp, prev
+
+
+def _close_parcel_at_home(br, msg_id="m-home-close", fact_t=2, deliver_t=2):
+    br.send_message(message_id=msg_id, sender="kin", receiver="officer",
+                    claims=[BeliefClaim("location", "food-parcel", "family-home", fact_time=fact_t)],
+                    deliver_at=deliver_t, sent_time=1, update_mode="accept")
+    br.advance_clock(deliver_t)
+    br.deliver_due()
+
+
+def check_g55_r1_unproven_posthoc_pair_and_time_link_rejected():
+    from simulation.motivation.checkpoint import pair_existing_checkpoint
+    mgr, p = make_history_branch("h-r1-g55", letter=True)
+    prof = make_profile()
+    led0 = initial_ledger("officer", str(p.history_id))
+    out_e, _, _ = _r_apply(p, prof, led0)
+    led_early = out_e.ledger
+    cp_t1 = mgr.save_checkpoint(str(p.history_id), reason="T1 世界检查点")
+    _close_parcel_at_home(p)
+    out_l, _, _ = _r_apply(p, prof, led_early)
+    led_late = out_l.ledger
+    assert led_early.ledger_version >= 1 and led_late.last_review_perceived_time == 2 and \
+        cp_t1.fork_point.clock_now == 1, "字段 G55_fixture_time_states 早期检查点 T1 与后期账本重审时点 2 须真实建立"
+
+    expect_raises(CheckpointPairError, lambda: pair_existing_checkpoint(cp_t1, p, [led_late]),
+                  "G55_early_cp_late_ledger_pair_rejected")
+    expect_raises(CheckpointPairError, lambda: pair_existing_checkpoint(
+        cp_t1, p, [led_late], link_records=[{"ledger_digest": led_late.content_digest()}]), "G55_forged_link_dict_rejected")
+    from simulation.motivation.checkpoint import capture_world_ledger_link
+    link_t2 = capture_world_ledger_link(mgr, p, led_late)
+    expect_raises(CheckpointPairError,
+                  lambda: pair_existing_checkpoint(cp_t1, p, [led_late], link_records=[link_t2]),
+                  "G55_wrong_time_checkpoint_link_rejected")
+
+    # 正对照：当时捕获的真实关联凭据可事后配对到该凭据记录的世界检查点
+    mgr2, q = make_history_branch("h-r1-g55-pos", letter=True)
+    out_q, _, _ = _r_apply(q, prof, initial_ledger("officer", str(q.history_id)))
+    led_q = out_q.ledger
+    link_q = capture_world_ledger_link(mgr2, q, led_q)
+    q.advance_clock(2)  # 捕获凭据之后世界前进，仍可凭当时记录配对该检查点
+    cp_q = mgr2.checkpoint(link_q.world_checkpoint_id)
+    pair_q = pair_existing_checkpoint(cp_q, q, [led_q], link_records=[link_q])
+    assert verify_paired_checkpoint(mgr2, pair_q)["officer"].content_digest() == led_q.content_digest(), \
+        "字段 G55_valid_time_link_posthoc_pair_ok 当时关联凭据的正向事后配对应可用"
+
+
+def check_g56_r1_pair_prefix_matrix_and_advanced_parent():
+    from simulation.motivation.checkpoint import pair_existing_checkpoint
+    mgr, p = make_history_branch("h-r1-g56", letter=True)
+    prof = make_profile()
+    led0 = initial_ledger("officer", str(p.history_id))
+    out_e, _, _ = _r_apply(p, prof, led0)
+    led_early = out_e.ledger
+    pair_early = save_paired_checkpoint(mgr, p, [led_early], reason="早配早")
+
+    c_early = mgr.fork(str(p.history_id), at_checkpoint_id=pair_early.world_checkpoint_id, history_id="h-g56-c-early")
+    r_early = restore_ledgers_for_branch(mgr, pair_early, c_early, subjects=("officer",))["officer"]
+    assert c_early.runtime.clock().now == 1 and r_early.entries == led_early.entries and \
+        r_early.ledger_version == led_early.ledger_version, "字段 G56_early_pair_early_restore_ok 早配早恢复通过"
+
+    _close_parcel_at_home(p, msg_id="m-g56-home")
+    out_l, _, _ = _r_apply(p, prof, led_early)
+    led_late = out_l.ledger
+    pair_late = save_paired_checkpoint(mgr, p, [led_late], reason="晚配晚")
+    c_late = mgr.fork(str(p.history_id), at_checkpoint_id=pair_late.world_checkpoint_id, history_id="h-g56-c-late")
+    r_late = restore_ledgers_for_branch(mgr, pair_late, c_late, subjects=("officer",))["officer"]
+    assert c_late.runtime.clock().now == 2 and any(e.state == "closed" and e.end_reason == "self_satisfied" for e in r_late.entries), \
+        "字段 G56_late_pair_late_restore_ok 晚配晚恢复通过"
+
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr, pair_early, c_late, subjects=("officer",)),
+                  "G56_early_pair_on_late_prefix_rejected")
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr, pair_late, c_early, subjects=("officer",)),
+                  "G56_late_pair_on_early_prefix_rejected")
+
+    # 父支前进后：历史配套仍可读，但不能把旧配套当当前分支最新账本恢复
+    hist_led = verify_paired_checkpoint(mgr, pair_early)["officer"]
+    assert hist_led.content_digest() == led_early.content_digest(), "字段 G56_advanced_parent_historical_read_ok 历史配套读取不受父支前进影响"
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr, pair_early, p, subjects=("officer",)),
+                  "G56_advanced_parent_as_current_ledger_rejected")
+
+    # 同刻不同认知/消息前缀（世界时钟不变，只改可见消息）也拒绝
+    mgr3, q = make_history_branch("h-r1-g56-msg", letter=True)
+    led_q = _r_apply(q, prof, initial_ledger("officer", str(q.history_id)))[0].ledger
+    pair_q = save_paired_checkpoint(mgr3, q, [led_q], reason="同刻前缀基准")
+    c_msg = mgr3.fork(str(q.history_id), at_checkpoint_id=pair_q.world_checkpoint_id, history_id="h-g56-c-msg")
+    c_msg.grant_initial("officer", [BeliefClaim("note", "office", "extra-same-clock", fact_time=1)], at_time=1)
+    assert c_msg.runtime.clock().now == 1
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr3, pair_q, c_msg, subjects=("officer",)),
+                  "G56_same_clock_diff_message_prefix_rejected")
+    q.grant_initial("officer", [BeliefClaim("note", "office", "extra-on-q", fact_time=1)], at_time=1)
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr3, pair_q, q, subjects=("officer",)),
+                  "G56_same_clock_source_branch_changed_rejected")
+
+
+def check_g57_r1_cross_manager_same_name_and_wrong_target_branch():
+    from simulation.motivation.checkpoint import pair_existing_checkpoint
+    from simulation.motivation.ledger import export_ledger
+    mgr_a = HistoryManager(mode="research")
+    rt_a = make_runtime(food_value="no", clock=1)
+    mgr_a.create_root(rt_a, history_id="same-name-branch")
+    pa = mgr_a.get("same-name-branch")
+    prof = make_profile()
+    led_a = _r_apply(pa, prof, initial_ledger("officer", str(pa.history_id)))[0].ledger
+    pair_a = save_paired_checkpoint(mgr_a, pa, [led_a], reason="同名异源 A")
+
+    mgr_b = HistoryManager(mode="research")
+    mgr_b.create_root(make_runtime(food_value="no", clock=1), history_id="same-name-branch")
+    pb = mgr_b.get("same-name-branch")
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr_a, pair_a, pb, subjects=("officer",)),
+                  "G57_cross_manager_same_name_branch_rejected")
+    fake = SimpleNamespace(history_id="same-name-branch", recovery_checkpoint_id=pair_a.world_checkpoint_id)
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr_a, pair_a, fake, subjects=("officer",)),
+                  "G57_lookalike_branch_object_rejected")
+
+    pa.grant_initial("officer", [BeliefClaim("note", "office", "other-prefix", fact_time=1)], at_time=1)
+    cp_other = mgr_a.save_checkpoint(str(pa.history_id), reason="另一前缀检查点")
+    br_wrong = mgr_a.fork(str(pa.history_id), at_checkpoint_id=str(cp_other.checkpoint_id), history_id="h-wrong-target")
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr_a, pair_a, br_wrong, subjects=("officer",)),
+                  "G57_wrong_target_branch_rejected")
+
+    # 配套记录内嵌账本 history_ref 与配套源分支不符
+    bad_export = export_ledger(replace(led_a, history_ref="other-branch-id"))
+    bad_pair = PairedCheckpoint(world_checkpoint_id=pair_a.world_checkpoint_id,
+                                world_checkpoint_digest=pair_a.world_checkpoint_digest,
+                                source_history_ref=pair_a.source_history_ref,
+                                ledger_exports=(("officer", bad_export),))
+    expect_raises(CheckpointPairError, lambda: verify_paired_checkpoint(mgr_a, bad_pair),
+                  "G57_inner_ledger_history_ref_mismatch_rejected")
+
+
+def check_g58_r1_frozen_and_read_only_branch_apply_rejected():
+    from simulation.history.snapshot import HistorySnapshot
+    prof = make_profile()
+    mgr, br = make_history_branch("h-r1-frozen", letter=True)
+    led0 = initial_ledger("officer", str(br.history_id))
+    v0 = br.cognition.view_for("officer")
+    inp0 = build_input_for(v0, prof, led0, infos=METHOD_INFOS_A)
+    prev0 = preview_decision(inp0, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                             methods=METHOD_INFOS_A, time_capacity=1)
+    exec_before = len(br.runtime.execution_records())
+    clock_before = br.runtime.clock().now
+    mgr.freeze(str(br.history_id))
+    frozen_br = mgr.get(str(br.history_id))
+    assert frozen_br.lifecycle == "frozen" and frozen_br.read_only is False
+    prev_on_frozen = preview_decision(inp0, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                                      methods=METHOD_INFOS_A, time_capacity=1)
+    assert prev_on_frozen.triggered is True, "字段 G58_frozen_branch_preview_allowed 冻结分支应保留只读预览"
+    expect_raises(LedgerConflictError, lambda: apply_decision(frozen_br, inp0, prev0, led0, profile=prof,
+                                                             strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                                                             methods=METHOD_INFOS_A), "G58_frozen_branch_apply_rejected")
+    assert len(br.runtime.execution_records()) == exec_before and br.runtime.clock().now == clock_before and \
+        frozen_br.lifecycle == "frozen" and led0.ledger_version == 0, \
+        "字段 G58_no_claim_pr05_state_rewritten 只拒绝应用且不声称或造成 PR05 物理状态改写"
+
+    doc = HistorySnapshot.capture(frozen_br).document()
+    ro_mgr = HistoryManager.from_snapshot(doc, purpose="read_only")
+    ro_br = ro_mgr.get(str(br.history_id))
+    assert ro_br.read_only is True
+    v_ro = ro_br.cognition.view_for("officer")
+    led_ro = initial_ledger("officer", str(ro_br.history_id))
+    inp_ro = build_input_for(v_ro, prof, led_ro, infos=METHOD_INFOS_A)
+    prev_ro = preview_decision(inp_ro, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                               methods=METHOD_INFOS_A, time_capacity=1)
+    assert prev_ro is not None, "字段 G58_read_only_preview_allowed 只读分支应可预览"
+    expect_raises(LedgerConflictError, lambda: apply_decision(ro_br, inp_ro, prev_ro, led_ro, profile=prof,
+                                                             strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                                                             methods=METHOD_INFOS_A), "G58_read_only_branch_apply_rejected")
+
+
+def check_g59_r1_rebind_does_not_grant_restored_identity():
+    from simulation.motivation.checkpoint import pair_existing_checkpoint
+    mgr, p = make_history_branch("h-r1-rebind", letter=True)
+    prof = make_profile()
+    led_early = _r_apply(p, prof, initial_ledger("officer", str(p.history_id)))[0].ledger
+    cp_t1 = mgr.save_checkpoint(str(p.history_id), reason="T1 检查点")
+    _close_parcel_at_home(p, msg_id="m-r1-rebind-home")
+    led_late = _r_apply(p, prof, led_early)[0].ledger
+    child = mgr.fork(str(p.history_id), at_checkpoint_id=str(cp_t1.checkpoint_id), history_id="h-r1-rebind-child")
+    reb = rebind_ledger_for_branch(led_late, child)
+    assert reb.history_ref == str(child.history_id) and getattr(reb, "restored_from_checkpoint_id", "") == "" and \
+        getattr(reb, "restored_world_state_digest", "") == "", \
+        "字段 G59_rebind_not_verified_restore 手工重绑 history_ref 不得获得已核验恢复身份标记"
+    expect_raises(CheckpointPairError, lambda: save_paired_checkpoint(mgr, child, [reb]), "G59_rebound_future_ledger_on_t1_pair_rejected")
+    expect_raises(CheckpointPairError, lambda: pair_existing_checkpoint(cp_t1, child, [reb]), "G59_rebound_history_id_pair_rejected")
+
+
+def check_g60_r6_strategy_full_binding_and_external_intervention():
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    mgr, br = make_history_branch("h-r6-strategy", letter=True)
+    led0 = initial_ledger("officer", str(br.history_id))
+    v = br.cognition.view_for("officer")
+    inp = build_input_for(v, prof, led0, infos=METHOD_INFOS_A)
+    prev = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+
+    expect_raises(LedgerConflictError, lambda: apply_decision(
+        br, inp, prev, led0, profile=prof, strategy=MotivationStrategy(external_intervention=True),
+        templates=ts, methods=METHOD_INFOS_A), "G60_switch_external_intervention_same_version_rejected")
+    expect_raises(LedgerConflictError, lambda: apply_decision(
+        br, inp, prev, led0, profile=prof, strategy=MotivationStrategy(failure_policy="cautious_pause"),
+        templates=ts, methods=METHOD_INFOS_A), "G60_switch_failure_policy_same_version_rejected")
+
+    # 正对照：同值新实例可正常应用；一致声明的外部干预预览也可正确记录来源
+    out_ok = apply_decision(br, inp, prev, led0, profile=prof, strategy=MotivationStrategy(),
+                            templates=ts, methods=METHOD_INFOS_A)
+    assert out_ok.record.decision_origin == "spontaneous", "字段 G60_same_strategy_new_instance_ok 同值新策略实例应正常应用"
+
+    mgr2, br2 = make_history_branch("h-r6-ext", letter=True)
+    led2 = initial_ledger("officer", str(br2.history_id))
+    inp2 = build_input_for(br2.cognition.view_for("officer"), prof, led2, infos=METHOD_INFOS_A)
+    st_ext = MotivationStrategy(external_intervention=True)
+    prev2 = preview_decision(inp2, strategy=st_ext, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    out2 = apply_decision(br2, inp2, prev2, led2, profile=prof, strategy=MotivationStrategy(external_intervention=True),
+                          templates=ts, methods=METHOD_INFOS_A)
+    assert out2.record.decision_origin == "external_intervention" and all(
+        e.commitment is None or e.commitment.origin == "external" for e in out2.ledger.entries if e.state == "adopted"), \
+        "字段 G60_consistent_external_origin_recorded 外部干预来源须与预览及承诺一致记录"
+
+
+def check_g61_r6_tampered_preview_outputs_rejected():
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    mgr, br = make_history_branch("h-r6-tamper-out", letter=True)
+    led0 = initial_ledger("officer", str(br.history_id))
+    inp = build_input_for(br.cognition.view_for("officer"), prof, led0, infos=METHOD_INFOS_A)
+    prev = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    assert prev.proposed_entries and prev.proposed_revisions, "字段 G61_fixture_nonempty_output 预览须有非空条目与修订输出"
+
+    for tag, bad in (
+        ("G61_drop_all_entries_rejected", replace(prev, proposed_entries=())),
+        ("G61_modify_entry_state_rejected", replace(prev, proposed_entries=tuple(
+            replace(e, state="suspended") if i == 0 else e for i, e in enumerate(prev.proposed_entries)))),
+        ("G61_drop_revisions_rejected", replace(prev, proposed_revisions=())),
+        ("G61_modify_comp_summary_rejected", replace(prev, competition_summary={"kind": "coexist", "winner_goal_ids": []})),
+        ("G61_modify_next_intention_rejected", replace(prev, next_step_intention={"method_id": "fake-method"})),
+    ):
+        before_digest = led0.content_digest()
+        expect_raises(LedgerConflictError, lambda b=bad: apply_decision(
+            br, inp, b, led0, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A), tag)
+        assert led0.content_digest() == before_digest, "字段 G61_failed_apply_no_side_effect 拒绝篡改预览不得改写账本"
+
+    out_clean = apply_decision(br, inp, prev, led0, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    assert out_clean.record.changed is True, "字段 G61_clean_preview_after_tamper_applies 拒绝篡改后干净预览仍可正常应用"
+
+
+def check_g62_r6_replay_decision_identity_and_origin_binding():
+    from simulation.motivation.apply import AppliedDecision
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    mgr, br = make_history_branch("h-r6-replay", letter=True)
+    led0 = initial_ledger("officer", str(br.history_id))
+    out1, _, _ = _r_apply(br, prof, led0)
+    # 无变化 tick 记录（changed=False）与后续实质变更混合回放
+    out_idle, _, _ = _r_apply(br, prof, out1.ledger, trigger_kind="tick")
+    assert out_idle.record.changed is False
+    _close_parcel_at_home(br, msg_id="m-r6-replay-home")
+    out2, _, _ = _r_apply(br, prof, out_idle.ledger)
+    records = [out1.record, out_idle.record, out2.record]
+    assert replay_decisions(led0, records).content_digest() == out2.ledger.content_digest() and \
+        replay_decisions(led0, [r.to_dict() for r in records]).content_digest() == out2.ledger.content_digest(), \
+        "字段 G62_clean_chain_replay_ok 干净记录链与导出字典均可回放"
+
+    d_bad_id = records[0].to_dict(); d_bad_id["decision_id"] = "0" * 64
+    expect_raises(MotivationLedgerError, lambda: replay_decisions(led0, [d_bad_id, records[1], records[2]]),
+                  "G62_replay_dict_decision_id_tamper_rejected")
+    d_bad_org = records[0].to_dict()
+    d_bad_org["decision_origin"] = "external_intervention" if d_bad_org["decision_origin"] == "spontaneous" else "spontaneous"
+    expect_raises(MotivationLedgerError, lambda: replay_decisions(led0, [d_bad_org, records[1], records[2]]),
+                  "G62_replay_dict_origin_tamper_rejected")
+
+    # 即使重算自身摘要，决定 ID 或来源与结果账本内 applied_decision_ids / last_decision_origin 不符仍须拒绝
+    fake_origin_rec = AppliedDecision(
+        decision_id=records[2].decision_id, subject_id=records[2].subject_id, branch_history_ref=records[2].branch_history_ref,
+        from_ledger_version=records[2].from_ledger_version, to_ledger_version=records[2].to_ledger_version,
+        ledger_digest_before=records[2].ledger_digest_before, ledger_digest_after=records[2].ledger_digest_after,
+        changed=records[2].changed, decision_origin="spontaneous" if records[2].decision_origin != "spontaneous" else "external_intervention",
+        result_ledger_export=records[2].result_ledger_export)
+    expect_raises(MotivationLedgerError, lambda: replay_decisions(led0, [records[0], records[1], fake_origin_rec]),
+                  "G62_replay_resigned_origin_rejected")
+    fake_id_rec = AppliedDecision(
+        decision_id="f" * 64, subject_id=records[2].subject_id, branch_history_ref=records[2].branch_history_ref,
+        from_ledger_version=records[2].from_ledger_version, to_ledger_version=records[2].to_ledger_version,
+        ledger_digest_before=records[2].ledger_digest_before, ledger_digest_after=records[2].ledger_digest_after,
+        changed=records[2].changed, decision_origin=records[2].decision_origin, result_ledger_export=records[2].result_ledger_export)
+    expect_raises(MotivationLedgerError, lambda: replay_decisions(led0, [records[0], records[1], fake_id_rec]),
+                  "G62_replay_resigned_decision_id_rejected")
+
+    d_bad_ver = records[1].to_dict(); d_bad_ver["to_ledger_version"] = d_bad_ver["to_ledger_version"] + 1
+    expect_raises(MotivationLedgerError, lambda: replay_decisions(led0, [records[0], d_bad_ver, records[2]]),
+                  "G62_replay_version_arithmetic_rejected")
+
+
+def check_g63_r1_pair_world_digest_and_source_ledger_checks():
+    from simulation.motivation.ledger import export_ledger
+    mgr, p = make_history_branch("h-r1-g63", letter=True)
+    prof = make_profile()
+    led = _r_apply(p, prof, initial_ledger("officer", str(p.history_id)))[0].ledger
+    pair = save_paired_checkpoint(mgr, p, [led], reason="基准配套")
+
+    expect_raises(CheckpointPairError, lambda: verify_paired_checkpoint(mgr, PairedCheckpoint(
+        world_checkpoint_id=pair.world_checkpoint_id, world_checkpoint_digest=pair.world_checkpoint_digest,
+        source_history_ref=pair.source_history_ref, ledger_exports=pair.ledger_exports,
+        world_state_digest="wrong-world-state-digest")), "G63_verify_pair_world_digest_recompute_rejected")
+
+    from simulation.motivation.checkpoint import pair_existing_checkpoint as _pair_ex
+    other_led = replace(led, history_ref="h-other-source")
+    expect_raises(CheckpointPairError, lambda: verify_paired_checkpoint(mgr, PairedCheckpoint(
+        world_checkpoint_id=pair.world_checkpoint_id, world_checkpoint_digest=pair.world_checkpoint_digest,
+        source_history_ref=pair.source_history_ref,
+        ledger_exports=(("officer", export_ledger(other_led)),),
+        world_state_digest=pair.world_state_digest)), "G63_verify_inner_ledger_ref_rejected")
+
+    # 保存配套时拒绝把未来重审账本配到当前检查点分支之外或重审时间晚于检查点时钟
+    p.advance_clock(5)
+    cp_now = mgr.save_checkpoint(str(p.history_id), reason="时钟前进后的检查点")
+    expect_raises(CheckpointPairError, lambda: _pair_ex(
+        cp_now, p, [replace(led, last_review_perceived_time=99)]), "G63_ledger_time_after_checkpoint_rejected")
+
+
+def check_g64_r6_cross_run_determinism_and_record_roundtrip():
+    from simulation.motivation.apply import AppliedDecision
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    results = []
+    for _ in range(2):
+        mgr = HistoryManager(mode="research")
+        mgr.create_root(make_runtime(food_value="no", clock=1), history_id="h-det-same")
+        br = mgr.get("h-det-same")
+        br.grant_initial("officer", [BeliefClaim("family_food_short", "family", "yes", fact_time=1)], at_time=1)
+        led0 = initial_ledger("officer", "h-det-same")
+        inp = build_input_for(br.cognition.view_for("officer"), prof, led0, infos=METHOD_INFOS_A)
+        prev = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+        out = apply_decision(br, inp, prev, led0, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A)
+        results.append((prev.to_dict(), out.ledger.content_digest(), out.record))
+    assert results[0][0] == results[1][0] and results[0][1] == results[1][1], \
+        "字段 G64_cross_run_identical_decision 独立两次运行的预览与结果账本摘要一致"
+    r = results[0][2]
+    r2 = AppliedDecision.from_dict(r.to_dict())
+    assert r2.to_dict() == r.to_dict() and replay_decisions(initial_ledger("officer", "h-det-same"), [r2]).content_digest() == results[0][1], \
+        "字段 G64_applied_record_roundtrip 应用记录导出往返后回放一致"
+
+
 CHECKS = [
     ('G01 目标类型与七类来源标签及非法值拒绝', check_g01_goal_types_and_source_tags),
     ('G02 主体输入隔离与禁带后台键', check_g02_subject_input_isolation_clean),
@@ -2572,6 +2938,16 @@ CHECKS = [
     ('G52 M12 预览写入重复应用覆盖守卫', check_g52_m12_preview_write_duplicate_and_overwrite),
     ('G53 同任务开销对照与正确性分母报告', check_g53_overhead_comparison_and_report_denominators),
     ('G54 中文示例输出与主体侧独立复用', check_g54_demo_script_and_standalone_subject_reuse),
+    ('G55 R1 事后无凭据配对与跨时点关联拒绝', check_g55_r1_unproven_posthoc_pair_and_time_link_rejected),
+    ('G56 R1 早配早与晚配晚矩阵及同刻前缀隔离', check_g56_r1_pair_prefix_matrix_and_advanced_parent),
+    ('G57 R1 同名异源分支与错误目标分支拒绝', check_g57_r1_cross_manager_same_name_and_wrong_target_branch),
+    ('G58 R1 冻结与只读分支拒绝正式应用保留预览', check_g58_r1_frozen_and_read_only_branch_apply_rejected),
+    ('G59 R1 手工重绑历史名不获得已核验恢复身份', check_g59_r1_rebind_does_not_grant_restored_identity),
+    ('G60 R6 完整策略绑定与干预来源一致', check_g60_r6_strategy_full_binding_and_external_intervention),
+    ('G61 R6 篡改预览输出内容拒绝应用', check_g61_r6_tampered_preview_outputs_rejected),
+    ('G62 R6 回放决定身份来源与版本互相对应', check_g62_r6_replay_decision_identity_and_origin_binding),
+    ('G63 R1 配套世界摘要与内嵌账本来源核验', check_g63_r1_pair_world_digest_and_source_ledger_checks),
+    ('G64 R6 跨运行确定性与应用记录往返回放', check_g64_r6_cross_run_determinism_and_record_roundtrip),
 ]
 
 

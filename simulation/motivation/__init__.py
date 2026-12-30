@@ -17,7 +17,8 @@ from .engine import FEEDBACK_KINDS, DecisionPreview, FeedbackEvent, preview_deci
 from .proposal import (ProposalBatch, run_proposer, scripted_sample_proposer,
                        validate_external_proposals)
 from .apply import AppliedDecision, ApplyOutcome, apply_decision, rebind_ledger_for_branch, replay_decisions
-from .checkpoint import (PairedCheckpoint, pair_existing_checkpoint, restore_ledgers_for_branch,
+from .checkpoint import (PairedCheckpoint, RecordedWorldLink, capture_world_ledger_link,
+                         pair_existing_checkpoint, restore_ledgers_for_branch,
                          save_paired_checkpoint, verify_paired_checkpoint)
 from .org import (ORG_ADAPTER_BOUNDARY, ORG_DECIDE_PERMISSION, AuthorizationTable, OrgGoalProposal,
                   collective_group_commitment, decide_org_proposal, propose_org_goal, validate_org_decision)
@@ -38,6 +39,7 @@ __all__ = [
     "run_proposer", "scripted_sample_proposer", "validate_external_proposals",
     "AppliedDecision", "ApplyOutcome", "apply_decision", "rebind_ledger_for_branch", "replay_decisions",
     "PairedCheckpoint", "pair_existing_checkpoint", "restore_ledgers_for_branch", "save_paired_checkpoint",
+    "RecordedWorldLink", "capture_world_ledger_link",
     "verify_paired_checkpoint", "ORG_ADAPTER_BOUNDARY", "ORG_DECIDE_PERMISSION", "AuthorizationTable",
     "OrgGoalProposal", "collective_group_commitment", "decide_org_proposal", "propose_org_goal", "validate_org_decision",
     "MotivationBook", "woken_subjects_by_view_change",

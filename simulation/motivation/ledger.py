@@ -58,6 +58,12 @@ class GoalLedger:
     last_review_perceived_time: float | int | None = None
     parent_ledger_digest: str = ""
     review_round_count: int = 0
+    world_state_digest: str = ""
+    last_applied_clock_now: float | int | None = None
+    restored_from_checkpoint_id: str = ""
+    restored_pair_digest: str = ""
+    restored_world_state_digest: str = ""
+    last_decision_origin: str = ""
 
     def __post_init__(self):
         if not isinstance(self.subject_id, str) or not self.subject_id:
@@ -80,6 +86,8 @@ class GoalLedger:
         object.__setattr__(self, "attributions", tuple(sorted(self.attributions, key=lambda a: a.attrib_id)))
         object.__setattr__(self, "applied_decision_ids", tuple(sorted(set(self.applied_decision_ids))))
         object.__setattr__(self, "pending_review_keys", tuple(sorted(set(self.pending_review_keys))))
+        if self.last_decision_origin not in ("", "spontaneous", "external_intervention"):
+            raise MotivationLedgerError(f"非法 last_decision_origin：{self.last_decision_origin!r}")
 
     @property
     def version(self) -> int:
@@ -107,6 +115,12 @@ class GoalLedger:
             "last_review_perceived_time": self.last_review_perceived_time,
             "parent_ledger_digest": self.parent_ledger_digest,
             "review_round_count": self.review_round_count,
+            "world_state_digest": self.world_state_digest,
+            "last_applied_clock_now": self.last_applied_clock_now,
+            "restored_from_checkpoint_id": self.restored_from_checkpoint_id,
+            "restored_pair_digest": self.restored_pair_digest,
+            "restored_world_state_digest": self.restored_world_state_digest,
+            "last_decision_origin": self.last_decision_origin,
         }
 
     @classmethod
@@ -151,6 +165,12 @@ class GoalLedger:
                 last_review_perceived_time=d.get("last_review_perceived_time"),
                 parent_ledger_digest=d.get("parent_ledger_digest", ""),
                 review_round_count=d.get("review_round_count", 0),
+                world_state_digest=d.get("world_state_digest", ""),
+                last_applied_clock_now=d.get("last_applied_clock_now"),
+                restored_from_checkpoint_id=d.get("restored_from_checkpoint_id", ""),
+                restored_pair_digest=d.get("restored_pair_digest", ""),
+                restored_world_state_digest=d.get("restored_world_state_digest", ""),
+                last_decision_origin=d.get("last_decision_origin", ""),
             )
         except (KeyError, TypeError, ValueError) as e:
             raise MotivationLedgerError(f"ledger 文档字段非法：{e}") from e

@@ -13,7 +13,7 @@
 # 运行中文时序表演示（stdout 输出 JSON，含「中文时序表」「markdown时序表」「主体侧输出」「隐藏对照摘要」）
 python3 examples/motivation_demo.py
 
-# 运行模块独立测试（54 项，编号 G01–G54；支持 MOTIVATION_FILTER 与 MOTIVATION_CASE_ID）
+# 运行模块独立测试（G01 起连续编号；支持 MOTIVATION_FILTER 与 MOTIVATION_CASE_ID）
 python3 simulation/tests/run_motivation_tests.py
 
 # 通过分级测试工具跑单用例与直接依赖模块组（动力 + 机会 + 认知 + 历史）
@@ -49,8 +49,8 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
    - 导出的 `to_dict()` 递归禁带 `branch_id`、`history_ref`、`parent_history_id`、`origin_id` 及 PR04 禁带后台键；但保留对人物有意义的本地消息顺序、本人可见消息原文、`perceived_time`（本人感知的时点）与 `ledger_version`。
    - `from_dict` 支持从导出的主体侧 JSON 字典独立还原输入并重跑预览（验证主体输出可交给后续决策器独立消费）。
 2. **预览决定 `preview_decision`**：纯函数、无副作用；不导入 `Runtime`、`Branch`、`EffectiveWorld`、`objective.py`（客观核验模块）或事件执行器（由 G24 的 AST 检查钉住）。返回不可变的 `DecisionPreview`（决定预览），内含触发原因、候选与考虑标记、归因、方法评估、竞争摘要、建议条目与建议修订、下一步意向及计数指标（`rule_checks`、`candidates_generated`、`reviews_performed`、`deliberations` 等）。
-3. **应用决定 `apply_decision`**：外层核验分支前缀（`history_ref` 必须等于目标分支 ID）、主体一致、档案一致、策略版本一致、模板与办法配置摘要一致、`preview` 与账本及输入的摘要/版本一致、`view_fingerprint` 未过期、`decision_id` 未应用过。任何一项不符分别抛 `LedgerConflictError`（账本/版本/前缀冲突）或 `DuplicateDecisionError`（重复决定）。成功后只返回新 `GoalLedger` 与 `AppliedDecision`（应用记录，含前后账本摘要与哈希链字段），**不写 PR03/04/05 的正式记录**。
-4. **客观核验与回放**：`evaluate_objective_goal`（客观目标核验）独立读取被授权的运行时状态给出客观满足状态；`compare_inquiry_answer`（查明答案核对）比对人物自认查明的答案与客观事实，不回填人物信念；`replay_decisions`（按记录回放）依据初始账本与 `AppliedDecision` 链重放并逐版本核对前后摘要，顺序颠倒或篡改会抛错。
+3. **应用决定 `apply_decision`**：外层核验目标分支可写且活跃（`read_only` 为真或 `lifecycle != "active"`（如被 `manager.freeze` 冻结）一律抛 `LedgerConflictError` 拒绝正式应用，保留只读预览；PR05 物理状态不被改写）、分支前缀（`ledger.history_ref` 等于目标分支 ID）、主体与档案一致、完整策略内容摘要 `strategy_digest`（含 `external_intervention` 等全部字段，按字段值比较，同值新实例可用）一致、模板与办法配置摘要一致、`preview` 与账本及输入的摘要/版本一致、`view_fingerprint` 与分支当前视图一致、`decision_id` 未应用过。此外按 `subject_input`、`strategy`、`templates`、`methods` 与 `preview_context` 重算一次纯预览，要求 `recomputed.to_dict()` 与 `preview.to_dict()` 完全一致（替换空条目、删改修订或改竞争摘要都会被拒）。不符项抛 `LedgerConflictError` 或 `DuplicateDecisionError`。成功后只返回新 `GoalLedger` 与 `AppliedDecision`，**不写 PR03/04/05 的正式记录**。
+4. **客观核验与回放**：`evaluate_objective_goal`（客观目标核验）独立读取被授权的运行时状态给出客观满足状态；`compare_inquiry_answer`（查明答案核对）比对人物自认查明的答案与客观事实，不回填人物信念；`replay_decisions`（按记录回放）依据初始账本与 `AppliedDecision` 链重放：核对每条 `record_digest`（记录自身完整性摘要）、决定来源 `decision_origin`、前后版本递增算术（`changed=True` 版本 +1、`False` 不变）、前后账本摘要链，并交叉核对 `decision_id` 出现在结果账本 `applied_decision_ids` 中、`last_decision_origin` 与记录一致——替换决定 ID 或来源（即使重算自身摘要）都会被拒，顺序颠倒或漏条也抛 `MotivationLedgerError`。
 
 ### 目标、来源、触发与归因
 
@@ -86,11 +86,13 @@ new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的�
 ### 账本、前缀与配套检查点
 
 - `GoalLedger` 为冻结不可变数据类，`content_digest()` 对规范化内容求摘要；`export_ledger` / `load_ledger` 带 `integrity_digest`（完整性摘要）校验，篡改导出内容会抛 `MotivationLedgerError`（G12）。
-- 账本通过 `history_ref` 绑定历史分支前缀。跨检查点分叉时用 `rebind_ledger_for_branch` 把早期账本重绑定到新分支（保留旧条目、旧修订与版本号，记录 `parent_ledger_digest`，不修改原账本）；跨分支直接套用账本会被 `apply_decision` 拒绝（G27）。
-- `PairedCheckpoint`（配套检查点）把真实 PR05 世界检查点（`HistoryManager.save_checkpoint` 产物）与当时各主体的账本导出配对并带 `pair_digest`（配套摘要）。`save_paired_checkpoint`、`verify_paired_checkpoint`、`restore_ledgers_for_branch` 在保存/核验/恢复时做完整性检查：
-  - 从早期配套检查点分叉出的子支只恢复该时点的账本，不继承父支后续产生的未来承诺与修订（G30、D1）；
-  - 跨分支或跨前缀恢复抛 `CheckpointPairError`；
-  - 恢复时缺少某主体的配套账本记录，明确抛 `CheckpointPairError`（目标历史不可恢复），**绝不默认该人物没有承诺**（G29）。
+- 账本通过 `history_ref` 绑定历史分支前缀；经 `apply_decision` 应用时还会盖上 `world_state_digest`（当时的纯内容世界+认知前缀摘要，剔除引擎内部随机 UUID，跨运行可复现）与 `last_applied_clock_now`（应用时的世界时钟）。跨分支直接套用账本会被 `apply_decision` 拒绝（G27）。`rebind_ledger_for_branch` 只是工作副本的手动换名工具：保留原应用时的世界摘要/时钟戳，清除一切恢复标记，**不赋予“已核验恢复”身份**（G59）。
+- `PairedCheckpoint`（配套检查点）把真实 PR05 世界检查点与一组主体账本导出配对，包含 `world_state_digest` 并纳入 `pair_digest` 计算。核验规则：
+  - `save_paired_checkpoint` 只接受属于同一管理器分支对象且 `history_ref` 等于该分支 ID 的账本，并要求账本的重审/最近应用时钟不晚于当前世界时钟（早检查点拒绝未来账本）；
+  - `pair_existing_checkpoint` 事后配对**必须提供当时记录的关联凭据 `RecordedWorldLink`**（由 `capture_world_ledger_link` 在当时世界状态保存检查点并生成）；无凭据、字典伪凭据、账本摘要不符、凭据属于其他世界检查点或不同分支实例一律抛 `CheckpointPairError`；
+  - `verify_paired_checkpoint` 核对 `pair_digest`、世界检查点存在且自校验通过、检查点来源分支与内容摘要、重算 `world_state_digest` 与配套声明一致、每个内嵌账本 `integrity_digest` 及 `history_ref == source_history_ref`；
+  - `restore_ledgers_for_branch` 要求目标 `branch` 是管理器中登记的那个分支实例（拒绝跨管理器同名异源分支或仿冒对象），且**目标分支当前实际世界+认知前缀与配套检查点完全一致**（同刻多发/少发消息导致认知前缀不同也拒）：满足时允许同支原样恢复或从该检查点直接分叉的子支恢复（重绑定到子支并记录 `restored_from_checkpoint_id` 等来源字段）。父支已前进时仍可调用 `verify_paired_checkpoint` 读取历史账本，但拒绝把旧配套账本恢复为当前分支最新账本；
+  - 恢复时缺少某主体的配套账本记录，明确抛 `CheckpointPairError`（目标历史不可恢复），**绝不默认该人物没有承诺**（G29）。相关证据见 G28–G30、G55–G59、G63。
 - `MotivationBook` 在分支内追加变更，跨分支通过外层显式分叉与 `rebind_ledger_for_branch` 处理；不重写父支或旧检查点账本。
 
 ## 怎样理解结果

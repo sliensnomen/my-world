@@ -5,12 +5,12 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields as dc_fields, replace
+from dataclasses import asdict, dataclass, field, fields as dc_fields, replace
 from types import MappingProxyType
 
 from simulation import Status
 
-from .attribution import build_attributions, supported_inquiry_proposals_from_attributions
+from .attribution import CauseSpec, build_attributions, supported_inquiry_proposals_from_attributions
 from .criteria import evaluate_subjective_goal
 from .errors import MotivationError, SubjectInputError
 from .ledger import entry_from_dict
@@ -76,6 +76,8 @@ class DecisionPreview:
     metrics: MappingProxyType
     strategy_version: int = 1
     next_step_intention: object = None
+    strategy_digest: str = ""
+    preview_context: object = None
 
     def __post_init__(self):
         if self.completion not in ("complete", "budget-exhausted"):
@@ -86,6 +88,8 @@ class DecisionPreview:
         object.__setattr__(self, "metrics", freeze_json(dict(self.metrics)))
         if self.next_step_intention is not None:
             object.__setattr__(self, "next_step_intention", freeze_json(thaw_json(self.next_step_intention)))
+        if self.preview_context is not None:
+            object.__setattr__(self, "preview_context", freeze_json(dict(self.preview_context)))
 
     @property
     def decision_id(self) -> str:
@@ -110,7 +114,52 @@ class DecisionPreview:
             "unsupported_proposals": thaw_json(self.unsupported_proposals),
             "pending_review_keys": list(self.pending_review_keys),
             "metrics": thaw_json(self.metrics), "strategy_version": self.strategy_version, "next_step_intention": thaw_json(self.next_step_intention),
+            "strategy_digest": self.strategy_digest,
+            "preview_context": thaw_json(self.preview_context) if self.preview_context is not None else None,
         }
+
+
+def strategy_digest_of(strategy: MotivationStrategy) -> str:
+    """策略完整内容摘要（含 `external_intervention` 等同版本下不得静默切换的字段），按字段值而非实例身份比较。"""
+    return digest({f.name: getattr(strategy, f.name) for f in dc_fields(strategy)})
+
+
+def feedback_to_dict(fb: FeedbackEvent) -> dict:
+    return {
+        "kind": fb.kind, "source_ref": fb.source_ref, "goal_id": fb.goal_id,
+        "method_id": fb.method_id, "value": fb.value, "reason_label": fb.reason_label,
+    }
+
+
+def feedback_from_dict(d: dict) -> FeedbackEvent:
+    return FeedbackEvent(kind=d["kind"], source_ref=d["source_ref"], goal_id=d.get("goal_id"),
+                         method_id=d.get("method_id"), value=d.get("value", ""), reason_label=d.get("reason_label", ""))
+
+
+def _build_preview_context(*, feedback, review_budget, time_capacity, external_proposals,
+                           attribution_targets, cause_specs, default_reconsider_after, trigger_kind) -> dict:
+    return {
+        "feedback": [feedback_to_dict(fb) for fb in feedback],
+        "review_budget": review_budget, "time_capacity": time_capacity,
+        "external_proposals": thaw_json(freeze_json(tuple(dict(p) for p in external_proposals))),
+        "attribution_targets": [list(t) for t in attribution_targets],
+        "cause_specs": [asdict(c) for c in cause_specs],
+        "default_reconsider_after": default_reconsider_after, "trigger_kind": trigger_kind,
+    }
+
+
+def preview_kwargs_from_context(ctx) -> dict:
+    """由 `preview_context` 还原调用 `preview_decision` 所需的额外关键字参数（供 apply 重算核验）。"""
+    c = thaw_json(ctx) if ctx is not None else {}
+    return {
+        "feedback": tuple(feedback_from_dict(d) for d in c.get("feedback", ())),
+        "review_budget": c.get("review_budget"), "time_capacity": c.get("time_capacity"),
+        "external_proposals": tuple(c.get("external_proposals", ())),
+        "attribution_targets": tuple(tuple(t) for t in c.get("attribution_targets", ())),
+        "cause_specs": tuple(CauseSpec(**d) for d in c.get("cause_specs", ())),
+        "default_reconsider_after": c.get("default_reconsider_after"),
+        "trigger_kind": c.get("trigger_kind", "review"),
+    }
 
 
 def config_digest_of(templates, methods) -> str:
@@ -209,6 +258,11 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     prior_entries = {e.goal_id: e for e in (entry_from_dict(thaw_json(d)) for d in subject_input.prior_goals)}
     methods_by_id = {m.method_id: m for m in methods}
     cfg_digest = config_digest_of(templates, methods)
+    strat_digest = strategy_digest_of(strategy)
+    p_ctx = _build_preview_context(
+        feedback=feedback, review_budget=review_budget, time_capacity=time_capacity,
+        external_proposals=external_proposals, attribution_targets=attribution_targets,
+        cause_specs=cause_specs, default_reconsider_after=default_reconsider_after, trigger_kind=trigger_kind)
 
     vis_refs = set(_visible_feedback_refs(view))
     fb_list = list(feedback)
@@ -294,6 +348,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
+            strategy_digest=strat_digest, preview_context=p_ctx,
             triggered=False, trigger_reason="no_relevant_change_reuse_commitment",
             completion="complete", reviews_performed=0, deliberations=0,
             drives=tuple(sorted(inst["drives"], key=lambda d: d.gap_id)), attributions=attributions,
@@ -351,6 +406,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         unchanged_entries = tuple(sorted(prior_entries.values(), key=lambda e: e.goal_id))
         return DecisionPreview(
             subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
+            strategy_digest=strat_digest, preview_context=p_ctx,
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
             triggered=True, trigger_reason="budget_incomplete_no_commitment",
@@ -637,6 +693,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
 
     return DecisionPreview(
         subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
+        strategy_digest=strat_digest, preview_context=p_ctx,
         next_step_intention=next_intent,
         subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
         ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
