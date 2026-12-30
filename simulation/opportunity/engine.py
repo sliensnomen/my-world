@@ -6,7 +6,7 @@ from simulation.dependency.context import _ContextWorld
 from simulation.execution.rules import RuleRegistry
 from simulation.runtime.serde import canonical_json
 
-from .errors import ActionBindingError, ScopeError, StaleOpportunityError
+from .errors import ActionBindingError, RuleConflictError, ScopeError, StaleOpportunityError
 from .model import ProposalBinding
 from .records import ConditionItem, OpportunityRecord, _condition_signature
 from .scope import AnalysisScope
@@ -18,11 +18,70 @@ _ZERO_METRICS = {
 }
 
 
+def _fn_obj(func):
+    return getattr(func, "__func__", func)
+
+
+def _same_rule_impl(a, b) -> bool:
+    """判断两个规则对象是否为同一实现：同一类、同 ID/版本/事件类型且前置/输入/效果函数一致。
+
+    同一规则类的新实例 `type` 与函数对象相同，判为同一实现；不同类或覆盖方法的子类判为冲突实现。
+    """
+    return (a.rule_id == b.rule_id and a.version == b.version and a.event_type == b.event_type
+            and type(a) is type(b)
+            and _fn_obj(a.preconditions) is _fn_obj(b.preconditions)
+            and _fn_obj(a.check_inputs) is _fn_obj(b.check_inputs)
+            and _fn_obj(a.effects) is _fn_obj(b.effects)
+            and tuple(a.read_axes) == tuple(b.read_axes)
+            and tuple(a.write_axes) == tuple(b.write_axes))
+
+
+def _rule_class_path(rule) -> str:
+    t = type(rule)
+    return f"{t.__module__}.{t.__qualname__}"
+
+
 class OpportunityContext(AnalysisContext):
-    """PR06 上下文的只读扩展：在同一轮 PR03 验证结果上附带完整条件证据 JSON，不增加验证次数。"""
+    """PR06 上下文的只读扩展：附带完整条件证据 JSON，并以正式注册规则实现为唯一权威实现。
+
+    PR06 基类 `_engine` 缓存只按 `(rule_id, version, event_type)` 键存放执行器。这里在 `_engine`、
+    `evaluate_event`/`evaluate_observation` 与 `_event_outcome` 入口统一走 `register_rule_implementation`
+    规范化为上下文唯一登记的规则对象，拒绝同身份不同实现的规则，防止缓存被调用顺序污染。
+    """
+
+    def __init__(self, *args, rules=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pr07_rule_impls = {}
+        for r in rules:
+            self.register_rule_implementation(r)
+
+    def register_rule_implementation(self, rule):
+        rid = rule.rule_id
+        existing = self._pr07_rule_impls.get(rid)
+        if existing is not None:
+            if not _same_rule_impl(existing, rule):
+                raise RuleConflictError(
+                    f"规则身份 {rid!r} 已绑定正式实现 {type(existing).__name__}，拒绝冲突实现 {type(rule).__name__}"
+                    f"（rule_id/version/event_type 相同但规则类或验证函数不同）")
+            return existing
+        self._pr07_rule_impls[rid] = rule
+        return rule
+
+    def _engine(self, rule):
+        canonical = self.register_rule_implementation(rule)
+        return super()._engine(canonical)
+
+    def evaluate_event(self, rule, proposal, **kwargs):
+        canonical = self.register_rule_implementation(rule)
+        return super().evaluate_event(canonical, proposal, **kwargs)
+
+    def evaluate_observation(self, visibility_rule, event_rule, proposal, observers, **kwargs):
+        canonical = self.register_rule_implementation(event_rule)
+        return super().evaluate_observation(visibility_rule, canonical, proposal, observers, **kwargs)
 
     def _event_outcome(self, rule, proposal, assignment, include_observation=False, visibility=None, reads=None,
                        stage="current") -> dict:
+        rule = self.register_rule_implementation(rule)
         read_list = reads if reads is not None else []
         world = _ContextWorld(self, assignment, read_list, stage=stage)
         vr = self._engine(rule).validate(proposal, world=world)
@@ -129,6 +188,9 @@ class OpportunityEngine:
         self._binding = binding if binding is not None else ProposalBinding()
         self._rules_by_id = {r.rule_id: r for r in event_rules}
         self._rule_versions = {r.rule_id: r.version for r in event_rules}
+        if hasattr(ctx, "register_rule_implementation"):
+            for r in event_rules:
+                ctx.register_rule_implementation(r)
         self._spent_combinations = 0
         if registry is not None:
             self._registry = registry
@@ -194,6 +256,23 @@ class OpportunityEngine:
                 f"上下文绑定已改变（ctx.history_ref={self._ctx.history_ref!r}, origin={_ctx_origin_id(self._ctx)!r}，"
                 f"引擎范围绑定 {self.scope.history_ref!r}/{self.scope.origin_id!r}）：请重建引擎或同步重绑后再查询")
 
+    def _resolve_authoritative_rule(self, rule):
+        if rule is None:
+            return None
+        if hasattr(self._ctx, "register_rule_implementation"):
+            # 上下文登记的权威实现若存在则直接核验并返回；若上下文尚未登记本 rule_id 而引擎登记了正式规则，先登记引擎规则
+            rid = rule.rule_id
+            registered = self._ctx._pr07_rule_impls.get(rid)
+            if registered is None and rid in self._rules_by_id:
+                registered = self._ctx.register_rule_implementation(self._rules_by_id[rid])
+            return self._ctx.register_rule_implementation(rule)
+        auth = self._rules_by_id.get(rule.rule_id)
+        if auth is not None:
+            if not _same_rule_impl(auth, rule):
+                raise RuleConflictError(f"规则 {rule.rule_id!r} 传入实现与引擎正式注册实现不符：{type(rule).__name__} vs {type(auth).__name__}")
+            return auth
+        return rule
+
     def _check_identity(self, action, rule, proposal) -> None:
         if rule is None or proposal is None:
             raise ActionBindingError("身份绑定校验要求同时提供非空 rule 与 proposal")
@@ -210,17 +289,31 @@ class OpportunityEngine:
             raise ActionBindingError(f"规则版本不符：proposal.rule_version={proposal.rule_version}，rule.version={rule.version}")
 
         pmap = {name: (kind, target) for name, kind, target in self._binding.param_map}
+        non_id_params = set(self._binding.non_identity_params)
+        non_id_prop = set(self._binding.non_identity_proposal_fields)
+        identity_params = self._binding.identity_params
         participant_map = dict(proposal.participants)
         proposal_params = dict(proposal.params)
+        params_dict = action.params_dict()
+        covered_roles = set()
+        covered_obj_values = set()
+        covered_obj_indices = set()
+
         for name, val in action.params:
+            if name in non_id_params:
+                continue
             if name in pmap:
                 kind, target = pmap[name]
                 if kind == "participant":
                     ok = target in participant_map and participant_map[target] == val
                     actual = participant_map.get(target)
+                    if ok:
+                        covered_roles.add(target)
                 elif kind == "object_index":
                     actual = proposal.objects[target] if 0 <= target < len(proposal.objects) else None
                     ok = 0 <= target < len(proposal.objects) and actual == val
+                    if ok:
+                        covered_obj_indices.add(target)
                 elif kind == "param":
                     actual = proposal_params.get(target)
                     ok = target in proposal_params and actual == val
@@ -233,14 +326,33 @@ class OpportunityEngine:
             if name in participant_map:
                 if participant_map[name] != val:
                     raise ActionBindingError(f"参与者参数 {name!r} 不符：动作 {val!r}，提案 {participant_map[name]!r}")
+                covered_roles.add(name)
             elif name in ("item", "object"):
                 if not proposal.objects or val not in proposal.objects:
                     raise ActionBindingError(f"客体参数 {name!r}={val!r} 不在提案 objects={list(proposal.objects)!r} 中")
+                covered_obj_values.add(val)
             elif name in proposal_params:
                 if proposal_params[name] != val:
                     raise ActionBindingError(f"提案参数 {name!r} 不符：动作 {val!r}，提案 {proposal_params[name]!r}")
             else:
-                raise ActionBindingError(f"动作参数 {name!r} 无声明映射且不在提案字段中，拒绝静默忽略")
+                raise ActionBindingError(f"动作参数 {name!r} 无声明映射且未列入 non_identity_params，拒绝静默忽略")
+
+        # 双向完整性：显式必需参数必须齐全，且提案参与者/客体（未声明为非身份者）必须由动作身份参数覆盖
+        for name in identity_params:
+            if name not in params_dict:
+                raise ActionBindingError(f"声明的必需身份参数 {name!r} 缺失于 ActionRef.params")
+        for role in participant_map:
+            if role in non_id_prop:
+                continue
+            if role not in covered_roles:
+                raise ActionBindingError(
+                    f"提案参与者角色 {role!r} 未在动作身份参数中提供：不能省略接收者等参与者参数使不同提案共用同一 action.key()")
+        for idx, obj_val in enumerate(proposal.objects):
+            if obj_val in non_id_prop:
+                continue
+            if obj_val not in covered_obj_values and idx not in covered_obj_indices:
+                raise ActionBindingError(
+                    f"提案客体 {obj_val!r}（objects[{idx}]）未在动作身份参数中提供，且未在 binding.non_identity_proposal_fields 声明")
 
     def query_action(self, action, rule, proposal, *, dependency=None,
                      ledger: BudgetLedger | None = None, costs=(), controller=None,
@@ -258,7 +370,7 @@ class OpportunityEngine:
             history_ref=self.scope.history_ref, origin_id=self.scope.origin_id,
             runtime_token=self._runtime_token(), context_version=self._ctx.context_version,
             dependency_version=self._ctx.dependency_graph.version,
-            view_fingerprints=tuple(view_fingerprints),
+            view_fingerprints=tuple(view_fingerprints), rule_impl="",
         )
 
         out_reason = self._scope_out_reason_pre(action, rule)
@@ -268,6 +380,10 @@ class OpportunityEngine:
                                      source=f"out-of-scope:{out_reason}", **common)
 
         self._check_ctx_bound()
+        rule = self._resolve_authoritative_rule(rule)
+        if rule is not None:
+            common["rule_versions"] = ((rule.rule_id, rule.version),)
+            common["rule_impl"] = _rule_class_path(rule)
         self._check_identity(action, rule, proposal)
 
         out_reason = self._scope_out_reason_post(action, t_at)
@@ -299,7 +415,6 @@ class OpportunityEngine:
 
         records = list(res.records)
         verdict_set = sorted({r.outcome["verdict"] for r in records})
-        premise_verdict = verdict_set[0] if len(verdict_set) == 1 else None
 
         if res.value_state == ValueState.BUDGET_EXHAUSTED:
             completion = "budget-exhausted"
@@ -315,6 +430,10 @@ class OpportunityEngine:
             completion = "complete"
         else:
             completion = "global-unverified"
+
+        observed_premise_verdict = verdict_set[0] if len(verdict_set) == 1 else None
+        premise_complete = completion == "complete" and res.value_state != ValueState.BUDGET_EXHAUSTED
+        premise_verdict = observed_premise_verdict if premise_complete else None
 
         n_worlds = res.complete_worlds
         if completion != "complete" or not n_worlds or not records:
@@ -340,6 +459,7 @@ class OpportunityEngine:
 
         from simulation import Status
         per_world = []
+        per_record_items = []
         sigs_by_name = {}
         items_by_name = {}
         for r in records:
@@ -355,22 +475,25 @@ class OpportunityEngine:
                 for cname, cst in r.outcome.get("conditions", ()):
                     items.append(ConditionItem(cname, Status(cst)))
             items = tuple(sorted(items, key=lambda c: c.name))
-            per_world.append((fixed_plain, items))
+            per_record_items.append(items)
+            per_world.append({"assignment": fixed_plain, "verdict": r.outcome["verdict"],
+                              "conditions": [it.to_dict() for it in items]})
             for it in items:
                 sig = _condition_signature(it)
                 sigs_by_name.setdefault(it.name, set()).add(sig)
                 items_by_name.setdefault(it.name, {})[sig] = it
-        per_world.sort(key=lambda pair: canonical_json(pair[0]))
-        condition_assignments = tuple(
-            {"assignment": assignment, "conditions": [it.to_dict() for it in items]}
-            for assignment, items in per_world)
+        per_world.sort(key=lambda entry: canonical_json(entry["assignment"]))
+        # 共同条件必须在每条记录中都恰好出现一次，且状态与证据签名一致
         common_items = tuple(
-            items_by_name[name][next(iter(sigs))]
-            for name, sigs in sorted(sigs_by_name.items()) if len(sigs) == 1)
+            items_by_name[name][next(iter(sigs_by_name[name]))]
+            for name in sorted(sigs_by_name)
+            if len(sigs_by_name[name]) == 1
+            and all(sum(1 for it in rec_items if it.name == name) == 1 for rec_items in per_record_items))
 
         return OpportunityRecord(
             premise_verdict=premise_verdict, verdicts=tuple(verdict_set), quantifier=quantifier,
-            completion=completion, conditions=common_items, condition_assignments=condition_assignments,
+            completion=completion, conditions=common_items, condition_assignments=tuple(per_world),
+            observed_premise_verdict=observed_premise_verdict,
             in_scope=True, source="pr06-lazy",
             consequences=consequences, feasible_witnesses=feas_w, infeasible_witnesses=infeas_w,
             pr06_value_state=res.value_state, pr06_global_consistency=res.global_consistency,
@@ -401,6 +524,8 @@ class OpportunityEngine:
                 if not candidates:
                     return False
                 rule = candidates[0]
+                if record.rule_impl and _rule_class_path(rule) != record.rule_impl:
+                    return False
                 if rule.version != ver:
                     return False
                 try:

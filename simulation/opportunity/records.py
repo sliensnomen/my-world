@@ -81,6 +81,8 @@ class OpportunityRecord:
     completion: str
     conditions: tuple = ()
     condition_assignments: tuple = ()
+    observed_premise_verdict: str | None = None
+    rule_impl: str = ""
     costs: tuple = ()
     permission_authority: str | None = None
     responder_options: tuple = ()
@@ -117,6 +119,8 @@ class OpportunityRecord:
         object.__setattr__(self, "verdicts", tuple(self.verdicts))
         object.__setattr__(self, "conditions", tuple(self.conditions))
         object.__setattr__(self, "condition_assignments", _freeze_json(tuple(self.condition_assignments)))
+        if self.observed_premise_verdict is not None and self.observed_premise_verdict not in PR03_VERDICTS:
+            raise ValueError(f"observed_premise_verdict 必须属于 {PR03_VERDICTS} 或 None：{self.observed_premise_verdict!r}")
         object.__setattr__(self, "costs", _freeze_json(tuple(self.costs)))
         object.__setattr__(self, "responder_options", _freeze_json(tuple(self.responder_options)))
         object.__setattr__(self, "possible_feedback", _freeze_json(tuple(self.possible_feedback)))
@@ -143,6 +147,7 @@ class OpportunityRecord:
             "verdicts": list(self.verdicts), "quantifier": self.quantifier, "completion": self.completion,
             "conditions": [c.to_dict() for c in self.conditions],
             "condition_assignments": thaw_json(self.condition_assignments),
+            "observed_premise_verdict": self.observed_premise_verdict, "rule_impl": self.rule_impl,
             "costs": thaw_json(self.costs),
             "permission_authority": self.permission_authority,
             "responder_options": thaw_json(self.responder_options),

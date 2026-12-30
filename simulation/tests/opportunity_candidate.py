@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from simulation.dependency import Domain, AttributeAddress, RuleDependency, Allo
 from simulation.cognition import CognitionEngine, BeliefClaim
 
 from simulation.opportunity import (
-    ActionRef, Window, AnalysisScope, BudgetLedger, PrefixBudget, OpportunityContext, OpportunityEngine,
+    ActionRef, Window, AnalysisScope, BudgetLedger, PrefixBudget, ProposalBinding, OpportunityContext, OpportunityEngine,
     KnownMethod, build_subject_input, subjective_perspective,
 )
 from simulation.opportunity.compare import (
@@ -397,7 +397,8 @@ def run_a_candidate(*, cfg: AConfig | None = None, prefix_budget=None, ledger: B
         rule_versions=(("a-reach-rule", 1),), repertoire_version="A-1", allowed_external=("letter-arrival",),
         concerns=("reached_goal", "resources"), combination_budget=scope_budget,
         prefix_budget=prefix_budget)
-    engine = OpportunityEngine(scope=scope, ctx=ctx, event_rules=(AReachRule(),), ledger=ledger)
+    engine = OpportunityEngine(scope=scope, ctx=ctx, event_rules=(AReachRule(),), ledger=ledger,
+                               binding=ProposalBinding(non_identity_proposal_fields=("exog",)))
     use_ledger = ledger if ledger is not None else engine.ledger
     reach_dep = RuleDependency.from_event_rule(AReachRule(), complete=True, extra_addresses=(SHORT_AXIS_ADDR,))
     pr06_records = []
@@ -595,6 +596,8 @@ def run_a_lazy_decision_prefixes(*, cfg: AConfig | None = None, ledger: BudgetLe
     - `meta_by_id`：每个 `cond_id` 对应的 `(branch_ctx, pr06_condition_record)`，供 `ctx.matches` 核对。
     """
     cfg = cfg if cfg is not None else AConfig()
+    if erase_apply_option:
+        cfg = replace(cfg, delete_t1_apply=True)
     rt = create_runtime(_minimal_message_world())
     rt.advance_clock(5)
 
@@ -631,7 +634,8 @@ def run_a_lazy_decision_prefixes(*, cfg: AConfig | None = None, ledger: BudgetLe
             declared_actions=(rule.event_type,), horizon=5, observation_channels=("letter-reply",),
             rule_versions=((rule.rule_id, rule.version),), repertoire_version="A-lazy-cond-1",
             allowed_external=(), concerns=("tryable_actions",), combination_budget=None)
-        eng = OpportunityEngine(scope=scope, ctx=bctx, event_rules=(rule,))
+        eng = OpportunityEngine(scope=scope, ctx=bctx, event_rules=(rule,),
+                                binding=ProposalBinding(non_identity_proposal_fields=("exog",)))
         action = ActionRef("officer", rule.event_type, (), "current", win)
         proposal = EventProposal(event_id=f"cond-b{b_idx}", event_type=rule.event_type, actor="officer",
                                  participants=(), objects=("exog",), at=5, location=None, origin="decider")
@@ -642,9 +646,6 @@ def run_a_lazy_decision_prefixes(*, cfg: AConfig | None = None, ledger: BudgetLe
         tot_reads_metric += int(m.get("variable_reads", 0))
 
         tryable, order_eff, _ = _a_offers_for(t, cfg)
-        if erase_apply_option and t == 1:
-            tryable = [x for x in tryable if x != "apply"]
-            order_eff = [x for x in order_eff if x != "apply"]
 
         records_here = list(qrec._pr06_query.records) if qrec._pr06_query is not None else []
         if not records_here:
@@ -1021,3 +1022,74 @@ def build_a_target_cost_rows():
 
 def independent_ok_dict(plain_assignment, target):
     return plain_assignment.get(SHORT_AXIS_ADDR.key()) == target and target != "none"
+
+
+def project_reachable_a_lazy_decisions(cond_records, meta_by_id, worlds=None):
+    """分别计算条件赋值覆盖、从根沿 `successors` 的图可达性，并只投影图可达子集的世界×前缀记录。"""
+    by_id = {r["cond_id"]: r for r in cond_records}
+    queue = [r["cond_id"] for r in cond_records if tuple(r["prefix"]) == ()]
+    seen = set(queue)
+    while queue:
+        cid = queue.pop(0)
+        for sid in by_id[cid]["successors"]:
+            if sid in by_id and sid not in seen:
+                seen.add(sid)
+                queue.append(sid)
+    reachable = [r for r in cond_records if r["cond_id"] in seen]
+    worlds = list(worlds) if worlds is not None else cand_a_worlds()
+
+    full_assignments = [AScenarioAdapter._pr06_assignment(w) for w in worlds]
+    illegal = [
+        {SHORT_AXIS_ADDR: "nowhere-village", COPY_ADDR: True, APPR_ADDR: True, ARR_ADDR: 2},
+        {SHORT_AXIS_ADDR: "qinghe", COPY_ADDR: "not-bool", APPR_ADDR: True, ARR_ADDR: 2},
+    ]
+
+    def _cov_ok(pool):
+        oks = []
+        for p in A_DECISION_PREFIXES:
+            bucket = [r for r in pool if tuple(r["prefix"]) == p]
+            cv = verify_condition_coverage(
+                bucket, full_assignments, incompatible_worlds=illegal,
+                matches_fn=lambda rec, a: meta_by_id[rec["cond_id"]][0].matches(meta_by_id[rec["cond_id"]][1], a),
+                label_of=lambda a, p=p: f"prefix={list(p)} short={a[SHORT_AXIS_ADDR]}")
+            oks.append(cv.ok)
+        return all(oks)
+
+    all_cov = _cov_ok(cond_records)
+    reach_cov = _cov_ok(reachable)
+    decision_prefix_set = set(A_DECISION_PREFIXES)
+    projected = []
+    unique_ok = True
+    for w in worlds:
+        a = AScenarioAdapter._pr06_assignment(w)
+        for p in A_DECISION_PREFIXES:
+            hits = [r for r in reachable
+                    if tuple(r["prefix"]) == p and meta_by_id[r["cond_id"]][0].matches(meta_by_id[r["cond_id"]][1], a)]
+            if len(hits) > 1:
+                unique_ok = False
+            for cr in hits[:1]:
+                succs = []
+                for sid in cr["successors"]:
+                    if sid in seen and sid in by_id:
+                        child = by_id[sid]
+                        if tuple(child["prefix"]) in decision_prefix_set and meta_by_id[sid][0].matches(meta_by_id[sid][1], a):
+                            succs.append(list(child["prefix"]))
+                projected.append({
+                    "key": f"{canonical(w)}|{canonical(list(p))}", "world_key": dict(w), "prefix": list(p),
+                    "kind": "decision", "time": cr["time"], "subject": cr["subject"], "actor": cr["actor"],
+                    "controller": cr["controller"], "tryable_actions": list(cr["tryable_actions"]),
+                    "order": list(cr["order"]), "visible_experience": cr["visible_experience"],
+                    "window": dict(cr["window"]), "window_open": cr["window_open"],
+                    "successors": sorted(succs, key=canonical), "conditions": {"world": dict(w)},
+                    "rule_version": "A-lazy-cond-1",
+                })
+    info = {
+        "total_cond_records": len(cond_records),
+        "reachable_cond_count": len(reachable),
+        "unreachable_cond_count": len(cond_records) - len(reachable),
+        "all_records_assignment_cov": all_cov,
+        "reachable_assignment_cov": reach_cov,
+        "reachable_proj_unique": unique_ok,
+        "reachable_world_prefix_pairs": len(projected),
+    }
+    return projected, info

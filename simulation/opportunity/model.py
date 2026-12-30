@@ -101,11 +101,20 @@ class ProposalBinding:
       未列出的参数名按默认约定匹配提案 participants 同角色键、``item``/``object`` 对应 objects 元素、
       或提案 params 同键；三者都不满足时视为身份不自洽。
     - ``rule_id``：可选，声明该绑定只用于指定 rule_id 的规则。
+    - ``identity_params``：显式声明必须出现在 `ActionRef.params` 中的身份参数名（双向核对的一部分）。
+    - ``non_identity_params``：显式声明不参与提案映射的动作参数名（适配器附加标签；不豁免其他参数反向完整性）。
+    - ``non_identity_proposal_fields``：显式声明不构成行动身份的提案字段（参与者角色名或客体 ID，如载体对象 `exog`），
+      免除这些提案字段必须由动作参数提供的反向要求。
+    默认双向完整性要求：提案 `participants` 的每个角色与 `objects` 的每个客体（除上述显式豁免）都必须由 `ActionRef.params`
+    提供且值一致，保证不同接收者/客体的提案不会共用同一个 `action.key()`。
     """
 
     event_type_map: tuple = ()
     param_map: tuple = ()
     rule_id: str | None = None
+    identity_params: tuple = ()
+    non_identity_params: tuple = ()
+    non_identity_proposal_fields: tuple = ()
 
     def __post_init__(self):
         em = dict(self.event_type_map) if isinstance(self.event_type_map, dict) else dict(self.event_type_map)
@@ -123,6 +132,25 @@ class ProposalBinding:
         object.__setattr__(self, "param_map", tuple(sorted(pm, key=lambda x: x[0])))
         if self.rule_id is not None and (not isinstance(self.rule_id, str) or not self.rule_id):
             raise ScopeError("ProposalBinding.rule_id 必须是非空字符串或 None")
+
+        def _names(seq, label):
+            out = tuple(sorted(set(seq)))
+            for n in out:
+                if not isinstance(n, str) or not n:
+                    raise ScopeError(f"{label} 元素必须是非空字符串：{n!r}")
+            return out
+
+        idp = _names(self.identity_params, "identity_params")
+        nidp = _names(self.non_identity_params, "non_identity_params")
+        nidpf = _names(self.non_identity_proposal_fields, "non_identity_proposal_fields")
+        mapped_names = {name for name, _, _ in pm}
+        if set(idp) & set(nidp):
+            raise ScopeError("identity_params 与 non_identity_params 不得重叠")
+        if set(nidp) & mapped_names:
+            raise ScopeError("non_identity_params 中的参数不得同时声明 param_map 映射")
+        object.__setattr__(self, "identity_params", idp)
+        object.__setattr__(self, "non_identity_params", nidp)
+        object.__setattr__(self, "non_identity_proposal_fields", nidpf)
 
     def expected_event_type(self, action_type: str) -> str:
         return dict(self.event_type_map).get(action_type, action_type)

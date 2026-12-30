@@ -13,6 +13,10 @@ class ActionBindingError(OpportunityError):
     """动作标识与实际传入提案/规则/参与者/客体身份不自洽（不耗费事件验证预算）。"""
 
 
+class RuleConflictError(OpportunityError):
+    """同一规则身份（rule_id/version/event_type）被传入不同实现的规则对象，拒绝覆盖权威实现。"""
+
+
 class PerspectiveError(OpportunityError):
     """视角输入或视角规则非法（如把后台视图传给主体侧构造器）。"""
 

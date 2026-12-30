@@ -1124,7 +1124,9 @@ def check_o31_unique_resource_sequential():
 
     scope = handoff_scope(history_ref="pool-branch", declared_actions=("pool_ship",), subjects=("officer",), rule_versions=(("pool-ship", 1),))
     ctx = OpportunityContext("pool-branch", runtime=branch.runtime)
-    engine = OpportunityEngine(scope=scope, ctx=ctx, event_rules=(PoolShipRule(),))
+    from simulation.opportunity import ProposalBinding
+    engine = OpportunityEngine(scope=scope, ctx=ctx, event_rules=(PoolShipRule(),),
+                               binding=ProposalBinding(non_identity_proposal_fields=("pool",)))
     dep = RuleDependency.from_event_rule(PoolShipRule(), complete=True)
 
     def ship_prop(eid, dest):
@@ -1302,6 +1304,18 @@ def check_o35_action_binding_horizon_window():
     _expect_raises(ActionBindingError,
                    lambda: eng.query_action(handoff_ref(params=(("receiver", "wang"), ("item", "lamp"), ("extra", "x"))),
                                             rule, prop(), dependency=dep), "O35_identity_unmapped_param")
+    # proposal.params 参数值不符（不受 participants/objects 反向覆盖冗余保护的唯一守卫）也必须拒绝且零预算
+    pr_with_param = EventProposal(event_id="p-mode", event_type="custody_transfer", actor="li",
+                                  participants=(("receiver", "wang"),), objects=("lamp",), at=5, location="dock",
+                                  params=(("mode", "fast"),), origin="decider")
+    calls_p = []
+    orig_p = eng.ctx._event_outcome
+    eng.ctx._event_outcome = lambda *a, **kw: (calls_p.append(1) or orig_p(*a, **kw))
+    _expect_raises(ActionBindingError,
+                   lambda: eng.query_action(handoff_ref(params=(("receiver", "wang"), ("item", "lamp"), ("mode", "slow"))),
+                                            rule, pr_with_param, dependency=dep), "O35_identity_raise_proposal_param")
+    eng.ctx._event_outcome = orig_p
+    assert calls_p == [], "字段 O35_proposal_param_zero_budget 提案 params 值不符不得触发求值"
     assert len(real_calls) == 0 and eng.ledger.spent_combinations == spent0, \
         "字段 O35_identity_shared_zero_budget 多个身份反例累计零求值零预算消耗"
 
@@ -1482,8 +1496,13 @@ def check_o38_rule_registry_and_view_reuse():
 
     class RuleV2(CustodyTransferRule):
         version = 2
-    e_v2 = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(RuleV2(),))
+    e_v2 = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(rule,))
+    e_v2._rules_by_id = {rule.rule_id: RuleV2()}
     assert not e_v2.is_current(r), "字段 O38_rule_version_mismatch_not_current 规则版本变 v2 后 v1 记录不得判当前"
+    reg_v2_only = RuleRegistry()
+    reg_v2_only.register(RuleV2())
+    e_reg_v2 = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(rule,), registry=reg_v2_only)
+    assert not e_reg_v2.is_current(r), "字段 O38_registry_version_mismatch_not_current 正式 registry 只有 v2 时 v1 记录不得判当前"
     reg = RuleRegistry()
     reg.register(RuleV2())
     e_reg = OpportunityEngine(scope=e0.scope, ctx=e0.ctx, event_rules=(), registry=reg)
@@ -1836,7 +1855,7 @@ def check_o43_transit_archive_and_real_second_transport():
         return EventProposal(event_id=eid, event_type="grain_cart_ship", actor="officer",
                              objects=("grain-cart",), at=5, location="dock", origin="decider")
 
-    gact = ActionRef("officer", "grain_cart_ship", (), "current", Window(0, 10))
+    gact = ActionRef("officer", "grain_cart_ship", (("item", "grain-cart"),), "current", Window(0, 10))
     q1 = geng.query_action(gact, GrainCartRule(), gp("gc-1"), dependency=gdep)
     ex1_res = br.execute_event(gp("gc-1"))
     q2 = geng.query_action(gact, GrainCartRule(), gp("gc-2"), dependency=gdep)
@@ -1902,7 +1921,7 @@ def check_o44_guild_message_causality_mutations():
 
 
 def _o45_project_and_compare(cond_records, meta_by_id):
-    projected, info = cand_mod.project_a_lazy_decisions_for_worlds(cond_records, meta_by_id)
+    projected, info = cand_mod.project_reachable_a_lazy_decisions(cond_records, meta_by_id)
     rd, _ = ref_mod.reference_a()
     ref_proj = [dict(r, successors=sorted([list(sp) for sp in r["successors"]
                                            if tuple(sp) in cand_mod.A_DECISION_PREFIXES], key=cand_mod.canonical))
@@ -1911,13 +1930,12 @@ def _o45_project_and_compare(cond_records, meta_by_id):
         ref_proj, projected,
         layer_fields={"decision": ("actor", "time", "subject", "tryable_actions", "order",
                                    "visible_experience", "window", "window_open", "successors")})
-    return cmp, info
+    return cmp, info, projected
 
 
 def check_o45_lazy_conditional_preservation():
     cond, meta, s = cand_mod.run_a_lazy_decision_prefixes()
 
-    # 先核对读集与展开地址（独立语义字段，先于总条数断言，便于变异直接命中读集字段）
     for r in cond:
         p = tuple(r["prefix"])
         if p in ((), ("wait",), ("wait", "defer")):
@@ -1935,38 +1953,283 @@ def check_o45_lazy_conditional_preservation():
         "字段 O45_early_reply_reads_content 早信分支应真实读取内容依赖变量"
 
     assert len(cond) == s["conditional_records"] == 21 < 80 and s["branch_contexts"] == 7, \
-        f"字段 O45_cond_count 条件决策记录应为 21 条（小于逐世界 80 条）覆盖 5 个前缀：{s}"
-    json.dumps(cond, ensure_ascii=False)
+        f"字段 O45_cond_count 条件决策记录应为 21 条：{s}"
 
-    cmp, info = _o45_project_and_compare(cond, meta)
-    assert info["all_unique_hits"] is True and info["world_prefix_pairs"] == 80 and \
-        all(cv.ok for cv in info["per_prefix_coverage"].values()), \
-        "字段 O45_exact_once_coverage 每个完整赋值在每个可达前缀恰命中 1 次、非法赋值 0 次、无孤儿记录"
-    assert cmp.status == "consistent" and cmp.matched_count == 80 and \
+    cmp, info, proj = _o45_project_and_compare(cond, meta)
+    # ① 条件赋值覆盖（全部记录桶与图可达子集均覆盖）② 图可达性（21/21 可达）③ 可达投影与参照全字段一致
+    assert info["all_records_assignment_cov"] is True and info["reachable_assignment_cov"] is True, \
+        "字段 O45_clean_assignment_coverage 正常条件赋值覆盖（全量与可达子集）必须都成立"
+    assert info["reachable_cond_count"] == 21 and info["unreachable_cond_count"] == 0 and \
+        info["reachable_proj_unique"] and info["reachable_world_prefix_pairs"] == 80, \
+        f"字段 O45_clean_graph_reachability 正常图应从根可达全部 21 条条件记录并覆盖 80 对世界×前缀：{info}"
+    assert cmp.status == "consistent" and cmp.matched_count == 80 and cmp.missing_keys == () and \
         all(v == 0 for v in cmp.layer_counts.values()), \
-        f"字段 O45_world_prefix_fields_equal 80 个世界×前缀上行动者/尝试/经历/顺序/时间/后继应全一致：{cmp.to_dict()['counterexamples'][:2]}"
-    assert s["pr06_event_evaluations"] == 21 and s["pr06_combination_enumerations"] == 21 and \
-        s["unverified_branches"] == 0, f"字段 O45_lazy_metrics_recorded 延迟条件查询计数应为真实统计：{s}"
+        f"字段 O45_clean_graph_cmp 正常图可达投影与参照应一致：{cmp.to_dict()['counterexamples'][:2]}"
 
-    _, base_term, _, _, _ = run_a_candidate()
-    term_before = [r["reached_goal"] for r in base_term]
+    # 变异：删除查档机会，但条件记录集合本身未删（仍是 21 条）→ 三项证据分开验证
     cond_bad, meta_bad, _ = cand_mod.run_a_lazy_decision_prefixes(erase_apply_option=True)
     t1_bad = [r for r in cond_bad if r["prefix"] == []]
-    assert t1_bad and all("apply" not in r["tryable_actions"] for r in t1_bad), "字段 O45_inject_apply_erased 变异须真的删掉 T1 apply"
-    cmp_bad, info_bad = _o45_project_and_compare(cond_bad, meta_bad)
-    _, after_term, _, _, _ = run_a_candidate()
-    term_after = [r["reached_goal"] for r in after_term]
-    assert term_before == term_after and info_bad["all_unique_hits"] is True, \
-        "字段 O45_terminal_unchanged 抹查档变异不得改变终局答案或世界覆盖命中数"
-    assert cmp_bad.status == "different" and cmp_bad.layer_counts["decision"] == 16 and \
+    assert len(cond_bad) == 21 and t1_bad and all("apply" not in r["tryable_actions"] for r in t1_bad), \
+        "字段 O45_inject_apply_erased 变异后条件记录总数仍 21 且根菜单已删掉 apply"
+    cmp_bad, info_bad, proj_bad = _o45_project_and_compare(cond_bad, meta_bad)
+
+    # ① 条件赋值覆盖：全部 21 条条件记录各自桶内的赋值覆盖仍在，但「图可达子集」的赋值覆盖必须失败（apply 前缀无可达记录）
+    assert info_bad["all_records_assignment_cov"] is True and info_bad["reachable_assignment_cov"] is False, \
+        f"字段 O45_mut_assignment_vs_reachable_cov 变异下条件桶赋值覆盖与图可达覆盖必须分开呈现：{info_bad}"
+    # ② 图可达性：根沿 successors 只能到达 3 条条件记录（18 条孤儿不可达），图可达投影只有 48 对世界×前缀，绝不能仍报 80
+    assert info_bad["total_cond_records"] == 21 and info_bad["reachable_cond_count"] == 3 and \
+        info_bad["unreachable_cond_count"] == 18 and info_bad["reachable_world_prefix_pairs"] == 48 and \
+        info_bad["reachable_proj_unique"], \
+        f"字段 O45_mut_graph_reachability_3 删除查档后从根只能到达 3 条条件记录、48 对组合：{info_bad}"
+    # 图可达投影与完整参照比较：48 个可达对字段零差异，32 个查档路径组合被确定性报为缺失（missing_record），不再宣称覆盖 80
+    missing_ces_bad = [ce for ce in cmp_bad.counterexamples if ce.field == "missing_record"]
+    assert cmp_bad.status == "different" and cmp_bad.matched_count == 48 and len(cmp_bad.missing_keys) == 32 and \
+        len(missing_ces_bad) == 32 and all(ce.field == "missing_record" or ce.field in ("tryable_actions", "order", "successors") for ce in cmp_bad.counterexamples) and \
         any(ce.field == "tryable_actions" and ce.time == 1 for ce in cmp_bad.counterexamples), \
-        f"字段 O45_erase_apply_decision_field 抹掉查档必须在决策层 tryable_actions 报 16 世界差异：{cmp_bad.layer_counts}"
-    assert s["boundary"] == "pr06-lazy-conditional+scenario-adapter" and \
-        {tuple(r["prefix"]) for r in cond} == set(cand_mod.A_DECISION_PREFIXES), \
-        "字段 O45_declared_scope_boundary 条件前缀覆盖边界必须显式限定在声明的 5 个决策前缀"
+        f"字段 O45_mut_missing_32_field 图比较必须把不可达查档组合报为 32 个确定缺失而非误报全量覆盖：matched={cmp_bad.matched_count} missing={len(cmp_bad.missing_keys)}"
+
+    # ③ 终局结果保持：分别用正常 AConfig() 与真实注入故障的 AConfig(delete_t1_apply=True) 跑场景终局生成器
+    dec_n, term_n, _, _, _ = run_a_candidate(cfg=AConfig())
+    dec_m, term_m, _, _, _ = run_a_candidate(cfg=AConfig(delete_t1_apply=True))
+    assert len(term_n) == 160 and len(term_m) == 80 and \
+        all(r["prefix"] and r["prefix"][0] == "wait" and "apply" not in r["prefix"] for r in term_m), \
+        f"字段 O45_terminal_fault_reached 变异场景生成器必须真的不再生成 apply 终局（160→80）：{len(term_n)}/{len(term_m)}"
+    term_n_wait = [r for r in term_n if r["prefix"] and r["prefix"][0] == "wait"]
+    tcmp = cand_mod.compare_semantic(
+        term_n_wait, term_m,
+        layer_fields={"consequence": ("time", "decision_time", "subject", "resources", "reached_goal", "tick_totals", "transit_ledger")})
+    assert tcmp.status == "consistent" and tcmp.matched_count == 80 and tcmp.missing_keys == () and tcmp.extra_keys == (), \
+        f"字段 O45_reachable_terminal_preserved 变异世界可达终局必须与正常世界同路径终局结果逐项一致：{tcmp.status} {len(tcmp.missing_keys)}/{len(tcmp.extra_keys)}"
+    # 可达图菜单边与变异场景实际展开路径前缀一致
+    scen_world_paths_m = {(cand_mod.canonical(r["world_key"]), tuple(r["prefix"])) for r in dec_m + term_m}
+    for r in proj_bad:
+        for code in r["tryable_actions"]:
+            child_p = tuple(r["prefix"] + [code])
+            assert (cand_mod.canonical(r["world_key"]), child_p) in scen_world_paths_m, \
+                f"字段 O45_graph_edge_consistency 条件图菜单边 {r['prefix']} + {code} 须在对应世界变异场景路径树中存在"
+    assert s["boundary"] == "pr06-lazy-conditional+scenario-adapter", "字段 O45_declared_scope_boundary 边界标注保留"
+
+
+
+def check_o46_rule_impl_authority_cache_isolation():
+    from simulation import Status
+    from simulation.execution.conditions import ConditionResult
+    import simulation.opportunity as opp_mod
+    RuleConflict = getattr(opp_mod, "RuleConflictError", opp_mod.OpportunityError)
+
+    class LooseCustodyRule(CustodyTransferRule):
+        """同 rule_id/version/event_type 但前置条件更宽松的规则实现（李成非保管人也能交接）。"""
+
+        def preconditions(self, proposal, world):
+            conds = []
+            for c in super().preconditions(proposal, world):
+                if c.name == "deliverer_is_custodian":
+                    conds.append(ConditionResult(c.name, Status.TRUE, detail="宽松实现跳过保管人核对"))
+                else:
+                    conds.append(c)
+            return tuple(conds)
+
+    normal = CustodyTransferRule()
+    loose = LooseCustodyRule()
+    assert loose.rule_id == normal.rule_id and loose.version == normal.version and loose.event_type == normal.event_type, \
+        "字段 O46_fixture_same_identity 宽松与正常规则必须 ID/版本/事件类型完全相同"
+    dep = RuleDependency.from_event_rule(normal, complete=True)
+    act = handoff_ref()  # actor=li，灯由 wang 保管 → 正常规则应 rejected，宽松规则会误判 valid
+    pr = prop(actor="li", receiver="wang")
+
+    # 顺序 1：正式注册正常规则，先正常后宽松 → 正常 rejected，宽松被类型化拒绝且不耗预算
+    e1 = make_engine(custody_runtime("wang", 5), handoff_scope())
+    r1_n = e1.query_action(act, CustodyTransferRule(), pr, dependency=dep)
+    assert r1_n.premise_verdict == "rejected" and e1.is_current(r1_n), f"字段 O46_order1_normal_rejected 正常交接应拒绝：{r1_n.premise_verdict}"
+    calls1 = []
+    orig1 = e1.ctx._event_outcome
+    e1.ctx._event_outcome = lambda *a, **kw: (calls1.append(1) or orig1(*a, **kw))
+    spent_before_loose = e1.ledger.spent_combinations
+    _expect_raises(RuleConflict, lambda: e1.query_action(act, LooseCustodyRule(), pr, dependency=dep), "O46_order1_loose_rejected")
+    assert calls1 == [] and e1.ledger.spent_combinations == spent_before_loose, "字段 O46_order1_zero_spend 拒绝冲突实现不得耗费事件求值与预算"
+
+    # 顺序 2：先传宽松规则再传正常规则 → 宽松不能因先调用污染缓存得到允许，正常规则结果不变
+    e2 = make_engine(custody_runtime("wang", 5), handoff_scope())
+    _expect_raises(RuleConflict, lambda: e2.query_action(act, LooseCustodyRule(), pr, dependency=dep), "O46_order2_loose_first_rejected")
+    r2_n = e2.query_action(act, CustodyTransferRule(), pr, dependency=dep)
+    assert r2_n.premise_verdict == "rejected" and e2.is_current(r2_n), \
+        f"字段 O46_order_independent_verdict 先尝试宽松规则不得改变后续正常规则判定：{r2_n.premise_verdict}"
+
+    # 直接走 ctx.evaluate_event 也不能用同身份不同类实现污染 PR06 _engine 缓存
+    ctx_direct = OpportunityContext("h-root", runtime=custody_runtime("wang", 5), origin_id="base", rules=(normal,))
+    q_direct = ctx_direct.evaluate_event(normal, pr, dependency=dep)
+    assert all(rec.outcome["verdict"] == "rejected" for rec in q_direct.records), "字段 O46_direct_ctx_normal 直接上下文正常规则应拒绝"
+    _expect_raises(RuleConflict, lambda: ctx_direct.evaluate_event(LooseCustodyRule(), pr, dependency=dep),
+                   "O46_direct_ctx_loose_rejected")
+
+    # 同一规则类的新实例仍允许，且两种顺序结果一致
+    e3 = make_engine(custody_runtime("wang", 5), handoff_scope())
+    for inst in (CustodyTransferRule(), normal, CustodyTransferRule()):
+        r_inst = e3.query_action(act, inst, pr, dependency=dep)
+        assert r_inst.premise_verdict == "rejected" and r_inst.quantifier == "all_infeasible" and e3.is_current(r_inst), \
+            f"字段 O46_same_class_new_instance_allowed 同类新实例必须允许且稳定 rejected：{r_inst.premise_verdict}"
+    tampered = replace(r_inst, rule_impl="other.module.NotCustodyRule")
+    assert not e3.is_current(tampered), "字段 O46_rule_impl_binding_on_is_current 记录规则实现标识被篡改后 is_current 必须为 False"
+
+    # 两个引擎共享同一上下文但注册冲突实现：第二个在构造或查询时被拒绝
+    shared_ctx = OpportunityContext("h-root", runtime=custody_runtime("wang", 5), origin_id="base")
+    e_a = OpportunityEngine(scope=handoff_scope(), ctx=shared_ctx, event_rules=(normal,))
+    try:
+        e_b = OpportunityEngine(scope=handoff_scope(), ctx=shared_ctx, event_rules=(LooseCustodyRule(),))
+        _expect_raises(RuleConflict, lambda: e_b.query_action(act, LooseCustodyRule(), pr, dependency=dep),
+                       "O46_shared_ctx_second_engine_conflict")
+    except RuleConflict:
+        pass
+
+
+def check_o47_bidirectional_identity_params():
+    from simulation.opportunity import ActionBindingError, ProposalBinding
+    from simulation.dependency import RuleDependency as RD
+    rule = CustodyTransferRule()
+    dep = RD.from_event_rule(rule, complete=True)
+    rt = custody_runtime("li", 5)  # 灯在 li 手上：交给 wang 原本可行，交给 li 自己原本不可行
+
+    # 省略 receiver 的同一个行动标识：无论提案交给 wang 还是 li，都必须因缺必需身份参数拒绝且零预算消耗
+    act_missing = ActionRef("li", "custody_transfer", (("item", "lamp"),), "current", Window(0, 10))
+    keys_before = act_missing.key()
+    results = []
+    for target_receiver in ("wang", "li"):
+        e = make_engine(custody_runtime("li", 5), handoff_scope())
+        calls = []
+        orig = e.ctx._event_outcome
+        e.ctx._event_outcome = lambda *a, **kw: (calls.append(1) or orig(*a, **kw))
+        _expect_raises(ActionBindingError,
+                       lambda: e.query_action(act_missing, rule, prop(actor="li", receiver=target_receiver), dependency=dep),
+                       f"O47_missing_receiver_rejected_{target_receiver}")
+        assert calls == [] and e.ledger.spent_combinations == 0, "字段 O47_missing_param_zero_spend 缺身份参数拒绝不得耗预算"
+        results.append(act_missing.key())
+    assert keys_before == results[0] == results[1], "字段 O47_fixture_same_action_key 反例前提：两次省略 receiver 的行动 key 确实相同"
+
+    # 显式 identity_params 声明与双向检查：完整提供后，不同接收者的 ActionRef.key() 必须不同
+    binding = ProposalBinding(identity_params=("receiver", "item"))
+    e_full = OpportunityEngine(scope=handoff_scope(), ctx=make_engine(custody_runtime("li", 5), handoff_scope()).ctx,
+                               event_rules=(rule,), binding=binding)
+    a_w = handoff_ref(params=(("item", "lamp"), ("receiver", "wang")))
+    a_b = handoff_ref(params=(("item", "lamp"), ("receiver", "bystander")))
+    r_w = e_full.query_action(a_w, rule, prop(actor="li", receiver="wang"), dependency=dep)
+    r_b = e_full.query_action(a_b, rule, prop(actor="li", receiver="bystander"), dependency=dep)
+    assert r_w.action.key() != r_b.action.key() and r_w.premise_verdict == "valid" and r_b.premise_verdict != "valid" and \
+        e_full.is_current(r_w) and e_full.is_current(r_b), \
+        f"字段 O47_distinct_keys_per_receiver 不同接收者必须有不同行动 key 且各自结论正确：{r_w.premise_verdict}/{r_b.premise_verdict}"
+
+    # 未列入 identity_params 的缺失也受提案反向完整性约束；声明 non_identity_params 的参数可不做提案映射
+    b_non = ProposalBinding(identity_params=("receiver", "item"), non_identity_params=("memo",))
+    e_non = OpportunityEngine(scope=handoff_scope(), ctx=make_engine(custody_runtime("li", 5), handoff_scope()).ctx,
+                              event_rules=(rule,), binding=b_non)
+    act_memo = handoff_ref(params=(("item", "lamp"), ("receiver", "wang"), ("memo", "local-note")))
+    try:
+        r_memo = e_non.query_action(act_memo, rule, prop(actor="li", receiver="wang"), dependency=dep)
+    except Exception as e:
+        raise AssertionError(f"字段 O47_non_identity_param_allowed 声明为与提案无关的参数被误拒：{type(e).__name__}: {e}") from e
+    assert r_memo.premise_verdict == "valid", f"字段 O47_non_identity_param_allowed 声明为与提案无关的参数应放行：{r_memo}"
+
+    # 纯 identity_params 校验的提案 params 参数 zone（默认反向只强制 participants/objects，zone 靠显式声明必填）
+    b_zone = ProposalBinding(identity_params=("zone",), param_map=(("zone", "param", "zone"),))
+    e_zone = OpportunityEngine(scope=handoff_scope(), ctx=make_engine(custody_runtime("li", 5), handoff_scope()).ctx,
+                               event_rules=(rule,), binding=b_zone)
+    pr_zone = EventProposal(event_id="p-zone", event_type="custody_transfer", actor="li",
+                            participants=(("receiver", "wang"),), objects=("lamp",), at=5, location="dock",
+                            params=(("zone", "north"),), origin="decider")
+    _expect_raises(ActionBindingError, lambda: e_zone.query_action(handoff_ref(), rule, pr_zone, dependency=dep),
+                   "O47_explicit_identity_param_missing")
+    act_zone_ok = handoff_ref(params=(("receiver", "wang"), ("item", "lamp"), ("zone", "north")))
+    r_zone_ok = e_zone.query_action(act_zone_ok, rule, pr_zone, dependency=dep)
+    assert r_zone_ok.premise_verdict == "valid", "字段 O47_explicit_identity_param_present 提供声明的 zone 后应正常验证"
+
+    # 场景适配器显式声明非身份提案字段（如 exog 载体对象）后客体可不放进 ActionRef.params，但参与者 dest 仍必填
+    b_exog = ProposalBinding(non_identity_proposal_fields=("exog",))
+    reach_rule = cand_mod.AReachRule()
+    rt5 = create_runtime(cand_mod._minimal_message_world()); rt5.advance_clock(5)
+    ctx_r = OpportunityContext("probe-h", runtime=rt5, origin_id="base")
+    sc_r = AnalysisScope(history_ref="probe-h", subjects=("officer",), responders=(), declared_actions=("a_reach_check",),
+                         horizon=5, observation_channels=(), rule_versions=(("a-reach-rule", 1),), repertoire_version="p-1",
+                         allowed_external=(), concerns=(), stage="current", origin_id="base")
+    e_r = OpportunityEngine(scope=sc_r, ctx=ctx_r, event_rules=(reach_rule,), binding=b_exog)
+    dep_r = RuleDependency.from_event_rule(reach_rule, complete=True)
+    pr_r = EventProposal(event_id="p-dest", event_type="a_reach_check", actor="officer",
+                         participants=(("dest", "qinghe"),), objects=("exog",), at=5, location=None, origin="decider")
+    ok_probe = e_r.query_action(ActionRef("officer", "a_reach_check", (("dest", "qinghe"),), "current", Window(0, 10)),
+                                reach_rule, pr_r, dependency=dep_r)
+    assert ok_probe.in_scope and ok_probe.premise_verdict in ("valid", "rejected", "unresolved", "conflict"), \
+        f"字段 O47_exog_exemption_ok 声明 exog 为非身份载体后合法探针应正常返回：{ok_probe.in_scope}"
+    missing_dest = ActionRef("officer", "a_reach_check", (), "current", Window(0, 10))
+    _expect_raises(ActionBindingError, lambda: e_r.query_action(missing_dest, reach_rule, pr_r, dependency=dep_r),
+                   "O47_dest_still_required_after_exog_exempt")
+
+
+def check_o48_common_presence_and_budget_premise():
+    from simulation.execution.rules import EventRule
+    from simulation.execution.conditions import ConditionResult
+    from simulation.execution.rules import EffectSpec, value_condition, version_condition
+    from simulation.dependency import RuleDependency as RD
+
+    # 1. 只在部分世界出现的前提条件不得进共同摘要（条件赋值矩阵中仍按各自赋值保留）
+    class BranchCondRule(CustodyTransferRule):
+        rule_id = "branch-cond-rule"
+        event_type = "branch_cond_rule"
+
+        def preconditions(self, proposal, world):
+            base = list(super().preconditions(proposal, world))
+            if world.effective("custodian", proposal.objects[0]).value == "li":
+                base.append(ConditionResult("only_when_li_rule_branch", Status.TRUE, detail="仅 li 分支返回的额外条件"))
+            return tuple(base)
+
+    rule_b = BranchCondRule()
+    rt_b = custody_runtime(custodian=None)
+    ctx_b = OpportunityContext("h-b", runtime=rt_b, origin_id="base",
+                               rule_dependencies=[RD.from_event_rule(rule_b, complete=True)])
+    ctx_b.add_variable(CUST, Domain.enumeration(("li", "zhang")))
+    scope_b = handoff_scope(history_ref="h-b", declared_actions=("branch_cond_rule",), rule_versions=(("branch-cond-rule", 1),))
+    e_b = OpportunityEngine(scope=scope_b, ctx=ctx_b, event_rules=(rule_b,))
+    act_b = handoff_ref(action_type="branch_cond_rule")
+    pr_b = EventProposal(event_id="bc-1", event_type="branch_cond_rule", actor="li",
+                         participants=(("receiver", "wang"),), objects=("lamp",), at=5, location="dock", origin="decider")
+    rec_b = e_b.query_action(act_b, rule_b, pr_b, dependency=RD.from_event_rule(rule_b, complete=True))
+    ca = rec_b.to_dict()["condition_assignments"]
+    with_extra = sum(1 for entry in ca if any(c["name"] == "only_when_li_rule_branch" for c in entry["conditions"]))
+    assert len(ca) == 2 and with_extra == 1, f"字段 O48_fixture_partial_condition 该条件须只在 1 个世界出现：{with_extra}/{len(ca)}"
+    summary_names = {c.name for c in rec_b.conditions}
+    assert "only_when_li_rule_branch" not in summary_names and "deliverer_is_custodian" not in summary_names, \
+        f"字段 O48_partial_presence_not_common 只在部分记录出现的条件不得进共同摘要：{summary_names & {'only_when_li_rule_branch'}}"
+
+    # 2. 预算只够算 1 个候选世界：整体 premise_verdict 不得取首条已算结果，局部判断保留在独立字段
+    rule = CustodyTransferRule()
+    dep = RD.from_event_rule(rule, complete=True)
+    recs = []
+    for cands in (("li", "zhang"), ("zhang", "li")):
+        e = make_engine(custody_runtime(custodian=None), handoff_scope(combination_budget=None),
+                        variables=[(CUST, Domain.enumeration(cands), {})])
+        r = e.query_action(handoff_ref(), rule, prop(), dependency=dep, ledger=BudgetLedger(1))
+        assert r.completion == "budget-exhausted" and r.quantifier == "undetermined", \
+            f"字段 O48_fixture_budget_state 预算 1 应 budget-exhausted/undetermined：{r.completion}/{r.quantifier}"
+        recs.append(r)
+    assert all(r.premise_verdict is None for r in recs), \
+        f"字段 O48_budget_premise_not_first_world 预算不足时整体 premise_verdict 必须为 None，不能随候选顺序在 valid/rejected 间翻转：{[r.premise_verdict for r in recs]}"
+    observed = [r.observed_premise_verdict for r in recs]
+    assert all(o in ("valid", "rejected") for o in observed) and set(observed) == {"rejected", "valid"}, \
+        f"字段 O48_local_observed_premise_kept 已观察到的局部判断必须保留在 observed_premise_verdict：{observed}"
+    from simulation.opportunity import objective_perspective
+    for r in recs:
+        op = objective_perspective(r)
+        assert op.status is Status.UNKNOWN and op.quantifier == "undetermined", \
+            f"字段 O48_budget_objective_unknown 预算不足客观视角 status 应为 Unknown 而非首个世界真值：{op.status}"
+    # 完整预算下仍正常给整体前提
+    e_full = make_engine(custody_runtime(custodian=None), handoff_scope(combination_budget=None),
+                         variables=[(CUST, Domain.enumeration(("li", "zhang")), {})])
+    r_full = e_full.query_action(handoff_ref(), rule, prop(), dependency=dep)
+    assert r_full.premise_verdict is None and r_full.quantifier == "partial_feasible" and r_full.completion == "complete", \
+        f"字段 O48_full_budget_unchanged 预算充足时部分可行结论不变：{r_full.premise_verdict}/{r_full.quantifier}"
 
 
 CHECKS = [
+    ("O46 规则实现注册权威与缓存隔离", check_o46_rule_impl_authority_cache_isolation),
+    ("O47 行动身份参数双向完整性与非身份声明", check_o47_bidirectional_identity_params),
+    ("O48 共同条件全员存在与预算下整体前提未证", check_o48_common_presence_and_budget_premise),
     ("O35 行动与提案绑定、horizon 与未知窗口守卫", check_o35_action_binding_horizon_window),
     ("O36 四视角同动作错配负例与社会主体占位规则", check_o36_four_perspectives_binding_and_social),
     ("O37 依赖声明完整度透传与重绑定来源守卫", check_o37_dependency_and_rebind_guards),

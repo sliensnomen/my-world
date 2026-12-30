@@ -1,6 +1,6 @@
 """行动机会与有限视野验证（PR07）：通用只读机会查询、四视角隔离与有限前缀比较。"""
 
-from .errors import (ActionBindingError, ComparisonError, OpportunityError, PerspectiveError, ScopeError,
+from .errors import (ActionBindingError, ComparisonError, RuleConflictError, OpportunityError, PerspectiveError, ScopeError,
                      StaleOpportunityError)
 from .model import ActionRef, ProposalBinding, Window
 from .scope import AnalysisScope
@@ -21,7 +21,7 @@ __all__ = [
     "ActionBindingError", "ActionRef", "AnalysisScope", "BudgetLedger", "ComparisonError", "ConditionItem",
     "ConsiderationRecord", "KnownMethod", "OpportunityContext", "OpportunityEngine", "OpportunityError",
     "OpportunityRecord", "PerspectiveBundle", "PerspectiveError", "PerspectiveResult", "PrefixBudget",
-    "ProposalBinding", "ScopeError",
+    "ProposalBinding", "RuleConflictError", "ScopeError",
     "StaleOpportunityError", "SubjectDecisionInput", "SubjectMenuItem", "SubjectiveRule", "Window",
     "build_subject_input", "compare_beliefs_and_behavior", "compare_subject_inputs",
     "considered_perspective", "experience_field_diff", "four_perspectives", "objective_perspective",
