@@ -92,7 +92,7 @@ def visibility_rules_for(mode="participants"):
     raise ValueError(f"未知可见性模式 {mode!r}")
 
 
-def make_lamp_world(*, c_place="office", visibility_mode="participants", history_id="hist-lamp"):
+def make_lamp_world(*, c_place="office", visibility_mode="participants", history_id="hist-lamp", extra_items=()):
     """构造独立世界：初始 custodian(lamp)=b，a/b/lamp 在 office，c 在 c_place。初始事实用 0.x 排序号，T1 起算时钟。"""
     tmp = Path(tempfile.mkdtemp(prefix="pr09-world-"))
     _TEMP_DIRS.append(str(tmp))
@@ -108,6 +108,8 @@ def make_lamp_world(*, c_place="office", visibility_mode="participants", history
         "ev-mv-lamp": _ev_card("ev-mv-lamp", "move", 0.1, obj=("lamp",), to=("office",)),
         "ev-init-custody": _ev_card("ev-init-custody", "custody", 0.5, by=("b",), to=("b",), obj=("lamp",)),
     }
+    for extra_item in extra_items:
+        files[extra_item] = _card(extra_item, "item")
     for name, text in files.items():
         (entries / f"{name}.md").write_text(text, encoding="utf-8")
     ws = load_world_state(tmp)
@@ -233,7 +235,7 @@ def effect_bindings():
 
 
 def plan_templates():
-    g_hold_self = Guard("g-holding-self", "belief_is", (("axis", "custodian"), ("subject", "$self"), ("value", "a")))
+    g_hold_self = Guard("g-holding-self", "belief_is", (("axis", "custodian"), ("subject", "lamp"), ("value", "a")))
     g_refused = Guard("g-refused-current-req", "message_match",
                       (("axis", REPLY_AXIS), ("value", REFUSED_VAL), ("subject", "$param:request_code")))
     pt_a = PlanTemplate(
@@ -249,7 +251,7 @@ def plan_templates():
                      Guard("g-wake-refusal", "message_match",
                            (("axis", REPLY_AXIS), ("value", REFUSED_VAL), ("subject", "$param:request_code"))),
                      Guard("g-wake-holding", "belief_is",
-                           (("axis", "custodian"), ("subject", "$self"), ("value", "a"))),
+                           (("axis", "custodian"), ("subject", "lamp"), ("value", "a"))),
                  ), timeout_at=3),
             Node("n_choose_reply", "choose",
                  cases=((g_refused, "n_end_refused"), (g_hold_self, "n_attempt_deliver")),
@@ -258,7 +260,7 @@ def plan_templates():
                  action_type="custody_transfer"),
             Node("n_await_after_attempt", "await", next="n_end_after_attempt",
                  wake_guards=(Guard("g-wake-after-final", "belief_is",
-                                    (("axis", "custodian"), ("subject", "$self"), ("value", "c"))),),
+                                    (("axis", "custodian"), ("subject", "lamp"), ("value", "c"))),),
                  timeout_at=4),
             Node("n_end_after_attempt", "end", end_reason="plan_relay_route_finished"),
             Node("n_end_refused", "end", end_reason="plan_route_counterpart_refused"),

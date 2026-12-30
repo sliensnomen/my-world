@@ -723,6 +723,284 @@ def check_p16_choose_step_pure_signature_and_ast_boundary():
     _expect_exc(PlanningInputError, lambda: _choose(object()), "P16_reject_non_subject_input")
 
 
+_ORACLE_PATH = Path(__file__).resolve().parent / "pr09_acceptance.json"
+_ORACLE_CACHE = None
+
+
+def _oracle_expected(case_id: str) -> dict:
+    import hashlib
+    global _ORACLE_CACHE
+    raw = _ORACLE_PATH.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "8cea5cc1affb57344cfacd4a8a5a62fb6c06150c1ee6038d248426ee5dce081e", \
+        "字段 oracle_immutable 验收 JSON 文件字节被修改"
+    if _ORACLE_CACHE is None:
+        doc = json.loads(raw.decode("utf-8"))
+        assert doc["schema"] == "PR09-custody-oracle-v1"
+        _ORACLE_CACHE = {c["id"]: c["expected"] for c in doc["cases"]}
+    return _ORACLE_CACHE[case_id]
+
+
+def _assert_oracle(case_id: str, oracle: dict, label_prefix: str = "oracle"):
+    exp = _oracle_expected(case_id)
+    assert set(oracle.keys()) == set(exp.keys()), f"字段 {label_prefix}_keys {case_id} 结果键集合不符：{sorted(oracle)}"
+    for k in exp:
+        assert oracle[k] == exp[k], f"字段 {label_prefix}_{k} {case_id}.{k} 期望 {exp[k]} 实际 {oracle[k]}"
+
+
+def check_p17_acceptance_a01_to_a04():
+    import planning_scenarios as sc
+    r01 = sc.run_a_case("A01")
+    _assert_oracle("A01", r01.oracle, "A01")
+    assert r01.notes["b_t2"]["b_msgs_count"] == 1, "字段 receiver_before_delivery 乙实际投递后应收到 1 条请求"
+
+    r02 = sc.run_a_case("A02")
+    _assert_oracle("A02", r02.oracle, "A02")
+    ref_rcpts = [x for x in r02.session.plan_book.receipts if x.effect_kind == "message" and x.action["action_type"] == "decline_transfer"]
+    assert len(ref_rcpts) == 1 and ref_rcpts[0].action["actor"] == "b" and ref_rcpts[0].request_digest, \
+        "字段 actor_decision_ref 拒信必须由乙自己的会话决定回执产生"
+    assert r02.oracle["messages"] == ["request", "refusal"], "字段 refusal_preserved 拒信历史须保留"
+
+    r03 = sc.run_a_case("A03")
+    _assert_oracle("A03", r03.oracle, "A03")
+    assert r03.notes["a_t3"]["selection_type"] != "attempt" and r03.notes["a_t3"]["end_reason"] is not None
+    assert "refus" not in (r03.notes["a_t3"]["end_reason"] or "").lower(), "字段 timeout_reason 沉默超时不准命名成拒信"
+
+    r04 = sc.run_a_case("A04")
+    _assert_oracle("A04", r04.oracle, "A04")
+    assert r04.notes["b_t2"]["b_msgs_count"] == 0, "字段 receiver_before_delivery A04 在 T2 时请求尚未送达乙"
+    assert r04.notes["b_t2"]["has_ticket"] is False
+
+
+def check_p18_acceptance_a05_to_a08_and_hidden_fields():
+    import planning_scenarios as sc
+    r05 = sc.run_a_case("A05")
+    _assert_oracle("A05", r05.oracle, "A05")
+    assert r05.oracle["attempts"][0] == "B>A:Committed" and r05.oracle["final_custodian"] == "A", \
+        "字段 committed_prefix 第一次交接成功不得被第二次失败撤销"
+    assert r05.oracle["final_custodian"] == "A" and r05.oracle["commits"] == ["B>A"], \
+        "字段 final_custodian A05 最终保管人须为 A"
+    # M16：计划路线终结或待反馈不等于 PR08 目标完成
+    for ge in r05.notes["a_goal_t4"]:
+        assert not (ge["subjective_satisfied"] == "True" and ge["state"] == "closed"), \
+            f"字段 goal_evidence_source 计划终止/被拒不得把目标标完成：{ge}"
+
+    r06 = sc.run_a_case("A06")
+    _assert_oracle("A06", r06.oracle, "A06")
+    assert r06.notes["a_t3_custodian_a_status"] != "True" and r06.notes["a_t3"]["selection_type"] != "attempt", \
+        "字段 subject_input_equal A06 甲未获知第一次交接时不得凭后台结果尝试"
+
+    r07 = sc.run_a_case("A07")
+    _assert_oracle("A07", r07.oracle, "A07")
+    assert r07.notes["a07_a_custodian_belief_t2"] == "True", "A07 前置：甲收到误导收据后确以为已持灯"
+    assert r07.notes["a_t3"]["selection_type"] == "attempt" and r07.oracle["attempts"] == ["A>C:Rejected"], \
+        "字段 chosen_action_equal A07 错误信念须导致真实的 A>C 被拒尝试"
+
+    r08 = sc.run_a_case("A08")
+    from simulation import Status as _St
+    va_after = r08.branch.cognition.view_for("a")
+    assert va_after.belief_status("custodian", "lamp", "a") is _St.BOTH, "字段 guard_status A08 先确认本人确有 Both"
+    assert r08.notes["a_t3_custodian_a_status"] == "Both" and r08.notes["a_t3"]["guard_status"] == "Both", \
+        "字段 guard_status 选路必须看到 Both"
+    _assert_oracle("A08", r08.oracle, "A08")
+    assert r08.notes["a_t3"]["selection_type"] == "conflict" and "refus" not in (r08.notes["a_t3"]["wait_reason"] or "").lower(), \
+        "字段 timeout_reason Both 不得当成拒信或超时拒绝"
+
+
+def check_p19_acceptance_a09_to_a12_and_fault_counts():
+    import planning_scenarios as sc
+    r09 = sc.run_a_case("A09")
+    _assert_oracle("A09", r09.oracle, "A09")
+    assert len(r09.notes["a09_replays"]) == 2 and all(x["replayed"] and not x["executed"] for x in r09.notes["a09_replays"])
+    assert r09.notes["a09_msgs_after_replays"] == 1, "字段 external_effect_count 原票重交不得多发消息"
+
+    r10 = sc.run_a_case("A10")
+    _assert_oracle("A10", r10.oracle, "A10")
+    f10 = r10.notes["a10_fault"]
+    assert f10["world_custodian_now"] == "a" and f10["a_belief_custodian_a_before_sync"] != "True", \
+        "A10 前置：世界已提交第一次交接但甲尚未同步观察"
+    assert r10.notes["a10_reconcile_2"]["reconciled"] == 0 and r10.notes["a10_reconcile_2"]["changed"] is False, \
+        "字段 pending_reconciliation 无待核对时 reconcile 必须幂等"
+    assert r10.oracle["attempts"].count("B>A:Committed") == 1
+
+    r11 = sc.run_a_case("A11")
+    _assert_oracle("A11", r11.oracle, "A11")
+    f11 = r11.notes["a11_fault"]
+    assert f11["envelope_count_after_fault"] == 1 and f11["pending_delivery"] == 1 and f11["receipts_after_fault"] == 0
+    assert r11.notes["a11_envelopes_after_recovery"] == 1, "字段 external_effect_count A11 恢复后消息信封总数必须仍为 1"
+    assert r11.notes["a11_reconcile_2"]["reconciled"] == 0
+
+    r12 = sc.run_a_case("A12")
+    _assert_oracle("A12", r12.oracle, "A12")
+    z = r12.notes["a12_zero_budget"]
+    assert z["outcome"] == "step_budget_zero" and z["executed"] is False and z["exec_delta"] == 0 and not z["receipt_added"], \
+        "字段 step_budget_zero 零步骤预算不执行不写回执"
+    assert z["attempts_after_zero"] == ["B>A:Committed"], "字段 step_budget_zero 零预算不消耗第二次机会"
+
+
+def check_p20_reconcile_locks_and_stale_tickets():
+    from simulation.cognition import BeliefClaim
+    # 1) execute_event 内部已提交但向调用方抛错（返回前异常注入）+ 待核对期间写锁
+    mgr, br, _ = fx.make_lamp_world()
+    sess = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config("cooperate"))
+    sess.review("a")
+    sess.commit_step(sess.preview_step("a").ticket)
+    br.advance_clock(2)
+    br.deliver_due()
+    sess.review("b")
+    sp_b = sess.preview_step("b")
+    assert sp_b.ticket is not None
+    orig_exec = br.execute_event
+
+    def exec_then_raise(proposal, **kw):
+        out = orig_exec(proposal, **kw)
+        br.execute_event = orig_exec
+        raise RuntimeError("injected-after-world-commit-before-return")
+    br.execute_event = exec_then_raise
+    try:
+        sess.commit_step(sp_b.ticket)
+    except __import__("simulation.planning", fromlist=["PendingReconciliationError"]).PendingReconciliationError:
+        pass
+    else:
+        raise AssertionError("注入 execute_event 后异常应抛 PendingReconciliationError")
+    finally:
+        br.execute_event = orig_exec
+
+    exec_count_after_fault = br.runtime.execution_count()
+    assert exec_count_after_fault == 1 and sess.has_pending_reconciliation
+    from simulation.planning import PendingReconciliationError
+    _expect_exc(PendingReconciliationError, lambda: sess.commit_step(sp_b.ticket), "pending_reconciliation_same_ticket")
+    # 已提交命令的同票重交在待核对锁下也须先对账（不绕过写锁）
+    _expect_exc(PendingReconciliationError, lambda: sess.commit_step(sp_b.ticket), "pending_reconciliation_blocks_new_write")
+
+    r1 = sess.reconcile()
+    assert r1["reconciled"] == 1 and r1["pending"] == 0 and r1["changed"] is True
+    assert br.runtime.execution_count() == exec_count_after_fault, "字段 external_effect_count 已写世界的核对恢复不得再执行一次事件"
+    assert br.cognition.view_for("a").belief_status("custodian", "lamp", "a") is Status.TRUE
+    bv1 = sess.plan_book.book_version
+    r2 = sess.reconcile()
+    assert r2["reconciled"] == 0 and r2["changed"] is False and sess.plan_book.book_version == bv1
+
+    # 2) 未作用且前缀改变 -> 保留待核对不换 ID 重试
+    mgr2, br2, _ = fx.make_lamp_world()
+    sess2 = PlanSession.start(mgr2, str(br2.history_id), config=fx.build_session_config("cooperate"))
+    sess2.review("a")
+    sess2.commit_step(sess2.preview_step("a").ticket)
+    br2.advance_clock(2)
+    br2.deliver_due()
+    sess2.review("b")
+    sp_b2 = sess2.preview_step("b")
+
+    def exec_raise_before(proposal, **kw):
+        raise RuntimeError("injected-before-world-write")
+    br2.execute_event = exec_raise_before
+    try:
+        sess2.commit_step(sp_b2.ticket)
+    except PendingReconciliationError:
+        pass
+    else:
+        raise AssertionError("execute_event 前异常应抛 PendingReconciliationError")
+    finally:
+        br2.execute_event = orig_exec
+    assert br2.runtime.execution_count() == 0 and sess2.has_pending_reconciliation
+    br2.advance_clock(3)  # 外部时钟在前缀未确认时前进
+    _expect_exc(PendingReconciliationError, lambda: sess2.reconcile(), "pending_reconciliation_prefix_changed")
+    assert br2.runtime.execution_count() == 0 and sess2.has_pending_reconciliation, \
+        "字段 external_effect_count 无法判明时不得换 ID 或重发作用"
+
+    # 3) 同号异内容、篡改摘要与旧视图票据拒绝
+    mgr3, br3, _ = fx.make_lamp_world()
+    sess3 = PlanSession.start(mgr3, str(br3.history_id), config=fx.build_session_config("cooperate"))
+    sess3.review("a")
+    sp_t1 = sess3.preview_step("a")
+    t3 = sp_t1.ticket
+    bad_diff = replace(t3, effect_digest="f" * 64, ticket_digest="", ticket_id="")
+    sess3.commit_step(t3)
+    _expect_exc(PlanningInputError, lambda: sess3.commit_step(bad_diff), "command_same_id_diff_content")
+    assert len(br3.cognition.messages()) == 1
+
+    mgr4, br4, _ = fx.make_lamp_world()
+    sess4 = PlanSession.start(mgr4, str(br4.history_id), config=fx.build_session_config("cooperate"))
+    sess4.review("a")
+    old_t = sess4.preview_step("a").ticket
+    fx.deliver_external_message(br4, sender="b", receiver="a",
+                                claims=(BeliefClaim("noise", "obj", "x", fact_time=1),),
+                                deliver_at=1, update_mode="accept", tag="stale-view")
+    br4.deliver_due()
+    msgs_before_stale_commit = len(br4.cognition.messages())
+    try:
+        sess4.commit_step(old_t)
+    except PlanningStaleError as e:
+        assert "stale_ticket" in str(e)
+    else:
+        raise AssertionError("字段 stale_ticket 视图已变旧票必须按过期拒绝")
+    assert len(br4.cognition.messages()) == msgs_before_stale_commit, "字段 stale_ticket 被拒旧票不得产生任何新消息"
+
+
+def check_p21_caller_boundaries_and_external_id_collision():
+    from simulation.cognition import BeliefClaim
+    # 外部占用同 event_id：首次提交拒绝，不覆盖外部已提交事件
+    mgr, br, _ = fx.make_lamp_world()
+    sess = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config("cooperate"))
+    sess.review("a")
+    sess.commit_step(sess.preview_step("a").ticket)
+    br.advance_clock(2)
+    br.deliver_due()
+    sess.review("b")
+    sp_b = sess.preview_step("b")
+    from simulation.planning.model import digest
+    cmd_id = sp_b.ticket.command_id
+    expected_eid = f"pev-{digest(['pr09-event-id', cmd_id])[:32]}"
+    from simulation.execution import EventProposal
+    foreign = EventProposal(event_id=expected_eid, event_type="custody_transfer", actor="b",
+                            participants=(("receiver", "a"),), objects=("lamp",), at=2, location="office", origin="decider")
+    # 先在本地缓存好原 execute_event，外部手动经 branch.execute_event 占用 ID
+    br.execute_event(foreign, sync_cognition=False)
+    _expect_exc(PlanningError, lambda: sess.commit_step(sp_b.ticket), "external_event_id_occupied_rejected")
+    assert br.runtime.execution_count() == 1, "外部占用事件未被覆盖或重复提交"
+
+    # commit_step 拒绝调用者另传动作/提案/演员
+    mgr2, br2, _ = fx.make_lamp_world()
+    sess2 = PlanSession.start(mgr2, str(br2.history_id), config=fx.build_session_config("cooperate"))
+    sess2.review("a")
+    t2 = sess2.preview_step("a").ticket
+    for bad_kw in ("actor", "receiver", "proposal", "action", "node_id"):
+        _expect_exc(PlanningInputError, lambda kw=bad_kw: sess2.commit_step(t2, **{kw: "x"}), f"commit_no_caller_{bad_kw}")
+
+
+def check_p22_unresolved_result_no_fake_failure_and_goal_source():
+    from dataclasses import replace as dc_replace
+    # 给世界加一件无保管/位置流水的物品 lamp2，乙对它发起交接 -> PR03 因保管人未决真实返回 Unresolved
+    mgr, br, _ = fx.make_lamp_world(extra_items=("lamp2",))
+    cfg0 = fx.build_session_config("cooperate")
+    mi_old = next(m for m in cfg0.methods if m.method_id == "hand_to_A")
+    mi_new = dc_replace(mi_old, params=tuple((k, "lamp2") if k == "item" else (k, v) for k, v in mi_old.params))
+    kms_new = tuple(dc_replace(k, params_template=tuple(
+        (n, kind, ("lamp2",) if n == "item" else vs) for n, kind, vs in k.params_template))
+        if k.label == "hand_to_A" else k for k in cfg0.known_methods)
+    ms_new = tuple(mi_new if m.method_id == "hand_to_A" else m for m in cfg0.methods)
+    import dataclasses
+    cfg_unres = dataclasses.replace(cfg0, methods=ms_new, known_methods=kms_new)
+    sess = PlanSession.start(mgr, str(br.history_id), config=cfg_unres)
+    sess.review("a")
+    sess.commit_step(sess.preview_step("a").ticket)
+    br.advance_clock(2)
+    br.deliver_due()
+    sess.review("b")
+    sp_b = sess.preview_step("b")
+    assert sp_b.ticket is not None, f"Unresolved 用例须有有效 B 写票：{sp_b.step.to_dict()}"
+    out = sess.commit_step(sp_b.ticket)
+    assert out.receipt is not None and out.receipt.result == "Unresolved", f"期望 Unresolved 实际 {out.receipt}"
+    assert br.runtime.execution_count() == 0, "Unresolved 不得写入正式世界事件"
+    assert out.receipt.effect_kind == "event" and out.receipt.message_id is None
+    msg_receipts = [r for r in sess.plan_book.receipts if r.effect_kind == "message"]
+    assert len(msg_receipts) == 1 and msg_receipts[0].action["action_type"] == "request_transfer", \
+        "字段 refusal_preserved 未决结果禁止自动发拒信"
+    inst_b = next(i for i in sess.plan_book.instances if i.owner_id == "b")
+    assert inst_b.node_id == "n_b_attempt_help", "Unresolved 停止有关结算，游标不前进到下一步"
+    sp_again = sess.preview_step("b")
+    assert sp_again.ticket is None and sp_again.step.selection_type != "attempt"
+
+
 CHECKS = [
     ('P01 冻结值对象深冻结与外部引用隔离', check_p01_frozen_value_objects_deep_isolation),
     ('P02 模板编译正例与规模上限显式配置', check_p02_template_compile_positive_and_limits),
@@ -740,6 +1018,12 @@ CHECKS = [
     ('P14 已应用意向硬约束与窗口判据', check_p14_applied_intention_only_deferred_and_window_basis),
     ('P15 沉默乙由 PR08 角色资格真实拦截', check_p15_role_policy_blocks_silent_b_via_real_pr08),
     ('P16 纯选择器签名与后台依赖边界', check_p16_choose_step_pure_signature_and_ast_boundary),
+    ('P17 实验 A01–A04 独立验收对照', check_p17_acceptance_a01_to_a04),
+    ('P18 实验 A05–A08 独立验收与 Both 边界', check_p18_acceptance_a05_to_a08_and_hidden_fields),
+    ('P19 实验 A09–A12 独立验收与故障对账计数', check_p19_acceptance_a09_to_a12_and_fault_counts),
+    ('P20 异常对账写锁与前缀保护、过期票据', check_p20_reconcile_locks_and_stale_tickets),
+    ('P21 外部 ID 占用与调用者参数边界', check_p21_caller_boundaries_and_external_id_collision),
+    ('P22 Unresolved 不伪造物理失败与目标来源分离', check_p22_unresolved_result_no_fake_failure_and_goal_source),
 ]
 
 
