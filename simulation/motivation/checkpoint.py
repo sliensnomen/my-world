@@ -143,6 +143,9 @@ def save_paired_checkpoint(manager, branch, ledgers, *, reason="PR08 配套检�
             raise CheckpointPairError("配套检查点的 ledgers 必须都是 GoalLedger")
         if l.history_ref != str(branch.history_id):
             raise CheckpointPairError(f"账本 {l.subject_id} 绑定的分支 {l.history_ref} 与检查点分支不一致")
+        if l.branch_runtime_id and l.branch_runtime_id != str(branch.runtime.runtime_id):
+            raise CheckpointPairError(
+                f"账本 {l.subject_id} 由其他分支实例产生（含手工重绑定/同名异源），不能保存为本分支配套检查点")
         _check_ledger_time_not_after(l, branch.runtime.clock().now)
     subjects = [l.subject_id for l in ledgers]
     if len(set(subjects)) != len(subjects):
@@ -162,6 +165,8 @@ def capture_world_ledger_link(manager, branch, ledger: GoalLedger, *, reason="PR
     _check_branch_in_manager(manager, branch)
     if not isinstance(ledger, GoalLedger) or ledger.history_ref != str(branch.history_id):
         raise CheckpointPairError("关联凭据的账本必须是绑定当前分支的 GoalLedger")
+    if ledger.branch_runtime_id and ledger.branch_runtime_id != str(branch.runtime.runtime_id):
+        raise CheckpointPairError("关联凭据账本由其他分支实例产生（或手工重绑定），拒绝捕获本支关联凭据")
     _check_ledger_time_not_after(ledger, branch.runtime.clock().now)
     cp = manager.save_checkpoint(branch.history_id, reason=reason)
     return RecordedWorldLink(
@@ -197,6 +202,8 @@ def pair_existing_checkpoint(checkpoint, branch, ledgers, *, link_records=()) ->
     for l in ledgers:
         if l.history_ref != str(branch.history_id):
             raise CheckpointPairError(f"账本 {l.subject_id} 的 history_ref 与配对分支不一致")
+        if l.branch_runtime_id and l.branch_runtime_id != str(branch.runtime.runtime_id):
+            raise CheckpointPairError(f"账本 {l.subject_id} 的生产分支实例与目标分支运行时不一致，拒绝事后配对")
         candidates = [lr for lr in links if lr.ledger_digest == l.content_digest()]
         if len(candidates) != 1:
             raise CheckpointPairError(f"账本 {l.subject_id} 缺少唯一匹配的当时关联凭据")
@@ -272,6 +279,7 @@ def restore_ledgers_for_branch(manager, pair: PairedCheckpoint, branch, *, subje
             out[s] = led
         else:
             out[s] = replace(led, history_ref=branch_id, parent_ledger_digest=led.content_digest(),
+                             branch_runtime_id=str(branch.runtime.runtime_id),
                              restored_from_checkpoint_id=pair.world_checkpoint_id,
                              restored_pair_digest=pair.pair_digest, restored_world_state_digest=target_ws)
     return out

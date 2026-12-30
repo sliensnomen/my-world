@@ -68,6 +68,7 @@ class GoalLedger:
     last_decision_origin: str = ""
     review_progress: tuple = ()
     review_context_digest: str = ""
+    branch_runtime_id: str = ""
 
     def __post_init__(self):
         if not isinstance(self.subject_id, str) or not self.subject_id:
@@ -129,6 +130,7 @@ class GoalLedger:
             "last_decision_origin": self.last_decision_origin,
             "review_progress": [[k, v] for k, v in self.review_progress],
             "review_context_digest": self.review_context_digest,
+            "branch_runtime_id": self.branch_runtime_id,
         }
 
     @classmethod
@@ -161,7 +163,7 @@ class GoalLedger:
             RevisionRecord(
                 from_ledger_version=x["from_ledger_version"], goal_id=x["goal_id"],
                 changed_layer=x["changed_layer"], reason_code=x["reason_code"],
-                feedback_ref=x["feedback_ref"], before=x["before"], after=x["after"],
+                feedback_ref=x["feedback_ref"], before=x["before"], after=x["after"], origin=x.get("origin", ""),
                 revision_seq=x["revision_seq"],
             ) for x in d["revisions"])
         try:
@@ -181,6 +183,7 @@ class GoalLedger:
                 last_decision_origin=d.get("last_decision_origin", ""),
                 review_progress=tuple(tuple(x) for x in d.get("review_progress", ())),
                 review_context_digest=d.get("review_context_digest", ""),
+                branch_runtime_id=d.get("branch_runtime_id", ""),
             )
         except (KeyError, TypeError, ValueError) as e:
             raise MotivationLedgerError(f"ledger 文档字段非法：{e}") from e

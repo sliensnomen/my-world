@@ -11,7 +11,7 @@ from .engine import (DecisionPreview, config_digest_of, preview_decision,
 from .errors import DuplicateDecisionError, LedgerConflictError, MotivationError, MotivationLedgerError
 from .ledger import GoalLedger, export_ledger, load_ledger
 from .model import SubjectProfile, MotivationStrategy
-from .util import digest, freeze_json, thaw_json
+from .util import canon, digest, freeze_json, thaw_json
 
 APPLIED_RECORD_FORMAT = "canonlint-pr08-applied-decision-v1"
 
@@ -105,6 +105,20 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
         raise LedgerConflictError("subject_input 必须是 SubjectMotivationInput")
 
     bref = str(branch.history_id)
+    branch_rt = str(branch.runtime.runtime_id)
+    if ledger.branch_runtime_id and ledger.branch_runtime_id != branch_rt:
+        raise LedgerConflictError(
+            f"账本生产分支实例（branch_runtime_id）与目标分支运行时不一致：手工重绑定或异源账本未经配套核验恢复，拒绝正式应用")
+    if canon(subject_input.prior_goals) != canon([e.to_dict() for e in ledger.entries]):
+        raise LedgerConflictError("主体输入 prior_goals 与真实账本 entries 不一致，拒绝用替换的既有目标应用")
+    if (tuple(subject_input.review_progress) != tuple(ledger.review_progress) or
+            subject_input.review_context_digest != ledger.review_context_digest):
+        raise LedgerConflictError("主体输入审议进度（review_progress/review_context_digest）与真实账本不一致，拒绝提交")
+    view_check = subject_input.subject_view()
+    if (view_check.subject_id != subject_input.subject_id or
+            canon(view_check.to_dict()) != canon(thaw_json(subject_input.view_payload)) or
+            view_check.fingerprint() != subject_input.view_fingerprint):
+        raise LedgerConflictError("主体输入 view_payload 与 view_fingerprint/subject_id 不自洽，拒绝篡改视图载荷")
     if ledger.history_ref != bref:
         raise LedgerConflictError(f"跨分支套用拒绝：账本绑定 {ledger.history_ref!r}，目标分支 {bref!r}")
     if ledger.subject_id != preview.subject_id or subject_input.subject_id != preview.subject_id:
@@ -138,7 +152,7 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
     if recomputed.to_dict() != preview.to_dict():
         raise LedgerConflictError("预览结果与按绑定输入/策略/方法/反馈重算的完整预览不一致，拒绝被篡改或拼接的预览输出")
 
-    origin = "external_intervention" if strategy.external_intervention else "spontaneous"
+    origin = preview.decision_origin
 
     new_review_progress = tuple(preview.review_progress)
     new_review_ctx = preview.review_context_digest
@@ -181,7 +195,7 @@ def apply_decision(branch, subject_input, preview, ledger: GoalLedger, *,
             world_state_digest=branch_world_state_digest(branch),
             last_applied_clock_now=branch.runtime.clock().now,
             restored_from_checkpoint_id="", restored_pair_digest="", restored_world_state_digest="",
-            last_decision_origin=origin,
+            last_decision_origin=origin, branch_runtime_id=branch_rt,
         )
 
     rec = AppliedDecision(

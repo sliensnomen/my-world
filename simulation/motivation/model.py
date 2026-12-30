@@ -566,8 +566,11 @@ class RevisionRecord:
     before: tuple
     after: tuple
     revision_seq: int
+    origin: str = ""
 
     def __post_init__(self):
+        if self.origin not in ("", "spontaneous", "external_intervention"):
+            raise MotivationError(f"非法 RevisionRecord.origin：{self.origin!r}")
         for name in ("changed_layer", "reason_code"):
             _nonempty(getattr(self, name), name)
         if isinstance(self.revision_seq, bool) or not isinstance(self.revision_seq, int) or self.revision_seq < 1:
@@ -586,7 +589,7 @@ class RevisionRecord:
             "revision_seq": self.revision_seq, "goal_id": self.goal_id,
             "changed_layer": self.changed_layer, "reason_code": self.reason_code,
             "feedback_ref": self.feedback_ref, "before": thaw_json(self.before),
-            "after": thaw_json(self.after),
+            "after": thaw_json(self.after), "origin": self.origin,
         }
 
 

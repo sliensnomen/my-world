@@ -91,10 +91,13 @@ class DecisionPreview:
     review_progress: tuple = ()
     review_context_digest: str = ""
     deferred_action_intention: object = None
+    decision_origin: str = "spontaneous"
 
     def __post_init__(self):
         if self.completion not in ("complete", "budget-exhausted"):
             raise MotivationError(f"非法预览完成度：{self.completion!r}")
+        if self.decision_origin not in ("spontaneous", "external_intervention"):
+            raise MotivationError(f"非法预览 decision_origin：{self.decision_origin!r}")
         if isinstance(self.reviews_performed, bool) or not isinstance(self.reviews_performed, int) or self.reviews_performed < 0:
             raise MotivationError("reviews_performed 必须是非负整数")
         object.__setattr__(self, "competition_summary", freeze_json(dict(self.competition_summary)))
@@ -135,6 +138,7 @@ class DecisionPreview:
             "review_progress": [[k, v] for k, v in self.review_progress],
             "review_context_digest": self.review_context_digest,
             "deferred_action_intention": thaw_json(self.deferred_action_intention),
+            "decision_origin": self.decision_origin,
         }
 
 
@@ -340,6 +344,8 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     for fb in fb_list:
         if not isinstance(fb, FeedbackEvent):
             raise MotivationError("feedback 元素必须是 FeedbackEvent")
+    decision_origin = "external_intervention" if (strategy.external_intervention or
+                                                 any(fb.origin_kind == "intervention" for fb in fb_list)) else "spontaneous"
 
     inst = instantiate_from_templates(view, profile, templates)
     rule_checks = int(inst["rule_checks"])
@@ -421,7 +427,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
-            strategy_digest=strat_digest, preview_context=p_ctx,
+            strategy_digest=strat_digest, preview_context=p_ctx, decision_origin=decision_origin,
             review_progress=tuple(getattr(subject_input, "review_progress", ()) or ()),
             review_context_digest=getattr(subject_input, "review_context_digest", ""),
             triggered=False, trigger_reason="no_relevant_change_reuse_commitment",
@@ -497,7 +503,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         unchanged_entries = tuple(sorted(prior_entries.values(), key=lambda e: e.goal_id))
         return DecisionPreview(
             subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
-            strategy_digest=strat_digest, preview_context=p_ctx,
+            strategy_digest=strat_digest, preview_context=p_ctx, decision_origin=decision_origin,
             review_progress=new_progress, review_context_digest=bctx_digest,
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
@@ -678,7 +684,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                     winner_ids.append(e.goal_id)
                 else:
                     basis = "coexist" if len(contenders) > 1 else "sole_candidate"
-                    comm = _make_commitment(e, view, basis, (), [{"rule": basis, "goal_id": e.goal_id}], strategy)
+                    comm = _make_commitment(e, view, basis, (), [{"rule": basis, "goal_id": e.goal_id}], strategy, external_origin=(decision_origin == "external_intervention"))
                     _apply_entry_change(e.goal_id, replace(e, state="adopted", end_reason=None, commitment=comm),
                                         "commitment", "adopt_candidate_commitment")
                     new_winners.append(e.goal_id)
@@ -720,7 +726,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                                         [{"rule": basis, "winner_priority_tag": chosen.goal.priority_tag,
                                           "competing_priority_tags": sorted(o.goal.priority_tag for o in contenders if o.goal_id != chosen.goal_id),
                                           "window_gap_ticks": (-prio_key(chosen)[0]) if prio_key(chosen)[0] > -(10 ** 8) else None}],
-                                        strategy)
+                                        strategy, external_origin=(decision_origin == "external_intervention"))
                 _apply_entry_change(chosen.goal_id, replace(chosen, state="adopted", end_reason=None, commitment=comm),
                                     "commitment", f"adopt_by_{basis}")
                 # 非胜出者：暂缓而非放弃/拒绝，保留理由
@@ -779,7 +785,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         for prev_e, after_e, layer, code, fb_ref in notes[gid]:
             revs.append(RevisionRecord(
                 from_ledger_version=subject_input.ledger_version, goal_id=gid,
-                changed_layer=layer, reason_code=code, feedback_ref=fb_ref,
+                changed_layer=layer, reason_code=code, feedback_ref=fb_ref, origin=decision_origin,
                 before=prev_e.to_dict() if prev_e is not None else {"state": "absent"},
                 after=after_e.to_dict(), revision_seq=seq))
             seq += 1
@@ -825,7 +831,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
 
     return DecisionPreview(
         subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
-        strategy_digest=strat_digest, preview_context=p_ctx,
+        strategy_digest=strat_digest, preview_context=p_ctx, decision_origin=decision_origin,
         next_step_intention=next_intent, deferred_action_intention=deferred_intent,
         review_progress=(), review_context_digest=bctx_digest,
         subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
@@ -846,7 +852,8 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
     )
 
 
-def _make_commitment(e: GoalEntry, view, basis: str, costs, reasons, strategy: MotivationStrategy) -> CommitmentRecord:
+def _make_commitment(e: GoalEntry, view, basis: str, costs, reasons, strategy: MotivationStrategy,
+                     external_origin: bool | None = None) -> CommitmentRecord:
     next_rev = e.goal.deadline
     if next_rev is None and view.perceived_time is not None:
         next_rev = view.perceived_time + 1
@@ -854,7 +861,7 @@ def _make_commitment(e: GoalEntry, view, basis: str, costs, reasons, strategy: M
         goal_id=e.goal_id, adopted_at=view.perceived_time, accepted_costs=tuple(costs),
         persist_conditions=(), suspend_conditions=(), abandon_conditions=(),
         next_review_time=next_rev, priority_basis=basis, reason_summary=tuple(reasons),
-        origin="external" if strategy.external_intervention else "spontaneous",
+        origin=("external" if (strategy.external_intervention if external_origin is None else external_origin) else "spontaneous"),
     )
 
 

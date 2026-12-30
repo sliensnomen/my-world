@@ -1374,7 +1374,8 @@ def check_g35_experiment_a_full():
     assert obj_a2.objective_status.value == ref.ref_exp_a("A2")["objective_food"] and obj_a1.objective_status.value == ref.ref_exp_a("A1")["objective_food"], \
         f"字段 expA_A2_objective_differs A2 客观口粮已满足而 A1 未满足：{obj_a1} {obj_a2}"
 
-    # A3 在 A2 上收到并采信真实收据（真实投递到 officer，wang 未收）
+    # A3 在 A2 上收到并采信真实收据（真实投递到 officer，wang 未收）；先在 br2 自身以同一 A1 处境原生应用一次账本作为本支前序（R7 禁止跨根手工重绑后直接提交）
+    a1_led_br2 = apply_decision(br2, inp_a2, p_a2, led_a2, profile=prof, strategy=st, templates=ts, methods=ms).ledger
     before_msgs_a2 = len(v_a2.messages)
     br2.send_message(message_id="m-receipt-a3", sender="neighbor", receiver="officer",
                      claims=[BeliefClaim("location", "food-parcel", "family-home", fact_time=1)],
@@ -1387,19 +1388,24 @@ def check_g35_experiment_a_full():
         "字段 expA_A3_positive_control 收据真实送达采信且其他角色未收到"
     # 先在 led_a1 基础上应用 A1 形成历史账本，再做 A3 重审（用 apply_decision）
     a1_led = apply_decision(br1, inp_a1, p_a1, led_a1, profile=prof, strategy=st, templates=ts, methods=ms).ledger
-    inp_a3 = build_input_for(v_a3, prof, rebind_ledger_for_branch(a1_led, br2), infos=ms)
+    inp_a3 = build_input_for(v_a3, prof, a1_led_br2, infos=ms)
     p_a3 = preview_decision(inp_a3, strategy=st, templates=ts, methods=ms, time_capacity=1)
     f_a3 = next(e for e in p_a3.proposed_entries if e.goal.goal_id == food_spec.goal_id)
     assert f_a3.state == "closed" and f_a3.end_reason == "self_satisfied" and f_a3.subjective_satisfied is Status.TRUE and \
-        prof.responsibility("family_support") is not None and len(a1_led.entries) >= 2 and a1_led.entries == tuple(sorted(a1_led.entries, key=lambda e: e.goal_id)), \
+        prof.responsibility("family_support") is not None and len(a1_led.entries) >= 2 and a1_led_br2.entries == a1_led.entries, \
         f"字段 expA_A3_reconsider_keeps_responsibility 重审口粮但责任与历史记录保留：{f_a3.state}"
-    a3_led = apply_decision(br2, inp_a3, p_a3, rebind_ledger_for_branch(a1_led, br2), profile=prof, strategy=st, templates=ts, methods=ms).ledger
-    assert len(a3_led.revisions) > len(a1_led.revisions) and all(
-        r_before in a3_led.revisions for r_before in a1_led.revisions), "字段 expA_A3_old_records_kept 旧修订记录一条不丢"
+    a3_led = apply_decision(br2, inp_a3, p_a3, a1_led_br2, profile=prof, strategy=st, templates=ts, methods=ms).ledger
+    assert len(a3_led.revisions) > len(a1_led_br2.revisions) and all(
+        r_before in a3_led.revisions for r_before in a1_led_br2.revisions), "字段 expA_A3_old_records_kept 旧修订记录一条不丢"
 
     # A4 与 A3 收到相同凭据及采信状态，但后台未送粮：主观完全相同，客观 False
     mgr4 = HistoryManager(mode="research")
     br4, v_a4_pre = scene_view_and_branch(mgr4, "exp-a4", parcel_home=False, with_letter=True)
+    # 在 br4 自身先原生应用同一 T1 A1 处境建立本支前序账本（不经手工跨支 rebind）
+    led_a4_t1 = initial_ledger("officer", str(br4.history_id))
+    inp_a4_t1 = build_input_for(v_a4_pre, prof, led_a4_t1, infos=ms)
+    p_a4_t1 = preview_decision(inp_a4_t1, strategy=st, templates=ts, methods=ms, time_capacity=1)
+    a1_led_br4 = apply_decision(br4, inp_a4_t1, p_a4_t1, led_a4_t1, profile=prof, strategy=st, templates=ts, methods=ms).ledger
     # 对齐 A4 与 A3 的 T2 时点先决条件（A3 分支时钟也是 2 且有 T2 消息前的视图）
     br4.advance_clock(2)
     br4.send_message(message_id="m-receipt-a3", sender="neighbor", receiver="officer",
@@ -1410,7 +1416,7 @@ def check_g35_experiment_a_full():
     assert v_a3.to_json() == v_a4.to_json(), "字段 expA_A3_A4_view_identical 相同投递参数下 A3/A4 视图必须完全一致"
     # 注意 A3 分支在 advance_clock 到 2 时 deliver_due 可能投递了 A1/A2 其他消息？A2 只投了 letter(T1) 和 receipt(T2)，A4 也投了 letter(T1) 和 receipt(T2) —— 严格核对一致或比较去序字段
     assert v_a4.belief_status("location", "food-parcel", "family-home") is Status.TRUE
-    inp_a4 = build_input_for(v_a4, prof, rebind_ledger_for_branch(a1_led, br4), infos=ms)
+    inp_a4 = build_input_for(v_a4, prof, a1_led_br4, infos=ms)
     p_a4 = preview_decision(inp_a4, strategy=st, templates=ts, methods=ms, time_capacity=1)
     f_a4 = next(e for e in p_a4.proposed_entries if e.goal.goal_id == food_spec.goal_id)
     obj_a4 = evaluate_objective_goal(food_spec, br4.runtime)
@@ -1422,7 +1428,7 @@ def check_g35_experiment_a_full():
         f"字段 expA_A4_objective_differs A3/A4 客观核验一真一假：{obj_a3.objective_status} {obj_a4.objective_status}"
 
     # 后续单独投递纠正消息后才允许改判
-    a4_led = apply_decision(br4, inp_a4, p_a4, rebind_ledger_for_branch(a1_led, br4), profile=prof, strategy=st, templates=ts, methods=ms).ledger
+    a4_led = apply_decision(br4, inp_a4, p_a4, a1_led_br4, profile=prof, strategy=st, templates=ts, methods=ms).ledger
     br4.send_message(message_id="m-corr-after", sender="neighbor", receiver="officer",
                      claims=[BeliefClaim("location", "food-parcel", "office", fact_time=2)],
                      deliver_at=3, sent_time=2, update_mode="correct", text="更正：粮未送到")
@@ -2925,13 +2931,16 @@ def check_g64_r6_cross_run_determinism_and_record_roundtrip():
         inp = build_input_for(br.cognition.view_for("officer"), prof, led0, infos=METHOD_INFOS_A)
         prev = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
         out = apply_decision(br, inp, prev, led0, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A)
-        results.append((prev.to_dict(), out.ledger.content_digest(), out.record))
-    assert results[0][0] == results[1][0] and results[0][1] == results[1][1], \
-        "字段 G64_cross_run_identical_decision 独立两次运行的预览与结果账本摘要一致"
+        results.append((prev.to_dict(), out.ledger, out.record))
+    assert results[0][0] == results[1][0] and results[0][1].entries == results[1][1].entries and \
+        results[0][1].branch_runtime_id != results[1][1].branch_runtime_id, \
+        "字段 G64_cross_run_business_equal_instance_distinct 独立两实例业务结果一致而分支实例血统标记可区分"
     r = results[0][2]
     r2 = AppliedDecision.from_dict(r.to_dict())
-    assert r2.to_dict() == r.to_dict() and replay_decisions(initial_ledger("officer", "h-det-same"), [r2]).content_digest() == results[0][1], \
-        "字段 G64_applied_record_roundtrip 应用记录导出往返后回放一致"
+    led_replay = replay_decisions(initial_ledger("officer", "h-det-same"), [r2])
+    assert r2.to_dict() == r.to_dict() and led_replay.to_dict() == results[0][1].to_dict() and \
+        led_replay.content_digest() == results[0][1].content_digest(), \
+        "字段 G64_applied_record_roundtrip 同分支应用记录导出往返后回放逐字段一致"
 
 
 def _r2_closed_food_at_t2(prefix):
@@ -3810,6 +3819,140 @@ def check_g84_r4_fictional_and_false_belief_proposal_positive_controls():
         f"字段 G84_fictional_and_false_belief_supported_proposals_ok 信念中有依据的虚构对象与错误消息提议应获支持且不泄客观真相：{prev.unsupported_proposals}"
 
 
+def check_g85_r7_rebound_future_ledger_cannot_apply_formally():
+    m, b, l1 = start_probe_r2()
+    cp = m.save_checkpoint(b.history_id)
+    child = m.fork(b.history_id, at_checkpoint_id=cp.checkpoint_id, history_id="early-r7")
+    _close_parcel_at_home(b, msg_id="m-r7-home")
+    late = _r_apply(b, prof := make_profile(), l1)[0].ledger
+    assert late.entries[0].satisfied_fact_time == 2 and child.runtime.clock().now == 1 and not child.cognition.view_for("officer").messages
+
+    reb = rebind_ledger_for_branch(late, child)
+    v_child = child.cognition.view_for("officer")
+    inp_reb = build_input_for(v_child, prof, reb)
+    prev_reb = preview_decision(inp_reb, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                                methods=METHOD_INFOS_A, time_capacity=1, trigger_kind="explicit_review")
+    expect_raises(LedgerConflictError, lambda: apply_decision(
+        child, inp_reb, prev_reb, reb, profile=prof, strategy=MotivationStrategy(),
+        templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A), "G85_rebound_future_apply_rejected")
+    expect_raises(CheckpointPairError, lambda: save_paired_checkpoint(m, child, [reb]),
+                  "G85_rebound_future_save_pair_rejected")
+    from simulation.motivation.checkpoint import capture_world_ledger_link
+    expect_raises(CheckpointPairError, lambda: capture_world_ledger_link(m, child, reb),
+                  "G85_rebound_future_capture_link_rejected")
+    # 手动改账本字段伪造原生分支 ID 也不会骗过绑定（ledger_digest 随之改变或原生 ID 不符均拒）
+    assert reb.branch_runtime_id != str(child.runtime.runtime_id) and reb.branch_runtime_id != "", \
+        "字段 G85_rebind_keeps_original_producer_id 手工重绑保留原生产分支运行时 ID 而非改成目标分支"
+
+
+def check_g86_r7_foreign_same_name_ledger_pair_and_link_rejected():
+    _, b, foreign = start_probe_r2()
+    m2, b2 = make_history_branch(letter=False)  # 默认分支名与 b 相同字符串
+    assert b.history_id == b2.history_id and not b2.cognition.view_for("officer").messages
+    expect_raises(CheckpointPairError, lambda: save_paired_checkpoint(m2, b2, [foreign]),
+                  "G86_foreign_same_name_save_pair_rejected")
+    from simulation.motivation.checkpoint import capture_world_ledger_link
+    expect_raises(CheckpointPairError, lambda: capture_world_ledger_link(m2, b2, foreign),
+                  "G86_foreign_same_name_capture_link_rejected")
+
+
+
+def check_g87_r8_input_prior_goals_progress_must_match_real_ledger():
+    _, b, foreign = start_probe_r2()
+    _, blank = make_history_branch("blank-r8", letter=False)
+    empty = initial_ledger("officer", str(blank.history_id))
+    clean = build_input_for(blank.cognition.view_for("officer"), make_profile(), empty)
+    prof = make_profile()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    st = MotivationStrategy()
+    prev_clean = preview_decision(clean, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+
+    mixed_prior = replace(clean, prior_goals=build_input_for(b.cognition.view_for("officer"), prof, foreign).prior_goals)
+    prev_mixed = preview_decision(mixed_prior, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    expect_raises(LedgerConflictError, lambda: apply_decision(
+        blank, mixed_prior, prev_mixed, empty, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+        "G87_prior_goals_substitution_rejected")
+
+    mixed_prog = replace(clean, review_progress=(("fake-goal", "True"),), review_context_digest="fake-ctx")
+    prev_prog = preview_decision(mixed_prog, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    expect_raises(LedgerConflictError, lambda: apply_decision(
+        blank, mixed_prog, prev_prog, empty, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+        "G87_review_progress_substitution_rejected")
+
+    # 视图载荷被换但指纹字段仍保留原值
+    other_v = b.cognition.view_for("officer")
+    mixed_view = replace(clean, view_payload=other_v.to_dict())
+    expect_raises(LedgerConflictError, lambda: apply_decision(
+        blank, mixed_view, prev_clean, empty, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+        "G87_view_payload_tamper_rejected")
+
+    out_clean = apply_decision(blank, clean, prev_clean, empty, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    assert len(out_clean.ledger.entries) == 0 or all(e.goal.subject_id == "officer" for e in out_clean.ledger.entries), \
+        "字段 G87_clean_apply_positive 干净主体输入仍可正常应用"
+
+
+def check_g88_r11_author_intervention_origin_through_chain():
+    m, b, l1 = start_probe_r2()
+    gid = l1.entries[0].goal_id
+    fb = FeedbackEvent(kind="mind_changed", source_ref="intervention:author-1", goal_id=gid,
+                       value="abandoned", origin_kind="intervention", reason_label="作者明确改变主意")
+    # 默认策略 external_intervention=False 也应因反馈携带干预来源而全链标外部干预
+    _, o = _r_apply_with_feedback(b, l1, fb, MotivationStrategy())
+    assert o.ledger.entries[0].state == "abandoned", "字段 G88_fixture_abandoned_applied 干预放弃已写入目标状态"
+    origins = (o.record.decision_origin, o.ledger.last_decision_origin,
+               replay_decisions(l1, [o.record]).last_decision_origin)
+    assert origins == ("external_intervention",) * 3, f"字段 G88_intervention_origin_propagated 干预来源贯穿记录/账本/回放：{origins}"
+    assert any(getattr(r, "origin", "") == "external_intervention" for r in o.ledger.revisions), \
+        "字段 G88_intervention_revision_origin_recorded 修订记录也带外部干预来源"
+
+    # 双声明正对照：策略 external_intervention=True 与反馈 intervention 同时声明同样一致通过
+    m2, b2, l2 = start_probe_r2("h-r11-double")
+    gid2 = l2.entries[0].goal_id
+    fb2 = replace(fb, source_ref="intervention:author-2", goal_id=gid2)
+    _, o2 = _r_apply_with_feedback(b2, l2, fb2, MotivationStrategy(external_intervention=True))
+    origins2 = (o2.record.decision_origin, o2.ledger.last_decision_origin,
+                replay_decisions(l2, [o2.record]).last_decision_origin)
+    assert origins2 == ("external_intervention",) * 3, "字段 G88_double_declaration_positive 双声明干预正对照全链一致"
+
+    # 对照：内在主动改意且策略未开外部干预 → 保持 spontaneous
+    m3, b3, l3 = start_probe_r2("h-r11-intrinsic")
+    fb3 = FeedbackEvent(kind="mind_changed", source_ref="intrinsic:officer:own-choice", goal_id=l3.entries[0].goal_id,
+                        value="suspended", origin_kind="intrinsic")
+    _, o3 = _r_apply_with_feedback(b3, l3, fb3, MotivationStrategy())
+    assert o3.ledger.last_decision_origin == "spontaneous" and o3.record.decision_origin == "spontaneous", \
+        "字段 G88_intrinsic_origin_stays_spontaneous 内在改意不误标外部干预"
+
+    # 篡改预览的 decision_origin 字段 → 重算不一致拒绝应用
+    inp_clean = build_input_for(b3.cognition.view_for("officer"), make_profile(), initial_ledger("officer", str(b3.history_id)))
+    prev_clean = preview_decision(inp_clean, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                                  methods=METHOD_INFOS_A, time_capacity=1, trigger_kind="explicit_review")
+    bad_prev2 = replace(prev_clean, decision_origin="external_intervention" if prev_clean.decision_origin != "external_intervention" else "spontaneous")
+    expect_raises(LedgerConflictError, lambda: apply_decision(
+        b3, inp_clean, bad_prev2, initial_ledger("officer", str(b3.history_id)), profile=make_profile(),
+        strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A),
+        "G88_preview_origin_tamper_rejected")
+
+
+def start_probe_r2(prefix=None, letter=True):
+    mgr, b = make_history_branch(prefix) if prefix is not None else make_history_branch(letter=letter)
+    l0 = initial_ledger("officer", str(b.history_id))
+    out = _r_apply(b, make_profile(), l0)[0]
+    assert out.ledger.entries and out.ledger.entries[0].state == "adopted", "字段 fixture_r2_start_adopted 初始采纳口粮目标"
+    return mgr, b, out.ledger
+
+
+def _r_apply_with_feedback(b, ledger, fb, strategy):
+    prof = make_profile()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    v = b.cognition.view_for("officer")
+    inp = build_input_for(v, prof, ledger, infos=METHOD_INFOS_A)
+    prev = preview_decision(inp, strategy=strategy, templates=ts, methods=METHOD_INFOS_A, time_capacity=1,
+                            feedback=(fb,), trigger_kind="explicit_review")
+    return prev, apply_decision(b, inp, prev, ledger, profile=prof, strategy=strategy, templates=ts, methods=METHOD_INFOS_A)
+
+
+
+
 CHECKS = [
     ('G01 目标类型与七类来源标签及非法值拒绝', check_g01_goal_types_and_source_tags),
     ('G02 主体输入隔离与禁带后台键', check_g02_subject_input_isolation_clean),
@@ -3895,6 +4038,10 @@ CHECKS = [
     ('G82 R4 外部提议模板对象取值版本方法绑定', check_g82_r4_external_proposal_template_value_method_and_version_binding),
     ('G83 R4 外部提议精确模板触发与证据主题', check_g83_r4_external_proposal_exact_template_trigger_and_topic),
     ('G84 R4 虚构对象与错误信念提议正对照', check_g84_r4_fictional_and_false_belief_proposal_positive_controls),
+    ('G85 R7 未来账本手工重绑正式应用与配套拒绝', check_g85_r7_rebound_future_ledger_cannot_apply_formally),
+    ('G86 R7 跨管理器同名账本配套与凭据拒绝', check_g86_r7_foreign_same_name_ledger_pair_and_link_rejected),
+    ('G87 R8 主体输入既有目标与进度对账核验', check_g87_r8_input_prior_goals_progress_must_match_real_ledger),
+    ('G88 R11 作者干预来源全链传播与双声明正对照', check_g88_r11_author_intervention_origin_through_chain),
 ]
 
 
