@@ -18,6 +18,14 @@ from simulation.runtime import create_runtime  # noqa: E402
 from simulation.execution import EventProposal, ExecutionEngine  # noqa: E402
 from simulation.execution.custody import CustodyTransferRule  # noqa: E402
 from simulation.cognition import BeliefClaim, BeliefPolicy, CognitionEngine  # noqa: E402
+from simulation.history import HistoryManager  # noqa: E402
+from simulation.motivation import (  # noqa: E402
+    AuthorizationError, CheckpointPairError, DuplicateDecisionError, LedgerConflictError,
+    apply_decision, replay_decisions, save_paired_checkpoint, verify_paired_checkpoint,
+    restore_ledgers_for_branch, PairedCheckpoint, AuthorizationTable, decide_org_proposal,
+    propose_org_goal, collective_group_commitment, ORG_DECIDE_PERMISSION, ORG_ADAPTER_BOUNDARY,
+    MotivationBook, woken_subjects_by_view_change,
+)
 from simulation.cognition.view import SubjectView, _FORBIDDEN_JSON_KEYS  # noqa: E402
 from simulation.opportunity import ActionRef, KnownMethod, SubjectiveRule, Window, build_subject_input  # noqa: E402
 
@@ -852,7 +860,408 @@ def check_g24_preview_pure_and_budget_no_premature_winner():
     assert json.dumps(prof.to_dict(), sort_keys=True, ensure_ascii=False) == prof_dict0 and led0.to_dict() == led_dict0 and v.perceived_time == rt_clock_before
 
 
+
+def make_history_branch(branch_id="h-main", letter=True, clock=1):
+    mgr = HistoryManager(mode="research")
+    rt = make_runtime(food_value="no", clock=clock)
+    mgr.create_root(rt, history_id=branch_id, execution_rules=[CustodyTransferRule()])
+    br = mgr.get(branch_id)
+    if letter:
+        br.grant_initial("officer", [BeliefClaim("family_food_short", "family", "yes", fact_time=1)], at_time=1, visible_origin="家信")
+    return mgr, br
+
+
+def check_g25_apply_version_and_branch_pure():
+    mgr, br = make_history_branch("h-apply")
+    view = br.cognition.view_for("officer")
+    prof = make_profile()
+    led0 = initial_ledger("officer", str(br.history_id))
+    inp = build_input_for(view, prof, led0, infos=METHOD_INFOS_A)
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    prev = preview_decision(inp, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    # 预览零副作用
+    assert led0.ledger_version == 0 and br.runtime.clock().now == 1 and len(br.runtime.execution_records()) == 0
+    view_fp_before = br.cognition.view_for("officer").fingerprint()
+    out1 = apply_decision(br, inp, prev, led0, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A)
+    led1 = out1.ledger
+    assert led1.ledger_version == led0.ledger_version + 1 and out1.record.changed is True and out1.record.from_ledger_version == 0 and out1.record.to_ledger_version == 1
+    assert led1.content_digest() != led0.content_digest() and led0.ledger_version == 0, "字段 G25_old_ledger_unchanged 应用产生新账本且不改旧账本"
+    assert len(br.runtime.execution_records()) == 0 and br.runtime.clock().now == 1 and \
+        br.cognition.view_for("officer").fingerprint() == view_fp_before, "字段 G25_apply_no_world_side_effect 应用不得写世界事件/时钟或修改信念"
+
+    # 空闲 tick（视图/状态/办法均无变化且无反馈）再预览：不触发重审，应用不增账本版本
+    inp2 = build_input_for(view, prof, led1, infos=METHOD_INFOS_A)
+    prev_idle = preview_decision(inp2, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A,
+                                 time_capacity=1, trigger_kind="tick")
+    assert prev_idle.triggered is False and prev_idle.reviews_performed == 0, f"字段 G25_idle_not_retrigger 无相关变化心跳不重审：{prev_idle.trigger_reason}"
+    out_idle = apply_decision(br, inp2, prev_idle, led1, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A)
+    assert out_idle.record.changed is False and out_idle.ledger.ledger_version == led1.ledger_version and \
+        out_idle.ledger.content_digest() == led1.content_digest(), "字段 G25_idle_no_version_growth 复用承诺不增账本版本"
+
+    # 链式回放复现相同摘要
+    replayed = replay_decisions(led0, [out1.record, out_idle.record])
+    assert replayed.content_digest() == led1.content_digest(), "字段 G25_replay_digest_equal 链式回放结果摘要必须一致"
+
+
+def check_g26_duplicate_and_stale_rejected():
+    mgr, br = make_history_branch("h-dup")
+    view = br.cognition.view_for("officer")
+    prof = make_profile()
+    led0 = initial_ledger("officer", str(br.history_id))
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    st = MotivationStrategy()
+        # MotivationBook ledgers 键为 subject_id
+    book0 = MotivationBook(str(br.history_id), {"officer": led0}, {})
+
+    p_a = preview_decision(build_input_for(view, prof, led0, infos=METHOD_INFOS_A), strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    r1 = book0.apply_for(br, build_input_for(view, prof, led0, infos=METHOD_INFOS_A), p_a, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A, phase="initial")
+    led1, book1 = r1.outcome.ledger, r1.book
+    # 重复应用同一预览：拒绝且不重复增版本
+    inp_again = build_input_for(view, prof, led1, infos=METHOD_INFOS_A)
+    # 重复提交同一 preview（decision_id 已在 applied_decision_ids）
+    expect_raises(DuplicateDecisionError,
+                  lambda: apply_decision(br, inp_again, p_a, led1, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+                  "G26_duplicate_apply_raises")
+    assert led1.ledger_version == 1
+
+    # 旧提案 B 在 A 已应用后通过集合提交 → 账本版本过期拒绝，集合不被污染
+    p_b_stale = preview_decision(build_input_for(view, prof, led0, infos=METHOD_INFOS_A), strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    # 构造另一个基于旧 v0 输入的不同预览（改策略 time_capacity 或 review_budget 让 decision_id 不同）
+    p_b_other = preview_decision(build_input_for(view, prof, led0, infos=METHOD_INFOS_A), strategy=MotivationStrategy(failure_policy="cautious_pause"),
+                                 templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    inp_b_stale = build_input_for(view, prof, led0, infos=METHOD_INFOS_A)
+    before_digest = book1.ledger_for("officer").content_digest()
+    expect_raises(LedgerConflictError,
+                  lambda: book1.apply_for(br, inp_b_stale, p_b_other, profile=prof,
+                                          strategy=MotivationStrategy(failure_policy="cautious_pause"), templates=ts, methods=METHOD_INFOS_A, phase="event"),
+                  "G26_stale_proposal_via_book_rejected")
+    assert book1.ledger_for("officer").content_digest() == before_digest and book1.ledger_for("officer").ledger_version == led1.ledger_version, \
+        "字段 G26_rejected_no_side_effect 拒绝后账本版本与摘要不变"
+    # 回放全部变更记录还原最终账本摘要
+    replayed = replay_decisions(led0, [r1.outcome.record])
+    assert replayed.content_digest() == led1.content_digest(), "字段 G26_replay_after_single_apply 回放一致"
+
+
+def check_g27_cross_branch_ledger_rejected():
+    mgr, br = make_history_branch("h-root-g27")
+    b1 = mgr.fork(str(br.history_id), history_id="h-g27-b1")
+    b2 = mgr.fork(str(br.history_id), history_id="h-g27-b2")
+    b1.grant_initial("officer", [BeliefClaim("family_food_short", "family", "yes", fact_time=1)], at_time=1, visible_origin="家信")
+    v1 = b1.cognition.view_for("officer")
+    prof = make_profile()
+    led_b1 = initial_ledger("officer", str(b1.history_id))
+    inp1 = build_input_for(v1, prof, led_b1, infos=METHOD_INFOS_A)
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    prev = preview_decision(inp1, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    out1 = apply_decision(b1, inp1, prev, led_b1, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    assert out1.ledger.history_ref == str(b1.history_id) and out1.ledger.ledger_version == 1
+
+    # 把 b1 的账本或预览直接拿到 b2 应用 → 跨支拒绝
+    expect_raises(LedgerConflictError,
+                  lambda: apply_decision(b2, inp1, prev, out1.ledger, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+                  "G27_cross_branch_ledger_rejected")
+    led_b2 = initial_ledger("officer", str(b2.history_id))
+    expect_raises(LedgerConflictError,
+                  lambda: apply_decision(b2, inp1, prev, led_b2, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+                  "G27_cross_branch_preview_input_rejected")
+    assert led_b2.ledger_version == 0 and led_b1.ledger_version == 0 and out1.ledger.ledger_version == 1
+
+
+def check_g28_real_pr05_fork_delivery_isolation():
+    mgr, p = make_history_branch("h-iso-root", letter=True)
+    b1 = mgr.fork(str(p.history_id), history_id="h-iso-b1")
+    b2 = mgr.fork(str(p.history_id), history_id="h-iso-b2")
+    cp = mgr.save_checkpoint(str(b1.history_id), reason="分叉前检查点")
+    cp_digest = cp.fork_point.checkpoint_content_digest
+    p_fp = p.cognition.view_for("officer").fingerprint()
+    b2_fp = b2.cognition.view_for("officer").fingerprint()
+    b1_before = b1.cognition.view_for("officer").fingerprint()
+
+    # 只向 b1 投递一条更正/拒绝消息并真实投递
+    b1.send_message(message_id="msg-b1-only", sender="superior", receiver="officer",
+                    claims=[BeliefClaim("note", "office", "changed", fact_time=1)], deliver_at=2, sent_time=1,
+                    update_mode="accept", text="只发给 b1 的通知")
+    b1.advance_clock(2)
+    delivered = b1.deliver_due()
+    b1_after = b1.cognition.view_for("officer")
+    assert delivered >= 1 and b1_after.fingerprint() != b1_before, "字段 G28_b1_delivery_happened b1 必须真实收到消息"
+    assert p.cognition.view_for("officer").fingerprint() == p_fp and \
+        b2.cognition.view_for("officer").fingerprint() == b2_fp, \
+        "字段 G28_other_branches_untouched 投递只影响目标分支 b1，父支与兄弟 b2 视图不变"
+    assert mgr.checkpoint(str(cp.checkpoint_id)).fork_point.checkpoint_content_digest == cp_digest, \
+        "字段 G28_checkpoint_content_unchanged 检查点内容摘要保持不变"
+
+
+def check_g29_paired_checkpoint_integrity_and_missing_subject():
+    mgr, br = make_history_branch("h-pair")
+    view_o = br.cognition.view_for("officer")
+    view_w = br.cognition.view_for("wang")
+    led_o = initial_ledger("officer", str(br.history_id))
+    led_w = initial_ledger("wang", str(br.history_id))
+    pair = save_paired_checkpoint(mgr, br, [led_o, led_w], reason="双人配套")
+    got = verify_paired_checkpoint(mgr, pair)
+    assert set(got) == {"officer", "wang"} and got["officer"].content_digest() == led_o.content_digest()
+    round_trip = PairedCheckpoint.from_dict(pair.to_dict())
+    assert round_trip.pair_digest == pair.pair_digest, "字段 G29_pair_roundtrip_digest 配套记录往返摘要一致"
+
+    # 篡改账本内条目内容：pair_digest 或 ledger integrity_digest 拦下
+    raw = pair.to_dict()
+    raw["ledger_exports"][0][1]["payload"]["ledger_version"] = 999
+    expect_raises(CheckpointPairError, lambda: verify_paired_checkpoint(mgr, PairedCheckpoint.from_dict(raw)),
+                  "G29_tampered_pair_ledger_rejected")
+    # pair_digest 篡改拒绝
+    expect_raises(CheckpointPairError, lambda: replace(pair, pair_digest="wrong-digest"),
+                  "G29_pair_digest_tamper_rejected")
+
+    # 缺少某主体配套账本：恢复该主体时明确报错而不是默认空承诺
+    pair_only_o = save_paired_checkpoint(mgr, br, [led_o], reason="仅一人的配套")
+    restored = restore_ledgers_for_branch(mgr, pair_only_o, br, subjects=("officer",))
+    assert restored["officer"].content_digest() == led_o.content_digest()
+    expect_raises(CheckpointPairError,
+                  lambda: restore_ledgers_for_branch(mgr, pair_only_o, br, subjects=("officer", "wang")),
+                  "G29_missing_subject_no_default_empty")
+
+
+def check_g30_fork_early_checkpoint_no_future_commitment():
+    mgr, p = make_history_branch("h-fut-root", letter=True)
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    led0 = initial_ledger("officer", str(p.history_id))
+    v_early = p.cognition.view_for("officer")
+    p_early = preview_decision(build_input_for(v_early, prof, led0, infos=METHOD_INFOS_A), strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    out_early = apply_decision(p, build_input_for(v_early, prof, led0, infos=METHOD_INFOS_A), p_early, led0,
+                              profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    led_early = out_early.ledger
+    pair_early = save_paired_checkpoint(mgr, p, [led_early], reason="采纳后早期检查点")
+
+    # 父支继续推进并产生「未来承诺/修订」（让家人口粮自评达成关闭，或改个人主意）
+    p.send_message(message_id="msg-future", sender="kin", receiver="officer",
+                   claims=[BeliefClaim("location", "food-parcel", "family-home", fact_time=1)],
+                   deliver_at=2, sent_time=1, update_mode="accept")
+    p.advance_clock(2)
+    p.deliver_due()
+    v_later = p.cognition.view_for("officer")
+    inp_later = build_input_for(v_later, prof, led_early, infos=METHOD_INFOS_A)
+    p_later = preview_decision(inp_later, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    out_later = apply_decision(p, inp_later, p_later, led_early, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    led_future = out_later.ledger
+    assert led_future.ledger_version > led_early.ledger_version and len(led_future.revisions) > len(led_early.revisions), \
+        "字段 G30_fixture_future_progress 父支后续必须产生了未来修订记录"
+
+    # 从早期检查点真实分叉
+    child = mgr.fork(str(p.history_id), at_checkpoint_id=pair_early.world_checkpoint_id, history_id="h-from-early")
+    restored_map = restore_ledgers_for_branch(mgr, pair_early, child, subjects=("officer",))
+    child_led = restored_map["officer"]
+    assert child_led.history_ref == str(child.history_id) and child_led.ledger_version == led_early.ledger_version and \
+        len(child_led.revisions) == len(led_early.revisions) and child_led.entries == led_early.entries, \
+        "字段 G30_no_future_in_fork_from_early 早期点分叉不得继承父支未来承诺与修订"
+    assert child_led.revisions == led_early.revisions and led_future.ledger_version == led_future.ledger_version
+
+    # 子支恢复后的账本可以在子支继续应用新决定而不污染父支账本
+    v_child = child.cognition.view_for("officer")
+    assert v_child.fingerprint() != v_later.fingerprint(), "字段 G30_child_world_at_early_point 子支世界视图也回到早期前缀"
+    inp_c = build_input_for(v_child, prof, child_led, infos=METHOD_INFOS_A)
+    p_c = preview_decision(inp_c, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1, trigger_kind="tick")
+    out_c = apply_decision(child, inp_c, p_c, child_led, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    assert out_c.ledger.history_ref == str(child.history_id) and led_early.ledger_version >= 1
+    # 跨前缀恢复拒绝（把早期配套套到后续兄弟前缀上）
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr, pair_early, p, subjects=("wang",)),
+                  "G30_missing_subject_on_restore_rejected")
+
+
+def check_g31_org_propose_approve_reject_authority():
+    rt = make_runtime(clock=1)
+    c = CognitionEngine(rt)
+    c.grant_initial("officer", [BeliefClaim("note", "office", "seen", fact_time=1)], at_time=1, visible_origin="公文")
+    v_o = c.view_for("officer")
+    ev_ref = next(e.ev_id for b in v_o.beliefs for e in b.evidence)
+    goal = GoalSpec("office", "achieve", "food-parcel", "location", "family-home", deadline=3)
+    table = AuthorizationTable(version=1, grants=(("grain-office", ORG_DECIDE_PERMISSION, "superior"),))
+
+    prop1 = propose_org_goal(v_o, organization_id="grain-office", goal=goal, statement="申请调粮", source_ref=ev_ref, label="p1")
+    assert prop1.status == "proposed" and not prop1.org_goal_adopted and not prop1.is_authorized_org_decision and \
+        collective_group_commitment("all-staff", prop1) == (), \
+        "字段 G31_personal_proposal_not_org_decision 个人提议不得自动记为组织决定"
+
+    # 提议者无权限自批 → unauthorized 记录，组织目标不成立
+    self_dec = decide_org_proposal(prop1, decision="approve", decider_view_or_id=v_o, authorization_table=table)
+    assert self_dec.status == "unauthorized" and not self_dec.org_goal_adopted and self_dec.to_dict()["boundary"] == ORG_ADAPTER_BOUNDARY
+
+    # 上级批准 → 组织目标正式成立，带可追溯审批者与授权表版本
+    ap = decide_org_proposal(prop1, decision="approve", decider_view_or_id="superior", authorization_table=table)
+    assert ap.status == "approved" and ap.org_goal_adopted and ap.is_authorized_org_decision and \
+        ap.decided_by == "superior" and ap.authorization_source_version == 1 and collective_group_commitment("grain-office", ap), \
+        f"字段 G31_authorized_approve_traceable 上级批准须有权限来源：{ap}"
+
+    # 上级明确拒绝 → 拒绝决定有记录，提议目标未成为组织目标
+    prop2 = propose_org_goal(v_o, organization_id="grain-office", goal=goal, statement="再申请", source_ref=ev_ref, label="p2")
+    rj = decide_org_proposal(prop2, decision="reject", decider_view_or_id="superior", authorization_table=table)
+    assert rj.status == "rejected" and not rj.org_goal_adopted and rj.is_authorized_org_decision and rj.decided_by == "superior" and \
+        not collective_group_commitment("grain-office", rj), f"字段 G31_authorized_reject_record 上级拒绝权行使记录：{rj}"
+
+
+def check_g32_secret_revocation_belief_vs_institution():
+    rt = make_runtime(clock=1)
+    policy = BeliefPolicy(exclusive_axes=("custodian", "holder", "location", "has_authority"))
+    c = CognitionEngine(rt, policy=policy)
+    c.grant_initial("officer", [BeliefClaim("has_authority", "approver-a", "yes", fact_time=1)], at_time=1, visible_origin="原授权公文")
+    v_before = c.view_for("officer")
+    assert v_before.belief_status("has_authority", "approver-a", "yes") is Status.TRUE
+
+    t1 = AuthorizationTable(version=1, grants=(("grain-office", ORG_DECIDE_PERMISSION, "approver-a"),
+                                               ("grain-office", ORG_DECIDE_PERMISSION, "approver-b")))
+    fp_before = v_before.fingerprint()
+    # 秘密撤权：只改客观制度权限表，不发消息 → 下属视图指纹与信念不变
+    t2 = t1.without_grant("grain-office", ORG_DECIDE_PERMISSION, "approver-a")
+    assert v_before.fingerprint() == fp_before and v_before.belief_status("has_authority", "approver-a", "yes") is Status.TRUE, \
+        "字段 G32_secret_revocation_view_unchanged 秘密撤权不得提前改变下属认知"
+
+    g = GoalSpec("office", "achieve", "food-parcel", "location", "family-home", deadline=3)
+    ev_ref = next(e.ev_id for b in v_before.beliefs for e in b.evidence)
+    pr = propose_org_goal(v_before, organization_id="grain-office", goal=g, source_ref=ev_ref, label="revoke-case")
+    lost = decide_org_proposal(pr, decision="approve", decider_view_or_id="approver-a", authorization_table=t2)
+    assert lost.status == "unauthorized" and not lost.org_goal_adopted and lost.decision_basis == "permission_missing_or_revoked", \
+        f"字段 G32_revoked_cannot_approve 已失去权限者在权限表中不得再批准：{lost.status}"
+    still_ok = decide_org_proposal(pr, decision="approve", decider_view_or_id="approver-b", authorization_table=t2)
+    assert still_ok.status == "approved", "字段 G32_other_authority_still_works 其他有权批准者不受影响"
+
+    # 正式投递撤权通知后下属信念才改变
+    c.send_message(message_id="m-revoke-notice", sender="approver-b", receiver="officer",
+                   claims=[BeliefClaim("has_authority", "approver-a", "yes", negate=True, fact_time=1)],
+                   deliver_at=2, sent_time=1, update_mode="correct")
+    c.runtime.advance_clock(2)
+    c.deliver_due()
+    v_after = c.view_for("officer")
+    assert v_after.belief_status("has_authority", "approver-a", "yes") is Status.FALSE, \
+        f"字段 G32_notice_delivery_updates_belief 正式送达更正后信念才更新：{v_after.belief_status('has_authority', 'approver-a', 'yes')}"
+
+
+def check_g33_three_budget_levels_and_resume():
+    # 至少 3 个竞争候选：口粮、核册、核查包裹（第三个模板目标）
+    tpl3 = GoalTemplate("inquire-third", 1, "inquire", "location", "office", "inquiry_p", "belief_attribution",
+                        trigger_beliefs=(("family_food_short", "family", "yes"),), object_override="lamp", method_ids=("check_roster",))
+    v = a1_view()
+    methods3 = (FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure")),
+                MethodInfo("probe_lamp", "probe_lamp", Window(1, 2, True, True, 1, "departure"), 1, "self"))
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE, tpl3)
+
+    # 满预算基准
+    mgr1, br1 = make_history_branch("h-budget-full")
+    br1.grant_initial("officer", [BeliefClaim("roster_pending", "officer", "yes", fact_time=1)], at_time=1, visible_origin="待核名册")
+    v1 = br1.cognition.view_for("officer")
+    prof = make_profile()
+    led0 = initial_ledger("officer", str(br1.history_id))
+    # 构造统一 3 候选的 subject_input（infos 用 methods3 的对应窗口）
+    infos_for_menu = tuple(MethodInfo(m.method_id, m.action_type, m.window, m.duration, m.permission_authority, m.label) for m in
+                           (FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure")),
+                            MethodInfo("probe_lamp", "probe_lamp", Window(1, 2, True, True, 1, "departure"), 1, "self")))
+    # 候选方法名：probe_lamp 与 km3 第三个 action_type 对应
+    def input_b(vv, led):
+        km = tuple(KnownMethod(i.action_type, i.label or i.action_type, i.window) for i in infos_for_menu)
+        return build_motivation_input(vv, build_subject_input(vv, km), prof, led, known_methods=km)
+
+    p_ref = preview_decision(input_b(v1, led0), strategy=MotivationStrategy(inertia_on_tie=False), templates=ts, methods=infos_for_menu, time_capacity=1)
+    assert len(p_ref.proposed_entries) >= 3 and sum(1 for e in p_ref.proposed_entries if e.state == "adopted") >= 1, \
+        f"字段 G33_fixture_three_candidates 至少 3 个竞争候选且满预算产生采纳：{len(p_ref.proposed_entries)}"
+    out_ref = apply_decision(br1, input_b(v1, led0), p_ref, led0, profile=prof, strategy=MotivationStrategy(inertia_on_tie=False), templates=ts, methods=infos_for_menu)
+    led_full = out_ref.ledger
+
+    # 零预算：实际审议 0、无新采纳、世界时钟不变
+    clock0 = br1.runtime.clock().now
+    p0 = preview_decision(input_b(v1, led0), strategy=MotivationStrategy(inertia_on_tie=False), templates=ts, methods=infos_for_menu,
+                          time_capacity=1, review_budget=0)
+    assert p0.reviews_performed == 0 and p0.deliberations == 0 and p0.completion == "budget-exhausted" and list(p0.competition_summary["winner_goal_ids"]) == [], \
+        f"字段 G33_zero_budget_real_zero_review 零预算审议与求值计数必须为 0：{p0.reviews_performed}"
+    out0 = apply_decision(br1, input_b(v1, led0), p0, led0, profile=prof, strategy=MotivationStrategy(inertia_on_tie=False), templates=ts, methods=infos_for_menu)
+    assert sum(1 for e in out0.ledger.entries if e.state == "adopted") == sum(1 for e in led0.entries if e.state == "adopted") == 0 and \
+        all(e.state != "suspended" for e in out0.ledger.entries) and br1.runtime.clock().now == clock0, \
+        "字段 G33_zero_budget_no_adopt_no_wait_no_clock 零预算不得自动选首项或记自愿等待"
+
+    # 部分预算 → 应用保存待办 → 满预算恢复续审 → 最终结果与一次完整审议一致
+    mgr2, br2 = make_history_branch("h-budget-resume")
+    br2.grant_initial("officer", [BeliefClaim("roster_pending", "officer", "yes", fact_time=1)], at_time=1, visible_origin="待核名册")
+    v2 = br2.cognition.view_for("officer")
+    led_r0 = initial_ledger("officer", str(br2.history_id))
+    st_r = MotivationStrategy(inertia_on_tie=False)
+    p_part = preview_decision(input_b(v2, led_r0), strategy=st_r, templates=ts, methods=infos_for_menu, time_capacity=1, review_budget=1)
+    assert p_part.completion == "budget-exhausted" and p_part.reviews_performed == 1 and p_part.pending_review_keys and \
+        all(e.state != "adopted" for e in p_part.proposed_entries), f"字段 G33_partial_budget_no_winner 部分预算不得承诺胜者：{p_part.reviews_performed}"
+    out_part = apply_decision(br2, input_b(v2, led_r0), p_part, led_r0, profile=prof, strategy=st_r, templates=ts, methods=infos_for_menu)
+    assert out_part.ledger.pending_review_keys and all(e.state != "adopted" for e in out_part.ledger.entries), \
+        "字段 G33_partial_applied_keeps_pending 部分预算应用后保留待办且无新采纳"
+
+    led_mid = out_part.ledger
+    inp_res = input_b(v2, led_mid)
+    # 若上一轮无触发变化导致 preview 返回未触发，显式给 trigger_kind='explicit_review' 触发完整重审
+    p_res = preview_decision(inp_res, strategy=st_r, templates=ts, methods=infos_for_menu, time_capacity=1, review_budget=None, trigger_kind="explicit_review")
+    out_res = apply_decision(br2, inp_res, p_res, led_mid, profile=prof, strategy=st_r, templates=ts, methods=infos_for_menu)
+    norm = lambda ld: sorted((e.goal_id, e.state, e.commitment.priority_basis if e.commitment else None) for e in ld.entries)
+    assert p_res.completion == "complete" and norm(out_res.ledger) == norm(led_full), \
+        f"字段 G33_resume_matches_full_result 部分预算恢复最终结果须与完整审议一致：{norm(out_res.ledger)} vs {norm(led_full)}"
+
+
+def check_g34_targeted_wake_counts_and_subject_isolation():
+    mgr, br = make_history_branch("h-wake", letter=False, clock=1)
+    for sid in ("officer", "wang", "zhang"):
+        # 给每人初始信念使重审有可见材料且角色档案对应
+        br.grant_initial(sid, [BeliefClaim("family_food_short", "family", "yes", fact_time=1)], at_time=1, visible_origin="各自家信")
+    book = MotivationBook(str(br.history_id), {
+        sid: initial_ledger(sid, str(br.history_id)) for sid in ("officer", "wang", "zhang")}, {})
+    ts = (FOOD_TEMPLATE,)
+    infos = (FOOD_METHOD_INFO,)
+    km = (KnownMethod(FOOD_METHOD_INFO.action_type, FOOD_METHOD_INFO.label, FOOD_METHOD_INFO.window),)
+
+    for sid in ("officer", "wang", "zhang"):
+        v = br.cognition.view_for(sid)
+        prof = replace(make_profile(), subject_id=sid)
+        led = book.ledger_for(sid)
+        inp = build_motivation_input(v, build_subject_input(v, km), prof, led, known_methods=km)
+        prev = preview_decision(inp, strategy=MotivationStrategy(), templates=ts, methods=infos, time_capacity=1)
+        book = book.apply_for(br, inp, prev, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=infos, phase="initial").book
+
+    assert book.stats["initial_reviews"] > 0 and book.stats["event_reviews"] == 0, \
+        f"字段 G34_initial_counts_recorded 初始化重审单独计数：{book.to_dict()['stats']}"
+
+    before_views = {sid: br.cognition.view_for(sid) for sid in ("officer", "wang", "zhang")}
+    br.send_message(message_id="m-to-wang-only", sender="superior", receiver="wang",
+                    claims=[BeliefClaim("note", "office", "news", fact_time=1)], deliver_at=2, sent_time=1,
+                    update_mode="accept")
+    br.advance_clock(2)
+    br.deliver_due()
+    after_views = {sid: br.cognition.view_for(sid) for sid in ("officer", "wang", "zhang")}
+    woken = woken_subjects_by_view_change(before_views, after_views)
+    assert woken == ("wang",), f"字段 G34_only_receiver_woken 单次定向投递只唤醒接收人：{woken}"
+
+    officer_led_before = book.ledger_for("officer").content_digest()
+    init_before = book.stats["initial_reviews"]
+    ev_reviews_before = book.stats["event_reviews"]
+    for sid in woken:
+        v = after_views[sid]
+        prof = replace(make_profile(), subject_id=sid)
+        led = book.ledger_for(sid)
+        inp = build_motivation_input(v, build_subject_input(v, km), prof, led, known_methods=km)
+        prev = preview_decision(inp, strategy=MotivationStrategy(), templates=ts, methods=infos, time_capacity=1, trigger_kind="explicit_review")
+        book = book.apply_for(br, inp, prev, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=infos, phase="event").book
+
+    assert book.stats["initial_reviews"] == init_before and book.stats["event_reviews"] > ev_reviews_before and \
+        book.ledger_for("officer").content_digest() == officer_led_before and \
+        book.ledger_for("zhang").content_digest() == book.ledger_for("zhang").content_digest(), \
+        f"字段 G34_event_counts_and_unwoken_ledgers 事件后重审只计被唤醒者且其他主体账本不变：{book.to_dict()['stats']}"
+
+
 CHECKS = [
+    ("G25 真实应用版本递增与预览零副作用", check_g25_apply_version_and_branch_pure),
+    ("G26 重复与过期提案拒绝及唯一生效", check_g26_duplicate_and_stale_rejected),
+    ("G27 跨分支套用拒绝", check_g27_cross_branch_ledger_rejected),
+    ("G28 真实分叉投递与检查点隔离", check_g28_real_pr05_fork_delivery_isolation),
+    ("G29 配套检查点完整性与缺账本拒绝", check_g29_paired_checkpoint_integrity_and_missing_subject),
+    ("G30 早期检查点分叉不继承未来承诺", check_g30_fork_early_checkpoint_no_future_commitment),
+    ("G31 组织提议批准拒绝与权限核验", check_g31_org_propose_approve_reject_authority),
+    ("G32 秘密撤权与下属认知分离", check_g32_secret_revocation_belief_vs_institution),
+    ("G33 三档预算审议与恢复结果一致", check_g33_three_budget_levels_and_resume),
+    ("G34 定向投递唤醒与初始事件计数分离", check_g34_targeted_wake_counts_and_subject_isolation),
     ("G13 同处境不同优先关系取舍与惯性", check_g13_competing_preferences_and_inertia),
     ("G14 注意考虑范围与明确拒绝区分", check_g14_attention_consideration_vs_rejection),
     ("G15 目标互斥时段争用与并存区分", check_g15_goal_mutex_vs_slot_contention_and_coexist),

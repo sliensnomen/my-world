@@ -74,6 +74,7 @@ class DecisionPreview:
     unsupported_proposals: tuple
     pending_review_keys: tuple
     metrics: MappingProxyType
+    strategy_version: int = 1
 
     def __post_init__(self):
         if self.completion not in ("complete", "budget-exhausted"):
@@ -105,7 +106,7 @@ class DecisionPreview:
             "analysis_candidates": thaw_json(self.analysis_candidates),
             "unsupported_proposals": thaw_json(self.unsupported_proposals),
             "pending_review_keys": list(self.pending_review_keys),
-            "metrics": thaw_json(self.metrics),
+            "metrics": thaw_json(self.metrics), "strategy_version": self.strategy_version,
         }
 
 
@@ -283,7 +284,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         # 未触发时不创建本轮刚生成的候选条目（不逐轮创造新目标）
         only_prior = tuple(sorted(prior_entries.values(), key=lambda e: e.goal_id))
         return DecisionPreview(
-            subject_id=view.subject_id, view_fingerprint=view.fingerprint(),
+            subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
             triggered=False, trigger_reason="no_relevant_change_reuse_commitment",
@@ -342,7 +343,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         pending = tuple(ordered_considered[review_budget:])
         unchanged_entries = tuple(sorted(prior_entries.values(), key=lambda e: e.goal_id))
         return DecisionPreview(
-            subject_id=view.subject_id, view_fingerprint=view.fingerprint(),
+            subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
             subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
             ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
             triggered=True, trigger_reason="budget_incomplete_no_commitment",
@@ -612,7 +613,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         for e in final_entries)
 
     return DecisionPreview(
-        subject_id=view.subject_id, view_fingerprint=view.fingerprint(),
+        subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
         subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
         ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
         triggered=True, trigger_reason="triggered_review", completion="complete",

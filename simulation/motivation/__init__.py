@@ -16,6 +16,12 @@ from .attribution import CauseSpec, build_attributions, supported_inquiry_propos
 from .engine import FEEDBACK_KINDS, DecisionPreview, FeedbackEvent, preview_decision
 from .proposal import (ProposalBatch, run_proposer, scripted_sample_proposer,
                        validate_external_proposals)
+from .apply import AppliedDecision, ApplyOutcome, apply_decision, rebind_ledger_for_branch, replay_decisions
+from .checkpoint import (PairedCheckpoint, pair_existing_checkpoint, restore_ledgers_for_branch,
+                         save_paired_checkpoint, verify_paired_checkpoint)
+from .org import (ORG_ADAPTER_BOUNDARY, ORG_DECIDE_PERMISSION, AuthorizationTable, OrgGoalProposal,
+                  collective_group_commitment, decide_org_proposal, propose_org_goal)
+from .book import MotivationBook, woken_subjects_by_view_change
 
 __all__ = [
     "ATTRIB_MODALITIES", "GOAL_STATES", "GOAL_TYPES", "SOURCE_TAGS",
@@ -30,4 +36,9 @@ __all__ = [
     "origin_groups_for_claims", "CauseSpec", "build_attributions", "supported_inquiry_proposals_from_attributions",
     "FEEDBACK_KINDS", "DecisionPreview", "FeedbackEvent", "preview_decision", "ProposalBatch",
     "run_proposer", "scripted_sample_proposer", "validate_external_proposals",
+    "AppliedDecision", "ApplyOutcome", "apply_decision", "rebind_ledger_for_branch", "replay_decisions",
+    "PairedCheckpoint", "pair_existing_checkpoint", "restore_ledgers_for_branch", "save_paired_checkpoint",
+    "verify_paired_checkpoint", "ORG_ADAPTER_BOUNDARY", "ORG_DECIDE_PERMISSION", "AuthorizationTable",
+    "OrgGoalProposal", "collective_group_commitment", "decide_org_proposal", "propose_org_goal",
+    "MotivationBook", "woken_subjects_by_view_change",
 ]
