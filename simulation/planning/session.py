@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import threading
 from types import MappingProxyType
 
+from simulation import Status
 from simulation.history import Branch, HistoryManager
 from simulation.motivation import (MethodInfo, MotivationBook, MotivationStrategy, SubjectProfile,
                                    apply_decision, preview_decision)
@@ -1037,6 +1038,12 @@ class PlanSession:
                 # 首次提交前已检查未占用，若仍遇 Duplicate 说明有外部并发写入；不属于本会话已登记尝试，拒绝并保留核对
                 self._pending_commands[cmd.command_id] = replace(cmd, status="unconfirmed", result_status=res.status)
                 raise PlanningInputError("字段 duplicate_unowned PR03 返回非本会话登记的 Duplicate，拒绝算作成功")
+
+            if res.status == "Error":
+                # 工程故障不是世界内业务结果：进入后台待核对流程，未确认前禁止再发起同一作用
+                self._pending_commands[cmd.command_id] = replace(cmd, status="unconfirmed", result_status="Error")
+                raise PendingReconciliationError(
+                    f"字段 pending_reconciliation PR03 返回 Error（工程故障不写成世界内原因），须先 reconcile：{cmd.event_id}")
 
             cmd_after = replace(cmd, status=("written_unsynced" if res.status == "Committed" else "result_returned"),
                                 result_status=res.status, result_sequence=(res.record.sequence if res.record else None))

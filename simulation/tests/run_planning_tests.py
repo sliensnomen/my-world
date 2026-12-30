@@ -299,6 +299,8 @@ def check_p06_subject_projection_whitelist_and_leaks():
               "axis": "custodian", "expected_value": "c", "method_ids": ["request_lamp"], "pending_review": False,
               "template_id": "gt-lamp-deliver-c"}]
     si = project_subject(subject_id="a", view=view, menu=menu, goals=goals, roles=("requester",))
+    assert set(si.to_dict()) == {"subject_id", "view", "menu", "goals", "intention", "plan", "templates", "roles",
+                                 "public_seq_hint"}, f"字段 subject_input_equal 主体输入顶层字段超集：{sorted(si.to_dict())}"
     assert isinstance(si, SubjectPlanInput) and si.subject_id == "a"
     si_json = si.to_json()
     for bad_key in ("ledger_digest", "world_state_digest", "branch_runtime_id", "history_ref", "ledger_version"):
@@ -514,7 +516,7 @@ def check_p11_four_value_choose_and_order_invariance():
                       [C("flag_b", "obj", "yes", True, 1)])
     s4 = _choose(_si_for_view(v4, plan=_mk_plan_pub("c0"), templates=lt))
     assert s4.selection_type == "conflict" and s4.guard_status == "Both" and s4.wait_reason == "conflict_guard" and \
-        s4.end_reason is None, f"字段 P11_both_conflict Both 必须冲突待审：{s4.to_dict()}"
+        s4.end_reason is None, f"字段 guard_status Both 必须冲突待审不得走 else：{s4.to_dict()}"
 
     # 5) 全 False 仅允许显式 else；无 else 保持等待
     v5 = view_for_tag("ff", [C("flag_a", "obj", "yes", True, 1)], [C("flag_b", "obj", "yes", True, 1)])
@@ -672,6 +674,14 @@ def check_p14_applied_intention_only_deferred_and_window_basis():
             assert st.wait_reason == "window_closed_at_perceived_time"
         last_vw, last_ar, last_inten = vw, ar_win, inten_w
 
+    # 已消耗意向不得二次读取：提交一次真实发信后，未重新 review 时 current_public_intention 必须为 None
+    mgr_c, br_c, _ = fx.make_lamp_world()
+    sess_c = PlanSession.start(mgr_c, str(br_c.history_id), config=fx.build_session_config("cooperate"))
+    sess_c.review("a")
+    sess_c.commit_step(sess_c.preview_step("a").ticket)
+    assert sess_c.current_public_intention("a") is None, \
+        "字段 applied_intention_only 已消耗的发信意向不得在未重新 review 时重复返回"
+
     # 意向与当前节点办法不一致 -> need_review 不改写赢家
     pl_t = _mk_plan_pub("att", template_id="t-win")
     mismatch_inten = dict(last_inten, method_id="other-method", action_type="custody_transfer",
@@ -700,6 +710,11 @@ def check_p15_role_policy_blocks_silent_b_via_real_pr08():
         f"字段 P15_silent_b_role_basis 沉默乙须由 PR08 角色不适格给出不可办理：{ma}"
     assert sess.current_public_intention("b") is None and sess.preview_step("b").ticket is None, \
         "沉默乙不得产生 hand_to_A 写票"
+    si_b = sess.build_subject_plan_input("b")
+    b_learned_ids = {"pt-help-handover", "pt-decline-request"}
+    learned_tids = {t["template"]["template_id"] for t in si_b.templates}
+    assert not (learned_tids - b_learned_ids), \
+        f"字段 repertoire_boundary 主体输入不得混入本人已学清单以外的模板：{learned_tids}"
 
 
 def check_p16_choose_step_pure_signature_and_ast_boundary():
@@ -767,6 +782,9 @@ def check_p17_acceptance_a01_to_a04():
     _assert_oracle("A03", r03.oracle, "A03")
     assert r03.notes["a_t3"]["selection_type"] != "attempt" and r03.notes["a_t3"]["end_reason"] is not None
     assert "refus" not in (r03.notes["a_t3"]["end_reason"] or "").lower(), "字段 timeout_reason 沉默超时不准命名成拒信"
+    ge03 = r03.session.goal_entry("a", r03.notes["a_goal_t4"][0]["goal_id"])
+    assert ge03 is not None and ge03.state != "closed" and ge03.subjective_satisfied.value != "True", \
+        f"字段 goal_evidence_source 计划超时终止不得把 PR08 目标标为完成：{ge03.to_dict() if ge03 else None}"
 
     r04 = sc.run_a_case("A04")
     _assert_oracle("A04", r04.oracle, "A04")
@@ -777,9 +795,10 @@ def check_p17_acceptance_a01_to_a04():
 def check_p18_acceptance_a05_to_a08_and_hidden_fields():
     import planning_scenarios as sc
     r05 = sc.run_a_case("A05")
+    assert r05.oracle["attempts"] and r05.oracle["attempts"][0] == "B>A:Committed" and \
+        r05.oracle["commits"] and r05.oracle["commits"][0] == "B>A" and r05.oracle["final_custodian"] == "A", \
+        f"字段 committed_prefix 第一次交接成功不得被后续失败撤销或跳过规则：{r05.oracle}"
     _assert_oracle("A05", r05.oracle, "A05")
-    assert r05.oracle["attempts"][0] == "B>A:Committed" and r05.oracle["final_custodian"] == "A", \
-        "字段 committed_prefix 第一次交接成功不得被第二次失败撤销"
     assert r05.oracle["final_custodian"] == "A" and r05.oracle["commits"] == ["B>A"], \
         "字段 final_custodian A05 最终保管人须为 A"
     # M16：计划路线终结或待反馈不等于 PR08 目标完成
@@ -833,11 +852,11 @@ def check_p19_acceptance_a09_to_a12_and_fault_counts():
     assert r11.notes["a11_reconcile_2"]["reconciled"] == 0
 
     r12 = sc.run_a_case("A12")
-    _assert_oracle("A12", r12.oracle, "A12")
     z = r12.notes["a12_zero_budget"]
     assert z["outcome"] == "step_budget_zero" and z["executed"] is False and z["exec_delta"] == 0 and not z["receipt_added"], \
         "字段 step_budget_zero 零步骤预算不执行不写回执"
     assert z["attempts_after_zero"] == ["B>A:Committed"], "字段 step_budget_zero 零预算不消耗第二次机会"
+    _assert_oracle("A12", r12.oracle, "A12")
 
 
 def check_p20_reconcile_locks_and_stale_tickets():
@@ -875,7 +894,10 @@ def check_p20_reconcile_locks_and_stale_tickets():
     # 已提交命令的同票重交在待核对锁下也须先对账（不绕过写锁）
     _expect_exc(PendingReconciliationError, lambda: sess.commit_step(sp_b.ticket), "pending_reconciliation_blocks_new_write")
 
-    r1 = sess.reconcile()
+    try:
+        r1 = sess.reconcile()
+    except Exception as e:
+        raise AssertionError(f"字段 external_effect_count 已写世界仅同步中断的尝试必须能 reconcile 完成：{type(e).__name__}: {e}") from e
     assert r1["reconciled"] == 1 and r1["pending"] == 0 and r1["changed"] is True
     assert br.runtime.execution_count() == exec_count_after_fault, "字段 external_effect_count 已写世界的核对恢复不得再执行一次事件"
     assert br.cognition.view_for("a").belief_status("custodian", "lamp", "a") is Status.TRUE
@@ -937,6 +959,15 @@ def check_p20_reconcile_locks_and_stale_tickets():
     else:
         raise AssertionError("字段 stale_ticket 视图已变旧票必须按过期拒绝")
     assert len(br4.cognition.messages()) == msgs_before_stale_commit, "字段 stale_ticket 被拒旧票不得产生任何新消息"
+
+    # 未投递请求在 T1 发出后，甲计划必须停在 await 等待（M02 入队未收/无回复不能穿墙走超时）
+    mgr5, br5, _ = fx.make_lamp_world()
+    sess5 = PlanSession.start(mgr5, str(br5.history_id), config=fx.build_session_config("cooperate"))
+    sess5.review("a")
+    sess5.commit_step(sess5.preview_step("a").ticket)
+    sp_wait_t1 = sess5.preview_step("a")
+    assert sp_wait_t1.step.selection_type == "wait" and sp_wait_t1.step.wait_reason == "awaiting_signal", \
+        f"字段 receiver_before_delivery 无回复且未到时限时必须停在 await 等待：{sp_wait_t1.step.to_dict()}"
 
 
 def check_p21_caller_boundaries_and_external_id_collision():
@@ -1002,6 +1033,34 @@ def check_p22_unresolved_result_no_fake_failure_and_goal_source():
     assert inst_b.node_id == "n_b_attempt_help", "Unresolved 停止有关结算，游标不前进到下一步"
     sp_again = sess.preview_step("b")
     assert sp_again.ticket is None and sp_again.step.selection_type != "attempt"
+
+    # PR03 返回 Error（工程故障）结果对象：进入待核对封锁，不写成世界内原因；恢复后经原 event_id 对账落定
+    from simulation.execution.records import ExecutionResult
+    from simulation.execution.identity import as_event_id
+    from simulation.planning import PendingReconciliationError
+    mgr_e, br_e, _ = fx.make_lamp_world(history_id="hist-pr03-error")
+    sess_e = PlanSession.start(mgr_e, str(br_e.history_id), config=fx.build_session_config("cooperate"))
+    sess_e.review("a")
+    sess_e.commit_step(sess_e.preview_step("a").ticket)
+    br_e.advance_clock(2)
+    br_e.deliver_due()
+    sess_e.review("b")
+    sp_be = sess_e.preview_step("b")
+    orig_exec_e = br_e.execute_event
+
+    def return_error_once(proposal, **kw):
+        br_e.execute_event = orig_exec_e
+        return ExecutionResult(status="Error", event_id=proposal.event_id, reasons=("injected engine fault",))
+    br_e.execute_event = return_error_once
+    _expect_exc(PendingReconciliationError, lambda: sess_e.commit_step(sp_be.ticket), "pending_reconciliation")
+    assert sess_e.has_pending_reconciliation and br_e.runtime.execution_count() == 0
+    _expect_exc(PendingReconciliationError, lambda: sess_e.commit_step(sp_be.ticket), "pending_reconciliation")
+    assert br_e.runtime.execution_count() == 0 and not [r for r in sess_e.plan_book.receipts if r.effect_kind == "event"]
+    # 未作用前缀未变 -> reconcile 以原 event_id 受控重试一次并正常落定
+    rec_e = sess_e.reconcile()
+    assert rec_e["reconciled"] == 1 and not sess_e.has_pending_reconciliation and br_e.runtime.execution_count() == 1
+    ev_rcpts = [r for r in sess_e.plan_book.receipts if r.effect_kind == "event"]
+    assert len(ev_rcpts) == 1 and ev_rcpts[0].result == "Committed", "Error 工程故障恢复后只记一次真实确认结果"
 
 
 def check_p23_b1_same_view_different_truth_a01_a05():
@@ -1093,6 +1152,24 @@ def check_p25_b3_correlation_negation_sender_claim_and_binding():
     assert sp.step.end_reason == "plan_route_timeout_unconfirmed" and \
         sp.step.end_reason != "plan_route_counterpart_refused", \
         f"字段 request_correlation 旧请求/否定/纯文本不得放行当前拒绝节点：{sp.step.to_dict()}"
+
+    # 同轴同请求号但命题取值不是“refused”（如 accepted）的回信不得被当作拒信
+    fx.deliver_external_message(br, sender="b", receiver="a",
+                                claims=(BeliefClaim("plan_reply", cur_req_code, "accepted", False, 2),),
+                                deliver_at=2, sent_time=2, update_mode="accept", tag="accept-not-refuse")
+    br.deliver_due()
+    from simulation.planning.policy import _eval_guard
+    # 在未收到真拒信的干净主体上核对精确取值匹配（subject 同为 rq-x，只区分命题 value 取值）
+    g_val_clean = Guard("g-val-clean", "message_match",
+                        (("axis", "plan_reply"), ("value", "refused"), ("subject", "rq-x")))
+    _, br_clean, _ = fx.make_lamp_world()
+    fx.deliver_external_message(br_clean, sender="b", receiver="a",
+                                claims=(BeliefClaim("plan_reply", "rq-x", "accepted", False, 1),),
+                                deliver_at=1, sent_time=1, update_mode="accept", tag="only-accepted")
+    br_clean.deliver_due()
+    v_clean, _ = _eval_guard(g_val_clean, view=br_clean.cognition.view_for("a"),
+                             goals=[], plan_params={"request_code": "rq-x"}, plan_goal_id="g1", subject_id="a")
+    assert v_clean is Status.FALSE, f"字段 refusal_preserved accepted 取值必须判 False：{v_clean}"
 
     # 注入只有当前请求号的正式拒信（经正确 update_mode accept）才进入拒绝分支
     fx.deliver_external_message(br, sender="b", receiver="a",
@@ -1563,6 +1640,60 @@ def check_p32_non_custody_archive_inquiry_mini_case():
         f"非库房询问收到结构化拒绝回信后应走对应终局：{r}"
 
 
+def check_p33_tiered_runner_and_native_guards():
+    import importlib.util, subprocess
+    spec = importlib.util.spec_from_file_location("tc_planning_check", ROOT / "tools" / "check.py")
+    tc = importlib.util.module_from_spec(spec)
+    sys.modules["tc_planning_check"] = tc
+    spec.loader.exec_module(tc)
+
+    assert "planning" in tc.CASE_SUITES and tc.CASE_SUITES["planning"] == (
+        "simulation/tests/run_planning_tests.py", "PLANNING_CASE_ID"), "字段 P33_case_registered planning case 套件注册不符"
+    mod_scripts = set(tc.build_plan("module", "planning").scripts)
+    required_mod = {
+        "simulation/tests/run_planning_tests.py", "simulation/tests/run_motivation_tests.py",
+        "simulation/tests/run_opportunity_tests.py", "simulation/tests/run_cognition_tests.py",
+        "simulation/tests/run_execution_tests.py", "simulation/tests/run_history_tests.py",
+    }
+    assert required_mod <= mod_scripts, f"字段 P33_module_plan module planning 须覆盖规划/动力/机会/认知/执行/历史：{mod_scripts}"
+    assert len(tc.FAST_SCRIPTS) == 9 and "simulation/tests/run_planning_tests.py" in tc.FAST_SCRIPTS
+    assert len(tc.FULL_SCRIPTS) == 19 and "simulation/tests/run_planning_tests.py" in tc.FULL_SCRIPTS
+    errs = tc.validate_manifest()
+    assert errs == [], f"字段 P33_manifest_consistent 工作流/文档/调度器清单对账失败：{errs}"
+
+    base_env = {k: v for k, v in os.environ.items()
+                if k not in ("PLANNING_FILTER", "PLANNING_CASE_ID", "GITHUB_ACTIONS", "PYTHONOPTIMIZE")}
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    script = str(ROOT / "simulation" / "tests" / "run_planning_tests.py")
+
+    def run_child(args=(), extra_env=None):
+        env = dict(base_env)
+        env.update(extra_env or {})
+        return subprocess.run([sys.executable, *args, script], cwd=str(ROOT), env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    p_exact = run_child(extra_env={"PLANNING_CASE_ID": "P01"})
+    assert p_exact.returncode == 0 and "PASS P01 " in p_exact.stdout and "PASS P02 " not in p_exact.stdout, \
+        f"字段 P33_native_exact PLANNING_CASE_ID=P01 须精确只跑 P01：{p_exact.stdout[-300:]}"
+
+    p_zero = run_child(extra_env={"PLANNING_CASE_ID": "P99"})
+    assert p_zero.returncode != 0 and "case_zero_match" in p_zero.stdout, "字段 P33_native_zero 不存在编号须非零且报 case_zero_match"
+    p_ambig = run_child(extra_env={"PLANNING_FILTER": "守卫", "PLANNING_CASE_ID": "P01"})
+    assert p_ambig.returncode != 0 and "ambiguous_filter" in p_ambig.stdout, "字段 P33_native_ambig 双筛选须拒绝"
+    p_ci = run_child(extra_env={"GITHUB_ACTIONS": "true", "PLANNING_CASE_ID": "P01"})
+    assert p_ci.returncode != 0 and "ci_filter_forbidden" in p_ci.stdout, "字段 P33_native_ci CI 下筛选必须拒绝"
+    p_opt = run_child(args=("-O",))
+    assert p_opt.returncode != 0 and "assertions_disabled" in (p_opt.stdout + p_opt.stderr), \
+        f"字段 P33_native_optimize -O 关闭断言必须非零退出：{(p_opt.stdout + p_opt.stderr)[-300:]}"
+
+    # 官方 CLI case planning P01 通路
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        pc = subprocess.run([sys.executable, "-B", "tools/check.py", "case", "planning", "P01", "--out-dir", td],
+                            cwd=str(ROOT), env=base_env, capture_output=True, text=True, timeout=60)
+        assert pc.returncode == 0, f"字段 P33_cli_case tools/check.py case planning P01 失败：{pc.stdout[-400:]}"
+
+
 CHECKS = [
     ('P01 冻结值对象深冻结与外部引用隔离', check_p01_frozen_value_objects_deep_isolation),
     ('P02 模板编译正例与规模上限显式配置', check_p02_template_compile_positive_and_limits),
@@ -1596,6 +1727,7 @@ CHECKS = [
     ('P30 C4 竞争尝试票过期与真实规则拒绝分列', check_p30_c4_competing_attempts_stale_vs_pr03_rejected),
     ('P31 D 四种有界运行方式业务终局对照与超时错过', check_p31_d_bounded_variants_and_budget_clock_forward_miss),
     ('P32 非库房档案询问与拒绝回信通用适配', check_p32_non_custody_archive_inquiry_mini_case),
+    ('P33 分级入口注册与原生筛选断言守卫', check_p33_tiered_runner_and_native_guards),
 ]
 
 
