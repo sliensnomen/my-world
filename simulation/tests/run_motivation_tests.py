@@ -2275,17 +2275,19 @@ def check_g53_overhead_comparison_and_report_denominators():
         book = MotivationBook(str(br.history_id), {sid: initial_ledger(sid, str(br.history_id)) for sid in subjects}, {})
         rule_checks_sum = 0
         delib_sum = 0
+        preview_calls_sum = 0
         versions_created = 0
         t0 = time.perf_counter()
 
         def review_subject(sid, phase):
-            nonlocal book, rule_checks_sum, delib_sum, versions_created
+            nonlocal book, rule_checks_sum, delib_sum, versions_created, preview_calls_sum
             v = br.cognition.view_for(sid)
             prof = replace(make_profile(), subject_id=sid)
             led = book.ledger_for(sid)
             inp = build_motivation_input(v, build_subject_input(v, km), prof, led, known_methods=km)
             prev = preview_decision(inp, strategy=MotivationStrategy(), templates=ts, methods=methods, time_capacity=1,
                                     trigger_kind="tick" if phase == "tick" else "explicit_review")
+            preview_calls_sum += 1
             rule_checks_sum += int(prev.metrics["rule_checks"])
             delib_sum += prev.deliberations
             ver_before = led.ledger_version
@@ -2326,6 +2328,7 @@ def check_g53_overhead_comparison_and_report_denominators():
         event_rule_checks = rule_checks_sum - base_rule_checks
         event_deliberations = delib_sum
         return {
+            "preview_calls_event_total": preview_calls_sum,
             "rule_checks_event_total": event_rule_checks, "deliberations_event_total": event_deliberations,
             "ledger_versions_created_in_events": versions_created, "ledger_version_sum_at_end": ledger_version_total,
             "normalized_storage_bytes": norm_bytes, "index_bytes": index_bytes,
@@ -2335,7 +2338,9 @@ def check_g53_overhead_comparison_and_report_denominators():
 
     lazy_cost = run_mode(True)
     full_cost = run_mode(False)
-    assert lazy_cost["deliberations_event_total"] > 0 and full_cost["deliberations_event_total"] >= lazy_cost["deliberations_event_total"] and \
+    assert lazy_cost["preview_calls_event_total"] == 4 and full_cost["preview_calls_event_total"] == 16 and \
+        lazy_cost["rule_checks_event_total"] < full_cost["rule_checks_event_total"] and \
+        lazy_cost["deliberations_event_total"] > 0 and full_cost["deliberations_event_total"] >= lazy_cost["deliberations_event_total"] and \
         lazy_cost["normalized_storage_bytes"] > 0 and lazy_cost["index_bytes"] > 0, \
         f"字段 G53_overhead_real_counts 开销须来自真实计数与序列化字节：{lazy_cost} vs {full_cost}"
 
@@ -2713,7 +2718,6 @@ def check_g57_r1_cross_manager_same_name_and_wrong_target_branch():
 
 
 def check_g58_r1_frozen_and_read_only_branch_apply_rejected():
-    from simulation.history.snapshot import HistorySnapshot
     prof = make_profile()
     mgr, br = make_history_branch("h-r1-frozen", letter=True)
     led0 = initial_ledger("officer", str(br.history_id))
@@ -2723,6 +2727,8 @@ def check_g58_r1_frozen_and_read_only_branch_apply_rejected():
                              methods=METHOD_INFOS_A, time_capacity=1)
     exec_before = len(br.runtime.execution_records())
     clock_before = br.runtime.clock().now
+    from simulation.history.snapshot import HistorySnapshot as _HS
+    active_doc_before_freeze = _HS.capture(br).document()  # 冻结前先存活动分支快照，供只读用例独立恢复 active 生命周期
     mgr.freeze(str(br.history_id))
     frozen_br = mgr.get(str(br.history_id))
     assert frozen_br.lifecycle == "frozen" and frozen_br.read_only is False
@@ -2736,10 +2742,10 @@ def check_g58_r1_frozen_and_read_only_branch_apply_rejected():
         frozen_br.lifecycle == "frozen" and led0.ledger_version == 0, \
         "字段 G58_no_claim_pr05_state_rewritten 只拒绝应用且不声称或造成 PR05 物理状态改写"
 
-    doc = HistorySnapshot.capture(frozen_br).document()
-    ro_mgr = HistoryManager.from_snapshot(doc, purpose="read_only")
+    ro_mgr = HistoryManager.from_snapshot(active_doc_before_freeze, purpose="read_only")
     ro_br = ro_mgr.get(str(br.history_id))
-    assert ro_br.read_only is True
+    assert ro_br.read_only is True and ro_br.lifecycle == "active", \
+        f"字段 G58_fixture_read_only_active_lifecycle 只读用例须在 active 生命周期分支上隔离核验 read_only 守卫：{ro_br.lifecycle}"
     v_ro = ro_br.cognition.view_for("officer")
     led_ro = initial_ledger("officer", str(ro_br.history_id))
     inp_ro = build_input_for(v_ro, prof, led_ro, infos=METHOD_INFOS_A)
