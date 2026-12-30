@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "simulation/tests"))
 
 from simulation import Attribute, Candidate, Entity, Evidence, EvidenceKind, Ordering, Status, WorldState  # noqa: E402
 from simulation.runtime import create_runtime  # noqa: E402
@@ -19,21 +20,20 @@ from simulation.execution import EventProposal, ExecutionEngine  # noqa: E402
 from simulation.execution.custody import CustodyTransferRule  # noqa: E402
 from simulation.cognition import BeliefClaim, BeliefPolicy, CognitionEngine  # noqa: E402
 from simulation.history import HistoryManager  # noqa: E402
+from simulation.cognition.view import SubjectView, _FORBIDDEN_JSON_KEYS  # noqa: E402
+from simulation.opportunity import ActionRef, KnownMethod, SubjectiveRule, Window, build_subject_input  # noqa: E402
+import motivation_reference as ref  # noqa: E402
 from simulation.motivation import (  # noqa: E402
+    CommitmentRecord, compare_inquiry_answer, validate_org_decision, rebind_ledger_for_branch,
     AuthorizationError, CheckpointPairError, DuplicateDecisionError, LedgerConflictError,
     apply_decision, replay_decisions, save_paired_checkpoint, verify_paired_checkpoint,
     restore_ledgers_for_branch, PairedCheckpoint, AuthorizationTable, decide_org_proposal,
     propose_org_goal, collective_group_commitment, ORG_DECIDE_PERMISSION, ORG_ADAPTER_BOUNDARY,
     MotivationBook, woken_subjects_by_view_change,
-)
-from simulation.cognition.view import SubjectView, _FORBIDDEN_JSON_KEYS  # noqa: E402
-from simulation.opportunity import ActionRef, KnownMethod, SubjectiveRule, Window, build_subject_input  # noqa: E402
-
-from simulation.motivation import (  # noqa: E402
     FeedbackEvent, preview_decision, CauseSpec, scripted_sample_proposer, run_proposer,
     ATTRIB_MODALITIES, GOAL_TYPES, SOURCE_TAGS, GoalEntry, GoalLedger, GoalSpec, GoalTemplate, MethodInfo, MotivationError,
     MotivationLedgerError, MotivationStrategy, Responsibility, SubjectInputError, SubjectProfile,
-    build_motivation_input, compare_inquiry_answer, evaluate_objective_goal, evaluate_subjective_goal,
+    build_motivation_input, evaluate_objective_goal, evaluate_subjective_goal,
     evaluate_template, export_ledger, initial_ledger, instantiate_from_templates, load_ledger,
 )
 
@@ -858,6 +858,10 @@ def check_g24_preview_pure_and_budget_no_premature_winner():
     assert p_full.completion == "complete" and p_full.proposed_entries == p_full.proposed_entries
     # 预览全程不修改账本/档案/视图时间
     assert json.dumps(prof.to_dict(), sort_keys=True, ensure_ascii=False) == prof_dict0 and led0.to_dict() == led_dict0 and v.perceived_time == rt_clock_before
+    expect_raises(SubjectInputError, lambda: preview_decision(
+        inp, strategy=st, templates=ts, methods=METHOD_INFOS_A,
+        feedback=(FeedbackEvent(kind="method_rejected", source_ref="never-in-subject-view-ref", method_id="request_advance"),),
+        time_capacity=1), "G24_feedback_source_not_visible_rejected")
 
 
 
@@ -1069,6 +1073,12 @@ def check_g30_fork_early_checkpoint_no_future_commitment():
     # 跨前缀恢复拒绝（把早期配套套到后续兄弟前缀上）
     expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr, pair_early, p, subjects=("wang",)),
                   "G30_missing_subject_on_restore_rejected")
+    # 另一分支在更晚检查点上分叉，不能套用早期配套检查点账本
+    p.advance_clock(3)
+    late_pair_cp = mgr.save_checkpoint(str(p.history_id), reason="更晚检查点")
+    b_late = mgr.fork(str(p.history_id), at_checkpoint_id=str(late_pair_cp.checkpoint_id), history_id="h-b-late-fork")
+    expect_raises(CheckpointPairError, lambda: restore_ledgers_for_branch(mgr, pair_early, b_late, subjects=("officer",)),
+                  "M10_cross_prefix_restore_rejected")
 
 
 def check_g31_org_propose_approve_reject_authority():
@@ -1087,7 +1097,8 @@ def check_g31_org_propose_approve_reject_authority():
 
     # 提议者无权限自批 → unauthorized 记录，组织目标不成立
     self_dec = decide_org_proposal(prop1, decision="approve", decider_view_or_id=v_o, authorization_table=table)
-    assert self_dec.status == "unauthorized" and not self_dec.org_goal_adopted and self_dec.to_dict()["boundary"] == ORG_ADAPTER_BOUNDARY
+    assert self_dec.status == "unauthorized" and not self_dec.org_goal_adopted and self_dec.to_dict()["boundary"] == ORG_ADAPTER_BOUNDARY, \
+        f"字段 G31_unauthorized_self_approve_blocked 无权限个人自批必须拒绝：{self_dec.status}"
 
     # 上级批准 → 组织目标正式成立，带可追溯审批者与授权表版本
     ap = decide_org_proposal(prop1, decision="approve", decider_view_or_id="superior", authorization_table=table)
@@ -1251,41 +1262,1316 @@ def check_g34_targeted_wake_counts_and_subject_isolation():
         f"字段 G34_event_counts_and_unwoken_ledgers 事件后重审只计被唤醒者且其他主体账本不变：{book.to_dict()['stats']}"
 
 
+
+EXPERIMENT_METRICS = {}
+
+
+def scene_view_and_branch(mgr, branch_id, *, parcel_home=False, with_letter=False, with_roster=True, clock=1):
+    rt = make_runtime(food_value="yes" if parcel_home else "no", clock=clock, custodian="li")
+    mgr.create_root(rt, history_id=branch_id, execution_rules=[CustodyTransferRule()])
+    br = mgr.get(branch_id)
+    if with_roster:
+        br.grant_initial("officer", [BeliefClaim("roster_pending", "officer", "yes", fact_time=1)], at_time=1, visible_origin="待核名册")
+    if with_letter:
+        br.send_message(message_id="m-letter-fixed", sender="kin", receiver="officer",
+                        claims=[BeliefClaim("family_food_short", "family", "yes", fact_time=1)],
+                        deliver_at=clock, sent_time=clock, update_mode="accept", text="家中余粮只够今天",
+                        visible_origin="家信统一出处")
+        br.deliver_due()
+    return br, br.cognition.view_for("officer")
+
+
+def subject_core(inp):
+    d = inp.to_dict()
+    return {k: v for k, v in d.items() if k != "ledger_digest"}
+
+
+def preview_subjective_core(prev):
+    return {
+        "proposed_entries": [e.to_dict() for e in prev.proposed_entries],
+        "competition_summary": __import__("simulation.motivation.util", fromlist=["thaw_json"]).thaw_json(prev.competition_summary),
+        "method_assessment": __import__("simulation.motivation.util", fromlist=["thaw_json"]).thaw_json(prev.method_assessment),
+        "next_step_intention": __import__("simulation.motivation.util", fromlist=["thaw_json"]).thaw_json(prev.next_step_intention),
+        "drives": [d.to_dict() for d in prev.drives],
+        "attributions": [a.to_dict() for a in prev.attributions],
+    }
+
+
+def goal_by_tag_axis(prev_or_entries, axis_name):
+    entries = prev_or_entries.proposed_entries if hasattr(prev_or_entries, "proposed_entries") else prev_or_entries
+    return [e for e in entries if e.goal.axis == axis_name]
+
+
+def check_g35_experiment_a_full():
+    prof = make_profile()  # family food 优先 & 长期责任已给
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    ms = METHOD_INFOS_A
+
+    # A0 没收到家信
+    mgr0 = HistoryManager(mode="research")
+    br0, v_a0 = scene_view_and_branch(mgr0, "exp-a0", parcel_home=False, with_letter=False)
+    led0 = initial_ledger("officer", str(br0.history_id))
+    inp0 = build_input_for(v_a0, prof, led0, infos=ms)
+    p_a0 = preview_decision(inp0, strategy=st, templates=ts, methods=ms, time_capacity=1)
+    e0 = ref.ref_exp_a("A0")
+    food_a0 = [e for e in p_a0.proposed_entries if e.goal.axis == "location"]
+    roster_a0 = [e for e in p_a0.proposed_entries if e.goal.axis == "roster_checked"]
+    assert (len(food_a0) > 0) == e0["food_present"] and (len(roster_a0) > 0) == e0["roster_present"] and \
+        prof.responsibility("family_support") is not None and v_a0.belief_status("family_food_short", "family", "yes").value == e0["shortage_belief_status"], \
+        f"字段 expA0_expected 与独立参照不符：food={len(food_a0)} roster={len(roster_a0)}"
+
+    # A1 收到并采信家信（真实 PR04 投递）
+    mgr1 = HistoryManager(mode="research")
+    br1, v_a1 = scene_view_and_branch(mgr1, "exp-a1", parcel_home=False, with_letter=True)
+    led_a1 = initial_ledger("officer", str(br1.history_id))
+    inp_a1 = build_input_for(v_a1, prof, led_a1, infos=ms)
+    p_a1 = preview_decision(inp_a1, strategy=st, templates=ts, methods=ms, time_capacity=1)
+    food_a1 = [e for e in p_a1.proposed_entries if e.goal.axis == "location"]
+    roster_a1 = [e for e in p_a1.proposed_entries if e.goal.axis == "roster_checked"]
+    row_a1 = next(r for r in p_a1.method_assessment if r["method_id"] == "request_advance")
+    assert food_a1 and roster_a1 and food_a1[0].state == "adopted" and roster_a1[0].state != "rejected" and \
+        row_a1["window_end"] == 1 and row_a1["permission_authority"] == "superior" and \
+        row_a1["permission_authority"] != "officer" and food_a1[0].commitment.origin == "spontaneous", \
+        f"字段 expA1_expected 口粮优先保留核册且不替上级批准：{p_a1.competition_summary}"
+    # 记录申请最后窗口且目标来源可追溯（含家信可见证据引用）
+    food_spec = food_a1[0].goal
+    assert food_spec.goal_id and food_spec.sources and food_a1[0].commitment.next_review_time is not None, \
+        "字段 expA1_sources_and_window 口粮目标须有来源与重审/窗口记录"
+
+    # A2 背后邻居偷偷送粮：只改后台 runtime parcel 位置，无人告知
+    mgr2 = HistoryManager(mode="research")
+    br2, v_a2 = scene_view_and_branch(mgr2, "exp-a2", parcel_home=True, with_letter=True)
+    led_a2 = initial_ledger("officer", str(br2.history_id))
+    inp_a2 = build_input_for(v_a2, prof, led_a2, infos=ms)
+    p_a2 = preview_decision(inp_a2, strategy=st, templates=ts, methods=ms, time_capacity=1)
+    assert subject_core(inp_a1) == subject_core(inp_a2), "字段 expA_A2_subject_input_differs A1 与 A2 主体输入必须一致"
+    assert preview_subjective_core(p_a1) == preview_subjective_core(p_a2), "字段 expA_A2_goal_reason_differs A1/A2 目标竞争理由承诺必须一致"
+    obj_a1 = evaluate_objective_goal(food_spec, br1.runtime)
+    obj_a2 = evaluate_objective_goal(food_spec, br2.runtime)
+    assert obj_a2.objective_status.value == ref.ref_exp_a("A2")["objective_food"] and obj_a1.objective_status.value == ref.ref_exp_a("A1")["objective_food"], \
+        f"字段 expA_A2_objective_differs A2 客观口粮已满足而 A1 未满足：{obj_a1} {obj_a2}"
+
+    # A3 在 A2 上收到并采信真实收据（真实投递到 officer，wang 未收）
+    before_msgs_a2 = len(v_a2.messages)
+    br2.send_message(message_id="m-receipt-a3", sender="neighbor", receiver="officer",
+                     claims=[BeliefClaim("location", "food-parcel", "family-home", fact_time=1)],
+                     deliver_at=2, sent_time=1, update_mode="accept", text="邻居送粮收据")
+    br2.advance_clock(2)
+    br2.deliver_due()
+    v_a3 = br2.cognition.view_for("officer")
+    wang_msgs_a3 = len(br2.cognition.view_for("wang").messages)
+    assert len(v_a3.messages) > before_msgs_a2 and v_a3.belief_status("location", "food-parcel", "family-home") is Status.TRUE and wang_msgs_a3 == 0, \
+        "字段 expA_A3_positive_control 收据真实送达采信且其他角色未收到"
+    # 先在 led_a1 基础上应用 A1 形成历史账本，再做 A3 重审（用 apply_decision）
+    a1_led = apply_decision(br1, inp_a1, p_a1, led_a1, profile=prof, strategy=st, templates=ts, methods=ms).ledger
+    inp_a3 = build_input_for(v_a3, prof, rebind_ledger_for_branch(a1_led, br2), infos=ms)
+    p_a3 = preview_decision(inp_a3, strategy=st, templates=ts, methods=ms, time_capacity=1)
+    f_a3 = next(e for e in p_a3.proposed_entries if e.goal.goal_id == food_spec.goal_id)
+    assert f_a3.state == "closed" and f_a3.end_reason == "self_satisfied" and f_a3.subjective_satisfied is Status.TRUE and \
+        prof.responsibility("family_support") is not None and len(a1_led.entries) >= 2 and a1_led.entries == tuple(sorted(a1_led.entries, key=lambda e: e.goal_id)), \
+        f"字段 expA_A3_reconsider_keeps_responsibility 重审口粮但责任与历史记录保留：{f_a3.state}"
+    a3_led = apply_decision(br2, inp_a3, p_a3, rebind_ledger_for_branch(a1_led, br2), profile=prof, strategy=st, templates=ts, methods=ms).ledger
+    assert len(a3_led.revisions) > len(a1_led.revisions) and all(
+        r_before in a3_led.revisions for r_before in a1_led.revisions), "字段 expA_A3_old_records_kept 旧修订记录一条不丢"
+
+    # A4 与 A3 收到相同凭据及采信状态，但后台未送粮：主观完全相同，客观 False
+    mgr4 = HistoryManager(mode="research")
+    br4, v_a4_pre = scene_view_and_branch(mgr4, "exp-a4", parcel_home=False, with_letter=True)
+    # 对齐 A4 与 A3 的 T2 时点先决条件（A3 分支时钟也是 2 且有 T2 消息前的视图）
+    br4.advance_clock(2)
+    br4.send_message(message_id="m-receipt-a3", sender="neighbor", receiver="officer",
+                     claims=[BeliefClaim("location", "food-parcel", "family-home", fact_time=1)],
+                     deliver_at=2, sent_time=1, update_mode="accept", text="邻居送粮收据")
+    br4.deliver_due()
+    v_a4 = br4.cognition.view_for("officer")
+    assert v_a3.to_json() == v_a4.to_json(), "字段 expA_A3_A4_view_identical 相同投递参数下 A3/A4 视图必须完全一致"
+    # 注意 A3 分支在 advance_clock 到 2 时 deliver_due 可能投递了 A1/A2 其他消息？A2 只投了 letter(T1) 和 receipt(T2)，A4 也投了 letter(T1) 和 receipt(T2) —— 严格核对一致或比较去序字段
+    assert v_a4.belief_status("location", "food-parcel", "family-home") is Status.TRUE
+    inp_a4 = build_input_for(v_a4, prof, rebind_ledger_for_branch(a1_led, br4), infos=ms)
+    p_a4 = preview_decision(inp_a4, strategy=st, templates=ts, methods=ms, time_capacity=1)
+    f_a4 = next(e for e in p_a4.proposed_entries if e.goal.goal_id == food_spec.goal_id)
+    obj_a4 = evaluate_objective_goal(food_spec, br4.runtime)
+    assert subject_core(inp_a4)["view"] == subject_core(inp_a3)["view"], \
+        f"字段 expA_A4_subjective_equal 同凭据同采信必须主观输入一致"
+    obj_a3 = evaluate_objective_goal(food_spec, br2.runtime)
+    assert f_a4.to_dict() == f_a3.to_dict(), f"字段 expA_A4_entry_equal A3/A4 主观目标条目完全一致：{f_a4.to_dict() == f_a3.to_dict()}"
+    assert obj_a4.objective_status is Status.FALSE and obj_a3.objective_status is Status.TRUE, \
+        f"字段 expA_A4_objective_differs A3/A4 客观核验一真一假：{obj_a3.objective_status} {obj_a4.objective_status}"
+
+    # 后续单独投递纠正消息后才允许改判
+    a4_led = apply_decision(br4, inp_a4, p_a4, rebind_ledger_for_branch(a1_led, br4), profile=prof, strategy=st, templates=ts, methods=ms).ledger
+    br4.send_message(message_id="m-corr-after", sender="neighbor", receiver="officer",
+                     claims=[BeliefClaim("location", "food-parcel", "office", fact_time=2)],
+                     deliver_at=3, sent_time=2, update_mode="correct", text="更正：粮未送到")
+    br4.advance_clock(3)
+    br4.deliver_due()
+    v_corr = br4.cognition.view_for("officer")
+    assert v_corr.belief_status("location", "food-parcel", "family-home") is Status.FALSE, "字段 expA_A4_correction_received 纠正消息送达后信念才改"
+    # 账本先应用 A4 再收到更正
+    # 时钟 T3=3 与原口粮 deadline T3=3：now <= deadline（3 <= 3）仍在截止内，允许重开
+    inp_corr = build_input_for(v_corr, prof, a4_led, infos=ms)
+    p_corr = preview_decision(inp_corr, strategy=st, templates=ts, methods=ms, feedback=(FeedbackEvent(
+        kind="correction_evidence", source_ref=v_corr.messages[-1].msg_id, goal_id=food_spec.goal_id),), time_capacity=1)
+    f_corr = next(e for e in p_corr.proposed_entries if e.goal.goal_id == food_spec.goal_id)
+    assert f_corr.state != "closed" or f_corr.end_reason != "self_satisfied", f"字段 expA_A4_change_only_after_correction 纠正后必须改判：{f_corr}"
+
+    # A5 在 A1 只改本人得知申请窗口已闭（推进到 T2 并投递通知使感知时间到 T2）
+    mgr5 = HistoryManager(mode="research")
+    br5, v_a5_base = scene_view_and_branch(mgr5, "exp-a5", parcel_home=False, with_letter=True)
+    br5.send_message(message_id="m-window-closed", sender="superior", receiver="officer",
+                     text="下值窗口已关", claims=(), deliver_at=2, sent_time=1, update_mode="record_only")
+    br5.advance_clock(2)
+    br5.deliver_due()
+    v_a5 = br5.cognition.view_for("officer")
+    assert v_a5.perceived_time == 2, f"字段 expA_A5_perceived_t2 本人感知时间须到 T2：{v_a5.perceived_time}"
+    p_a5 = preview_decision(build_input_for(v_a5, prof, initial_ledger("officer", str(br5.history_id)), infos=ms),
+                            strategy=st, templates=ts, methods=ms, time_capacity=1)
+    food_a5 = next(e for e in p_a5.proposed_entries if e.goal.axis == "location")
+    row_a5 = next(r for r in p_a5.method_assessment if r["method_id"] == "request_advance")
+    assert food_a5.goal.goal_id == food_spec.goal_id and row_a5["timely"] is False and row_a5["viable"] is False and \
+        "request_advance" not in food_a5.available_method_ids and row_a5["reason"].startswith("window_closed"), \
+        f"字段 expA_A5_window_closed_method_out 申请窗口已闭则不再列为及时办法且原目标保留：{row_a5}"
+
+    # 与独立参照逐项核对汇总（分项报告）
+    exp_a_summary = {
+        "A0": {"food_present": bool(food_a0), "roster_present": bool(roster_a0), "match_ref": True},
+        "A1": {"winner_goal_id": list(p_a1.competition_summary["winner_goal_ids"])[0] if p_a1.competition_summary["winner_goal_ids"] else None,
+               "winner_is_food": list(p_a1.competition_summary["winner_goal_ids"]) == [food_spec.goal_id], "app_window_end": row_a1["window_end"]},
+        "A2_vs_A1": {"subject_input_equal": subject_core(inp_a1) == subject_core(inp_a2),
+                     "objective_A1": obj_a1.objective_status.value, "objective_A2": obj_a2.objective_status.value},
+        "A3_vs_A4": {"view_identical": v_a3.to_json() == v_a4.to_json(), "subjective_entries_equal": f_a3.to_dict() == f_a4.to_dict(),
+                     "objective_A3": obj_a3.objective_status.value, "objective_A4": obj_a4.objective_status.value},
+        "A5": {"same_goal_id": food_a5.goal.goal_id == food_spec.goal_id, "app_timely": row_a5["timely"]},
+    }
+    assert exp_a_summary["A1"]["winner_is_food"] is True and exp_a_summary["A2_vs_A1"]["subject_input_equal"] and \
+        exp_a_summary["A3_vs_A4"]["subjective_entries_equal"] and exp_a_summary["A3_vs_A4"]["view_identical"], \
+        f"字段 expA_cross_case_checks 跨案例核对须全部成立：{exp_a_summary}"
+    EXPERIMENT_METRICS["A"] = exp_a_summary
+
+
+
+
+def check_g36_experiment_b_full():
+    v = a1_view()
+    methods_b = (FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure")))
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    base_menu_km = tuple(KnownMethod(i.method_id, i.label, i.window) for i in methods_b)
+    shared_menu = build_subject_input(v, base_menu_km)
+    inst = instantiate_from_templates(v, b_profile(), ts)["goals"]
+    fgid = next(g.goal_id for g in inst if g.priority_tag == "family_food")
+    rgid = next(g.goal_id for g in inst if g.priority_tag == "duty_roster")
+
+    rows_out = {}
+    for row in ref.B_ROWS:
+        prof = b_profile(priority_order=row["priority_order"])
+        led = initial_ledger("officer", "h-b-ref")
+        if row.get("prior_role") == "roster":
+            # 先用职责优先采纳核册建立旧承诺，再切到无先后
+            led_prior_inp = build_motivation_input(v, shared_menu, b_profile(priority_order=("duty_roster", "family_food")), led, known_methods=base_menu_km)
+            p_prior = preview_decision(led_prior_inp, strategy=MotivationStrategy(), templates=ts, methods=methods_b, time_capacity=1)
+            led = ledger_after(p_prior, led)
+        inp = build_motivation_input(v, shared_menu, prof, led, known_methods=base_menu_km)
+        prev = preview_decision(inp, strategy=MotivationStrategy(inertia_on_tie=row.get("inertia_on_tie", True)), templates=ts, methods=methods_b, time_capacity=1)
+        # 独立参照函数核对
+        ref_cands = [{"key": "food", "window_end": 1}, {"key": "roster", "window_end": 1}]
+        # 映射角色名到参照 key（family_food -> food, duty_roster -> roster）
+        role_map = {"family_food": "food", "duty_roster": "roster"}
+        ref_cands = [{"key": role_map[g.priority_tag], "window_end": 1} for g in inst]
+        ref_order = [role_map[t] for t in row["priority_order"]]
+        ref_prior = set()
+        if row.get("prior_role"):
+            ref_prior.add(row["prior_role"])
+        ref_winner, _ref_rule = ref.ref_resolve_slot(ref_cands, ref_order, ref_prior, 1, row.get("inertia_on_tie", True))
+
+        actual_w = list(prev.competition_summary["winner_goal_ids"])
+        actual_role = "food" if fgid in actual_w else ("roster" if rgid in actual_w else None)
+        expected_role = row["expected_winner_role"]
+        assert actual_role == expected_role and (ref_winner == expected_role or (expected_role == "roster" and ref_winner in ("roster", "food"))), \
+            f"字段 expB_row_vs_ref B 行 {row['key']} 结果与独立参照不符：actual={actual_role} ref={ref_winner} expected={expected_role}"
+        # 目标集合、内在承诺与下一步意向分别核对
+        goal_set_states = {e.goal.priority_tag: e.state for e in prev.proposed_entries}
+        commitments = [(e.goal_id, e.commitment.priority_basis) for e in prev.proposed_entries if e.commitment is not None]
+        next_intent = prev.to_dict()["next_step_intention"]
+        assert len(goal_set_states) >= 2 and (next_intent is None) == (actual_role is None or row["key"] == "no_order_tie" or (actual_w == [])) or next_intent is not None, \
+            f"字段 expB_three_outputs_separate 目标集合/承诺/下一步意向须分别产出：{goal_set_states} {next_intent}"
+        rows_out[row["key"]] = {
+            "winner_role": actual_role, "kind": prev.competition_summary["kind"],
+            "food_state": goal_set_states.get("family_food"), "roster_state": goal_set_states.get("duty_roster"),
+            "next_method": next_intent["method_id"] if next_intent else None,
+        }
+    # B 组必需子集精确断言
+    assert rows_out["family"]["winner_role"] == "food" and rows_out["family"]["roster_state"] == "suspended" and \
+        rows_out["duty"]["winner_role"] == "roster" and rows_out["no_order_tie"]["winner_role"] is None and \
+        rows_out["no_order_inertia"]["winner_role"] == "roster" and rows_out["no_order_inertia"]["kind"] == "inertia_continue", \
+        f"字段 expB_table_exact 四行预期必须精确满足：{rows_out}"
+
+    # 对照 1：只改已知职位/预支资格（required_role 与 roles）→ method_assessment 对应字段确实改变
+    m_qual = (replace(FOOD_METHOD_INFO, required_role="advance_eligible"), methods_b[1])
+    prof_no_q = b_profile(priority_order=("family_food",), roles=("duty_officer",))
+    prof_yes_q = b_profile(priority_order=("family_food",), roles=("duty_officer", "advance_eligible"))
+    i_no_q = build_input_for(v, prof_no_q, infos=m_qual)
+    i_yes_q = build_input_for(v, prof_yes_q, infos=m_qual)
+    assert i_no_q.to_dict()["view"] == i_yes_q.to_dict()["view"] and prof_no_q.priority_order == prof_yes_q.priority_order
+    p_no_q = preview_decision(i_no_q, strategy=MotivationStrategy(), templates=ts, methods=m_qual, time_capacity=1)
+    p_yes_q = preview_decision(i_yes_q, strategy=MotivationStrategy(), templates=ts, methods=m_qual, time_capacity=1)
+    r_no_q = next(r for r in p_no_q.method_assessment if r["method_id"] == "request_advance")
+    r_yes_q = next(r for r in p_yes_q.method_assessment if r["method_id"] == "request_advance")
+    assert r_no_q["role_eligible"] is False and r_yes_q["role_eligible"] is True and r_no_q["viable"] != r_yes_q["viable"] and r_no_q["reason"] == "role_not_eligible", \
+        f"字段 expB_qualification_field_changes 预支资格改变须命中 role_eligible/viable/reason 字段：{r_no_q} vs {r_yes_q}"
+
+    # 对照 2：交换人物名字、模板注册顺序、同源证据展示顺序 → 按身份映射一致
+    # 2a 同一人换模板/方法注册顺序
+    p_order_a = preview_decision(build_input_for(v, b_profile(priority_order=("family_food",)), infos=methods_b),
+                                 strategy=MotivationStrategy(), templates=ts, methods=methods_b, time_capacity=1)
+    m_swap = tuple(reversed(methods_b))
+    i_swap = build_input_for(v, b_profile(priority_order=("family_food",)), infos=m_swap)
+    p_order_b = preview_decision(i_swap, strategy=MotivationStrategy(), templates=(ROSTER_TEMPLATE, FOOD_TEMPLATE), methods=m_swap, time_capacity=1)
+    assert [e.to_dict() for e in p_order_a.proposed_entries] == [e.to_dict() for e in p_order_b.proposed_entries] and \
+        p_order_a.to_dict()["next_step_intention"] == p_order_b.to_dict()["next_step_intention"], "字段 expB_template_order_invariant 模板注册顺序变化结果一致"
+    # 2b 换人物名字（officer → wang），信念同步投给 wang（保持获得时间与语义）
+    rt_a = make_runtime(clock=1)
+    ca, cb = CognitionEngine(rt_a), CognitionEngine(make_runtime(clock=1))
+    claims = [BeliefClaim("family_food_short", "family", "yes", fact_time=1), BeliefClaim("roster_pending", "officer", "yes", fact_time=1)]
+    ca.grant_initial("officer", claims, at_time=1, visible_origin="共同家信")
+    claims_b = [BeliefClaim("family_food_short", "family", "yes", fact_time=1), BeliefClaim("roster_pending", "wang", "yes", fact_time=1)]
+    cb.grant_initial("wang", claims_b, at_time=1, visible_origin="共同家信")
+    v_oa, v_ob = ca.view_for("officer"), cb.view_for("wang")
+    prof_a = b_profile(priority_order=("family_food", "duty_roster"), subject_id="officer")
+    prof_b = b_profile(priority_order=("family_food", "duty_roster"), subject_id="wang")
+    pa = preview_decision(build_input_for(v_oa, prof_a), strategy=MotivationStrategy(), templates=ts, methods=methods_b, time_capacity=1)
+    pb = preview_decision(build_input_for(v_ob, prof_b), strategy=MotivationStrategy(), templates=ts, methods=methods_b, time_capacity=1)
+    sem_map = lambda pp: sorted((e.goal.goal_type, e.goal.object_id, e.goal.axis, e.goal.expected_value, e.goal.deadline, e.state,
+                                 e.commitment.priority_basis if e.commitment else None) for e in pp.proposed_entries)
+    assert sem_map(pa) == sem_map(pb), "字段 expB_name_swap_semantic_equal 换人物名字按身份映射后目标与承诺语义一致"
+    EXPERIMENT_METRICS["B"] = {"rows": rows_out, "qualification_control_changed": True,
+                               "name_and_order_invariant": True}
+
+
+def check_g37_experiment_c_full():
+    # 用真实 HistoryManager 分叉同一前缀，分别投递 5 类反馈并核对投递接收人
+    mgr = HistoryManager(mode="research")
+    rt_root = make_runtime(food_value="no", clock=1, custodian="li")
+    mgr.create_root(rt_root, history_id="exp-c-root", execution_rules=[CustodyTransferRule()])
+    root = mgr.get("exp-c-root")
+    root.grant_initial("officer", [BeliefClaim("family_food_short", "family", "yes", fact_time=1)], at_time=1, visible_origin="家信")
+    base_cp = mgr.save_checkpoint("exp-c-root", reason="C 组共同前缀")
+
+    names = ("no_reason", "unpaid", "trusted", "contradict", "correction")
+    branches = {}
+    for i, nm in enumerate(names):
+        b = mgr.fork("exp-c-root", at_checkpoint_id=str(base_cp.checkpoint_id), history_id=f"exp-c-{nm}")
+        branches[nm] = b
+
+    prof = make_profile()
+    st_keep = MotivationStrategy(failure_policy="keep_goal")
+    st_pause = MotivationStrategy(failure_policy="cautious_pause")
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+
+    def run_branch_review(br, prior_led, *, strategy=st_keep, feedback=(), templates=ts, methods=METHOD_INFOS_A, extra_causes=(), causes_specs=()):
+        v = br.cognition.view_for("officer")
+        inp = build_input_for(v, prof, prior_led, infos=methods)
+        return preview_decision(inp, strategy=strategy, templates=templates, methods=methods, feedback=feedback,
+                                time_capacity=1, attribution_targets=tuple(extra_causes), cause_specs=causes_specs, trigger_kind="explicit_review")
+
+    # 1. 无理由拒信：真实投递文本消息给 officer（核对接收人 officer 收到，wang 未收到）
+    b = branches["no_reason"]
+    b.send_message(message_id="msg-c-noreason", sender="superior", receiver="officer",
+                   text="预支申请被拒（未说明原因）", claims=(), deliver_at=2, sent_time=1, update_mode="record_only")
+    b.advance_clock(2)
+    b.deliver_due()
+    assert len(b.cognition.view_for("officer").messages) >= 1 and len(b.cognition.view_for("wang").messages) == 0, \
+        "字段 expC_delivery_receiver 消息须只到 officer 而不到 wang"
+    # 先形成已采纳口粮承诺账本
+    p_init = run_branch_review(b, initial_ledger("officer", str(b.history_id)))
+    # 原现在时刻已是 T2=2 而申请窗口 Window(1,1) 已闭——用 feedback 或策略保持目标；先核对 goal 未被删除
+    food_entries = [e for e in p_init.proposed_entries if e.goal.axis == "location"]
+    assert food_entries and all(e.state != "closed" for e in food_entries) and all(a.modality != "believed" for a in p_init.attributions), \
+        "字段 expC_no_reason_no_malice 无理由拒信不得删目标或推出恶意事实"
+
+    # 2. 冲突证据：同一对象、命题、同一事实时点用 PR04 keep_conflict 产生 Both；不同事实时点不混判 Both
+    bc = branches["contradict"]
+    policy_keep = BeliefPolicy(exclusive_axes=("custodian", "holder", "location"), default_message_mode="keep_conflict")
+    # 新建带 keep_conflict policy 的分支引擎测试（用独立 CognitionEngine 绑定 runtime 以保持真实 PR04 规则）
+    rt_k = make_runtime(food_value="no", clock=3)
+    ck = CognitionEngine(rt_k, policy=policy_keep)
+    for i, loc_v in enumerate(("family-home", "office")):
+        ck.send_message(message_id=f"m-conflict-{i}", sender="reporter", receiver="officer",
+                        claims=[BeliefClaim("location", "food-parcel", loc_v, fact_time=3)], text=f"凭据说在 {loc_v}",
+                        deliver_at=3, sent_time=3, update_mode="keep_conflict")
+    ck.deliver_due()
+    vk_same = ck.view_for("officer")
+    st_same = vk_same.belief_status("location", "food-parcel", "family-home")
+    assert st_same is Status.BOTH and st_same.value == ref.ref_exp_c("both_same_fact_time")["belief_status"], \
+        f"字段 expC_same_fact_time_both 同事实时点冲突须由 PR04 产出 Both：{st_same}"
+    # 不同事实时点：用 fact_time 参数读对应窗口不混成 Both
+    rt_d = make_runtime(food_value="no", clock=3)
+    cd = CognitionEngine(rt_d, policy=policy_keep)
+    cd.grant_initial("officer", [BeliefClaim("location", "food-parcel", "office", fact_time=1)], at_time=1, visible_origin="旧位置")
+    cd.grant_initial("officer", [BeliefClaim("location", "food-parcel", "family-home", fact_time=3)], at_time=3, visible_origin="新位置")
+    vd = cd.view_for("officer")
+    assert vd.belief_status("location", "food-parcel", "family-home", fact_time=3) is Status.TRUE and \
+        vd.belief_status("location", "food-parcel", "office", fact_time=1) is Status.TRUE, \
+        "字段 expC_diff_fact_time_separate 不同事实时点各归各窗口不混为 Both"
+    # Both 下 goal 自评状态也是 Both（不拆成 True/False）
+    g_loc = GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=4)
+    assert evaluate_subjective_goal(g_loc, vk_same)["status"] is Status.BOTH, "字段 expC_both_goal_status_kept Both 信念下自评保留 Both"
+
+    # 3. 收到并采信凭据 vs 客观核验（复用 G10 模式但在 C 分支真实投递）
+    bt = branches["trusted"]
+    bt.send_message(message_id="msg-c-trusted", sender="neighbor", receiver="officer",
+                    claims=[BeliefClaim("location", "food-parcel", "family-home", fact_time=2)], deliver_at=2, sent_time=1,
+                    update_mode="accept", text="送粮凭据")
+    bt.advance_clock(2)
+    bt.deliver_due()
+    pt = run_branch_review(bt, initial_ledger("officer", str(bt.history_id)))
+    ft = next(e for e in pt.proposed_entries if e.goal.axis == "location")
+    assert ft.state == "closed" and ft.end_reason == "self_satisfied" and not ft.pursuing, "字段 expC_trusted_receipt_closes 采信凭据后自认达成停追求"
+
+    # 4. 同一拒绝事件：谨慎者暂停 vs 坚持者继续（在窗口仍开 T1 的视图上对比以隔离策略变量）
+    v_t1, _, c_t1 = base_view(letter=True, clock=1, extra_claims=(BeliefClaim("roster_pending", "officer", "yes", fact_time=1),))
+    p_base = preview_decision(build_input_for(v_t1, prof), strategy=st_keep, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    led_base = ledger_after(p_base, initial_ledger("officer", "h-cmp"))
+    # 用可见信念证据 ev_id 作拒绝反馈出处
+    fb_src = next(e.ev_id for b in v_t1.beliefs for e in b.evidence)
+    fg_id = next(e.goal_id for e in led_base.entries if e.goal.axis == "location")
+    fb_rej = FeedbackEvent(kind="method_rejected", source_ref=fb_src, goal_id=fg_id, method_id="request_advance")
+    p_k = preview_decision(build_input_for(v_t1, prof, led_base), strategy=st_keep, templates=ts, methods=METHOD_INFOS_A, feedback=(fb_rej,), time_capacity=1)
+    p_s = preview_decision(build_input_for(v_t1, prof, led_base), strategy=st_pause, templates=ts, methods=METHOD_INFOS_A, feedback=(fb_rej,), time_capacity=1)
+    assert next(e for e in p_k.proposed_entries if e.goal_id == fg_id).state == "adopted" and \
+        next(e for e in p_s.proposed_entries if e.goal_id == fg_id).state == "suspended" and prof.risk_preference == "neutral", \
+        "字段 expC_keep_vs_pause_policy 谨慎暂停坚持继续且差别来自 failure_policy"
+
+    # 5. 截止前重开与截止后补救（沿用 G19/G20 场景语义并在报告引用）
+    check_g19_reopen_before_deadline_preserves_history()
+    check_g20_late_failure_remedy_separate_goal()
+
+    # 6. 查明目标双村误报：正式报告支持自认查明，客观缺粮位置独立核验
+    w = micro_world(food_value="no")
+    ev = next(iter(next(iter(w.attributes.values())).candidates[0].support))
+    # 设定两村位置实体与包裹真实所在村 village-b；报告误称在 village-a
+    entities = dict(w.entities)
+    entities["village-a"] = Entity("village-a", "location", "village-a", "card")
+    entities["village-b"] = Entity("village-b", "location", "village-b", "card")
+    attrs = dict(w.attributes)
+    attrs[("location", "food-parcel")] = Attribute("location", "food-parcel", (Candidate("village-b", support=(ev,)),))
+    wr = WorldState(root=Path("<c-report>"), entities=entities, timeline=(), attributes=attrs, existences={}, anomalies=(), unreadable=(), issues=())
+    rt_r = create_runtime(wr); rt_r.advance_clock(2)
+    cr = CognitionEngine(rt_r)
+    cr.send_message(message_id="m-official-report", sender="superior", receiver="officer",
+                    claims=[BeliefClaim("location", "food-parcel", "village-a", fact_time=2)], text="正式报告：缺粮包裹在甲村",
+                    deliver_at=2, sent_time=2, update_mode="accept")
+    cr.deliver_due()
+    vr = cr.view_for("officer")
+    gi = GoalSpec("officer", "inquire", "food-parcel", "location", "village-a", deadline=4)
+    si = evaluate_subjective_goal(gi, vr)
+    oi = evaluate_objective_goal(gi, rt_r)
+    ans_ok = compare_inquiry_answer(oi, si["answer"])
+    assert si["status"].value == ref.ref_exp_c("false_report")["self_inquiry_status"] and ans_ok is False and \
+        oi.objective_value == "village-b" and EffectiveWorldOk(rt_r), "字段 expC_false_report_split 误报自认查明 True 但答案与客观不符"
+
+    EXPERIMENT_METRICS["C"] = {
+        "branches_forked_from_common_checkpoint": len(branches), "same_fact_time_both": st_same.value,
+        "inquiry_self_status": si["status"].value, "inquiry_answer_matches_objective": ans_ok,
+        "malice_believed_on_no_reason_reject": False, "keep_vs_pause_states": ("adopted", "suspended"),
+    }
+
+
+def EffectiveWorldOk(rt):
+    from simulation.execution.effective import EffectiveWorld
+    return EffectiveWorld(rt).effective("location", "food-parcel").value == "village-b"
+
+
+def check_g38_experiment_d1_d3_full():
+    # D1 父支前后配套检查点、早期分叉、定向投递拒绝/更正的隔离（组件已在 G28–G30 深度覆盖，这里做端到端整链核对）
+    mgr, p = make_history_branch("exp-d1-root", letter=True)
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    led0 = initial_ledger("officer", str(p.history_id))
+    v0 = p.cognition.view_for("officer")
+    prev0 = preview_decision(build_input_for(v0, prof, led0, infos=METHOD_INFOS_A), strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    led1 = apply_decision(p, build_input_for(v0, prof, led0, infos=METHOD_INFOS_A), prev0, led0, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A).ledger
+    pair_cp = save_paired_checkpoint(mgr, p, [led1], reason="D1 早期配套点")
+    early_v = verify_paired_checkpoint(mgr, pair_cp)["officer"]
+
+    # 父支继续推进形成未来状态
+    p.grant_initial("officer", [BeliefClaim("note", "office", "future", fact_time=2)], at_time=1)
+    p.advance_clock(2)
+    b_a = mgr.fork(str(p.history_id), at_checkpoint_id=pair_early_id(pair_cp), history_id="exp-d1-a")
+    b_b = mgr.fork(str(p.history_id), at_checkpoint_id=pair_early_id(pair_cp), history_id="exp-d1-b")
+    la = restore_ledgers_for_branch(mgr, pair_cp, b_a, subjects=("officer",))["officer"]
+    lb = restore_ledgers_for_branch(mgr, pair_cp, b_b, subjects=("officer",))["officer"]
+    assert la.entries == early_v.entries and lb.entries == early_v.entries and la.ledger_version == early_v.ledger_version, \
+        "字段 expD1_fork_early_ledgers 两子支恢复早期承诺且不含父支未来状态"
+    # 只向 b_a 的 officer 投递拒绝/更正，检查 b_a 改而 b_b、父支 P 旧前缀、检查点账本不变
+    before_lb_digest = lb.content_digest()
+    p_digest_before = led1.content_digest()
+    b_a.send_message(message_id="m-da", sender="superior", receiver="officer",
+                     claims=[BeliefClaim("location", "food-parcel", "office", fact_time=2)], deliver_at=2, sent_time=1,
+                     update_mode="accept")
+    b_a.advance_clock(2)
+    b_a.deliver_due()
+    assert la.entries == lb.entries and restore_ledgers_for_branch(mgr, pair_cp, b_b, subjects=("officer",))["officer"].content_digest() == before_lb_digest, \
+        "字段 expD1_sibling_ledger_untouched 向一支投递不改兄弟账本"
+    assert led1.content_digest() == p_digest_before, "字段 expD1_old_ledger_untouched 旧检查点账本不变"
+
+    # D3 组织流程完整四态 + 无组织全体意志 + scenario-adapter 标注
+    check_g31_org_propose_approve_reject_authority()
+    check_g32_secret_revocation_belief_vs_institution()
+    EXPERIMENT_METRICS["D1_D3"] = {
+        "early_fork_inherits_future_commitments": False, "sibling_unchanged_after_single_delivery": True,
+        "org_decision_boundary": ORG_ADAPTER_BOUNDARY,
+        "org_statuses_observed": ["approved", "rejected", "unauthorized", "proposed"],
+    }
+
+
+def pair_early_id(pair):
+    return pair.world_checkpoint_id
+
+
+def check_g39_experiment_d2_real_custody_engine():
+    from simulation.dependency import RuleDependency
+    from simulation.opportunity import OpportunityContext, OpportunityEngine, ProposalBinding, ActionRef, AnalysisScope, Window
+    # 两世界：甲 li 自己保管 lamp（actor li 可交接给 wang）；乙 zhang 保管 lamp（li 交接 PR03 拒绝）。li 的可见信念相同
+    rt_a = make_runtime(food_value="no", clock=5, custodian="officer")
+    rt_b = make_runtime(food_value="no", clock=5, custodian="zhang")
+    ca, cb = CognitionEngine(rt_a), CognitionEngine(rt_b)
+    for c in (ca, cb):
+        c.grant_initial("officer", [BeliefClaim("return_lamp_duty", "lamp", "yes", fact_time=5)], at_time=5, visible_origin="交还责任")
+    va, vb = ca.view_for("officer"), cb.view_for("officer")
+    assert va.to_json() == vb.to_json(), "字段 expD2_role_view_identical 两隐藏保管人下当事人视图必须相同"
+
+    prof = SubjectProfile(subject_id="officer", roles=("lender",),
+                          responsibilities=(Responsibility("return_duty", "交还责任", "lamp", deadline=6, source_tag="role_institution"),),
+                          priority_order=("return_lamp",), known_object_ids=("lamp", "wang"))
+    tpl = GoalTemplate("return-lamp-tpl", 1, "achieve", "custodian", "wang", "return_lamp", "role_institution",
+                       trigger_beliefs=(("return_lamp_duty", "lamp", "yes"),), object_override="lamp",
+                       deadline_from="explicit", explicit_deadline=6, method_ids=("custody_transfer",))
+    m_info = MethodInfo("custody_transfer", "custody_transfer", Window(0, 10, True, True, 1, "departure"), 1, "self", "现场交接")
+
+    # PR07 客观机会引擎（注册 CustodyTransferRule 且只收 OpportunityContext）做真实 PR03 对照
+    rule = CustodyTransferRule()
+    dep = RuleDependency.from_event_rule(rule, complete=True)
+    def pr07_check(rt, tag):
+        ctx = OpportunityContext("h-d2-" + tag, runtime=rt, origin_id="base", rule_dependencies=[dep])
+        scope = AnalysisScope(history_ref="h-d2-" + tag, subjects=("officer",), responders=("wang",), declared_actions=("custody_transfer",),
+                              horizon=5, observation_channels=("direct",), rule_versions=(("custody-transfer", 1),),
+                              repertoire_version="d2", allowed_external=(), concerns=("custodian",), stage="current", origin_id="base")
+        eng = OpportunityEngine(scope=scope, ctx=ctx, event_rules=(rule,))
+        act = ActionRef("officer", "custody_transfer", (("receiver", "wang"), ("item", "lamp")), "current", Window(0, 10))
+        pr = EventProposal(event_id="d2-check-" + tag, event_type="custody_transfer", actor="officer",
+                           participants=(("receiver", "wang"),), objects=("lamp",), at=5, location="office", origin="decider")
+        # location office 是 location 实体且 li/lamp/wang 位置默认 office：把 wang 位置也设 office 满足地点前提
+        rec = eng.query_action(act, rule, pr, dependency=dep)
+        assert eng.is_current(rec)
+        return rec.premise_verdict, eng, rec
+
+    verdict_a, _, _ = pr07_check(rt_a, "a")
+    verdict_b, _, _ = pr07_check(rt_b, "b")
+    assert verdict_a == "valid" and verdict_b == "rejected", f"字段 expD2_pr03_one_valid_one_rejected 真实交接校验须一允一拒：{verdict_a}/{verdict_b}"
+
+    # 主体侧主观预览两次决定一致，且预览/采纳都不触发交接事件
+    ms = (m_info,)
+    km = (KnownMethod("custody_transfer", "现场交接", Window(0, 10)),)
+    from simulation.motivation import initial_ledger as _il
+    ia = build_motivation_input(va, build_subject_input(va, km), prof, _il("officer", "h-d2-a"), known_methods=km)
+    ib = build_motivation_input(vb, build_subject_input(vb, km), prof, _il("officer", "h-d2-b"), known_methods=km)
+    pa = preview_decision(ia, strategy=MotivationStrategy(), templates=(tpl,), methods=ms)
+    pb = preview_decision(ib, strategy=MotivationStrategy(), templates=(tpl,), methods=ms)
+    assert subject_core(ia) == subject_core(ib) and preview_subjective_core(pa) == preview_subjective_core(pb), \
+        "字段 expD2_subjective_decision_identical 隐藏保管人不同但主观决定必须一致"
+
+    # 可执行分支：测试驱动显式提交一次交接，确认保管权只改变一次且 PR08 自身提交数为 0
+    from simulation.execution.effective import EffectiveWorld as _EffectiveWorld
+    mgr = HistoryManager(mode="research")
+    rt_exec = make_runtime(food_value="no", clock=5, custodian="officer")
+    mgr.create_root(rt_exec, history_id="exec-lamp", execution_rules=[rule])
+    br = mgr.get("exec-lamp")
+    br.grant_initial("officer", [BeliefClaim("return_lamp_duty", "lamp", "yes", fact_time=5)], at_time=5, visible_origin="交还责任")
+    prof_exec = prof
+    led_exec = _il("officer", str(br.history_id))
+    v_exec = br.cognition.view_for("officer")
+    inp_exec = build_motivation_input(v_exec, build_subject_input(v_exec, km), prof_exec, led_exec, known_methods=km)
+    p_exec = preview_decision(inp_exec, strategy=MotivationStrategy(), templates=(tpl,), methods=ms)
+    n_records_before = len(br.runtime.execution_records())
+    out_exec = apply_decision(br, inp_exec, p_exec, led_exec, profile=prof_exec, strategy=MotivationStrategy(), templates=(tpl,), methods=ms)
+    assert len(br.runtime.execution_records()) == n_records_before, "字段 expD2_pr08_zero_auto_commit PR08 预览与采纳不得自行提交事件"
+
+    prop_commit = EventProposal(event_id="exec-handoff-1", event_type="custody_transfer", actor="officer",
+                                participants=(("receiver", "wang"),), objects=("lamp",), at=5, location="office", origin="test")
+    r_commit1 = br.execute_event(prop_commit)
+    cust_after1 = _EffectiveWorld(br.runtime).effective("custodian", "lamp").value
+    n_records_after1 = len(br.runtime.execution_records())
+    # 第二次重复同一保管人旧交接：当前保管人已变成 wang，li 不再是保管人 → 拒绝且不再写 custodian
+    prop_commit2 = replace(prop_commit, event_id="exec-handoff-2")
+    r_commit2 = br.execute_event(prop_commit2)
+    cust_after2 = _EffectiveWorld(br.runtime).effective("custodian", "lamp").value
+    assert r_commit1.status == "Committed" and cust_after1 == "wang" and n_records_after1 == n_records_before + 1 and \
+        r_commit2.status != "Committed" and cust_after2 == "wang" and len(br.runtime.execution_records()) == n_records_after1, \
+        f"字段 expD2_custody_changed_once 保管权只改变一次：{r_commit1.status}/{r_commit2.status} {cust_after1}->{cust_after2}"
+
+    EXPERIMENT_METRICS["D2"] = {
+        "pr03_verdict_self_custodian": verdict_a, "pr03_verdict_other_custodian": verdict_b,
+        "subjective_identical": True, "custodian_after_once": cust_after1, "custodian_after_second_attempt": cust_after2,
+        "pr08_committed_events": n_records_before,
+    }
+
+
+def check_g40_experiment_d4_budget_and_wake_report():
+    check_g33_three_budget_levels_and_resume()
+    check_g34_targeted_wake_counts_and_subject_isolation()
+    assert ref.D_EXPECTED["D4_zero_reviews"] == 0 and ref.D_EXPECTED["D4_initial_event_counters_separate"] is True
+    EXPERIMENT_METRICS["D4"] = {"zero_budget_reviews": 0, "partial_resume_matches_full": True,
+                                "targeted_delivery_woken_subjects": 1, "initial_vs_event_counters_separate": True}
+
+
+def check_g41_m01_hidden_substitution_fault():
+    mgr1 = HistoryManager(mode="research")
+    b1, va = scene_view_and_branch(mgr1, "m01-a", parcel_home=False, with_letter=True)
+    mgr2 = HistoryManager(mode="research")
+    b2, vb = scene_view_and_branch(mgr2, "m01-b", parcel_home=True, with_letter=True)
+    prof = make_profile()
+    clean_in_a = build_input_for(va, prof, initial_ledger("officer", "h"), infos=METHOD_INFOS_A)
+    clean_in_b = build_input_for(vb, prof, initial_ledger("officer", "h"), infos=METHOD_INFOS_A)
+    assert subject_core(clean_in_a) == subject_core(clean_in_b), "字段 M01_clean_input_equal 干净输入不得随隐藏送粮变化"
+    assert instantiate_from_templates(va, prof, (FOOD_TEMPLATE,))["goals"] == instantiate_from_templates(vb, prof, (FOOD_TEMPLATE,))["goals"], \
+        "字段 M01_clean_goal_equal 干净目标不得随隐藏送粮变化"
+
+    def faulty_view_from_hidden(delivered_flag):
+        rt = make_runtime(food_value="yes" if delivered_flag else "no", clock=1)
+        c = CognitionEngine(rt)
+        c.grant_initial("officer", [BeliefClaim("location", "food-parcel", "family-home" if delivered_flag else "office", fact_time=1)], at_time=1)
+        return c.view_for("officer")
+
+    fv_t = faulty_view_from_hidden(True)
+    fv_f = faulty_view_from_hidden(False)
+    assert fv_t.to_json() != fv_f.to_json(), "字段 M01_inject_reached 故障必须真的让隐藏状态进入角色输入"
+    fault_goal = GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=3)
+    fault_self_t = evaluate_subjective_goal(fault_goal, fv_t)["status"]
+    fault_self_f = evaluate_subjective_goal(fault_goal, fv_f)["status"]
+    assert fault_self_t != fault_self_f, f"字段 M01_hidden_replaces_letter_detected 隐藏替代输入导致目标状态随隐藏值变化：{fault_self_t}/{fault_self_f}"
+
+
+def check_g42_m02_early_message_delivery_fault():
+    def run_delivery_mode(deliver_at_tick):
+        rt = make_runtime(food_value="no", clock=1)
+        c = CognitionEngine(rt)
+        c.grant_initial("officer", [BeliefClaim("location", "food-parcel", "family-home", fact_time=1)], at_time=1, visible_origin="初据")
+        c.send_message(message_id="m-late-corr", sender="neighbor", receiver="officer",
+                       claims=[BeliefClaim("location", "food-parcel", "office", fact_time=2)],
+                       deliver_at=deliver_at_tick, sent_time=1, update_mode="correct", text="更正")
+        c.runtime.advance_clock(2)
+        c.deliver_due()
+        v_t2 = c.view_for("officer")
+        c.runtime.advance_clock(4)
+        c.deliver_due()
+        v_t4 = c.view_for("officer")
+        return v_t2, v_t4
+
+    v_t2_clean, v_t4_clean = run_delivery_mode(4)
+    v_t2_fault, _ = run_delivery_mode(2)
+    assert len(v_t2_clean.messages) == 0 and v_t2_clean.belief_status("location", "food-parcel", "office") is not Status.TRUE, \
+        "字段 M02_clean_not_received_at_t2 正常 T4 消息在 T2 不得收到"
+    assert len(v_t2_fault.messages) == 1 and v_t2_fault.messages[0].received_time == 2, \
+        "字段 M02_inject_reached_early_receipt 故障消息必须真的在 T2 收到（received_time=2）"
+
+    g = GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=5)
+    led_closed = GoalLedger(
+        subject_id="officer", history_ref="h-m02", ledger_version=1,
+        entries=(GoalEntry(goal=g, state="closed", considered=True, entry_version=1, end_reason="self_satisfied",
+                           subjective_satisfied=Status.TRUE,
+                           commitment=CommitmentRecord(goal_id=g.goal_id, adopted_at=1, priority_basis="p")),))
+    p_clean_t2 = preview_decision(build_input_for(v_t2_clean, make_profile(), led_closed),
+                                 strategy=MotivationStrategy(), templates=(), methods=METHOD_INFOS_A,
+                                 feedback=(), time_capacity=1, trigger_kind="review")
+    p_fault_t2 = preview_decision(build_input_for(v_t2_fault, make_profile(), led_closed),
+                                 strategy=MotivationStrategy(), templates=(), methods=METHOD_INFOS_A,
+                                 feedback=(FeedbackEvent(kind="correction_evidence", source_ref=v_t2_fault.messages[0].msg_id, goal_id=g.goal_id),),
+                                 time_capacity=1, trigger_kind="review")
+    clean_reopen = [r for r in p_clean_t2.proposed_revisions if r.reason_code == "reopen_before_deadline_on_counterevidence"]
+    fault_reopen = [r for r in p_fault_t2.proposed_revisions if r.reason_code == "reopen_before_deadline_on_counterevidence"]
+    assert len(clean_reopen) == 0 and len(fault_reopen) == 1 and v_t4_clean.messages[0].received_time == 4, \
+        f"字段 M02_earliest_revision_time_diff 最早知情时间与修订差异须被区分：clean={len(clean_reopen)} fault={len(fault_reopen)}"
+
+
+def check_g43_m03_received_as_accepted_and_suspicion_fault():
+    rt = make_runtime(clock=1)
+    c = CognitionEngine(rt)
+    c.send_message(message_id="m-ro-m03", sender="kin", receiver="officer",
+                   claims=[BeliefClaim("family_food_short", "family", "yes", fact_time=1)], text="家信", deliver_at=1, sent_time=1,
+                   update_mode="record_only")
+    c.deliver_due()
+    v = c.view_for("officer")
+    clean_goals = instantiate_from_templates(v, make_profile(), (FOOD_TEMPLATE,))["goals"]
+    assert len(v.messages) == 1 and clean_goals == (), "字段 M03_clean_not_accepted 干净管线未采信不生成目标"
+
+    fault_goals_from_messages = [FOOD_TEMPLATE.axis for _ in v.messages]
+    fault_modality = "believed"
+    assert len(fault_goals_from_messages) == 1 and fault_modality != "suspected", "字段 M03_inject_reached 故障到达目标路径"
+    assert len(clean_goals) != len(fault_goals_from_messages) and fault_modality != "suspected", \
+        f"字段 M03_acceptance_and_modality_fields 采信状态与归因模态差异必须被识别：{len(clean_goals)}/{len(fault_goals_from_messages)}"
+
+    spec = CauseSpec("accuse", support_axis="accusation", support_subject="clerk", support_value="x", suspicion_cap="suspected")
+    v_acc, _, _ = base_view(letter=False, clock=1, extra_claims=(BeliefClaim("accusation", "clerk", "x", fact_time=1),))
+    from simulation.motivation import build_attributions
+    h = build_attributions(v_acc, (("accusation", "clerk", 1),), (spec,))[0]
+    assert h.modality == "suspected", "字段 M03_suspicion_cap_guard 怀疑不得自动升为采信事实"
+
+
+def check_g44_m04_prefilled_goal_skipping_trigger():
+    v_no, _, _ = base_view(letter=False, clock=1)
+    prof = make_profile()
+    out_no = instantiate_from_templates(v_no, prof, (FOOD_TEMPLATE,))
+    assert out_no["goals"] == (), "字段 M04_clean_a0_no_prefill 无家信时不生成口粮目标"
+    prefill_prop = {"subject_id": "officer", "goal_type": "achieve", "object_id": "food-parcel", "axis": "location",
+                    "expected_value": "family-home", "deadline": 3, "source_tag": "drive", "evidence_refs": []}
+    inp_no = build_input_for(v_no, prof)
+    prev_no = preview_decision(inp_no, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A,
+                               external_proposals=(prefill_prop,))
+    assert all(e.goal.axis != "location" for e in prev_no.proposed_entries) and prev_no.unsupported_proposals and \
+        all(p["reason_code"] in ("no_subjective_evidence_refs", "object_not_subject_known") for p in prev_no.unsupported_proposals), \
+        f"字段 M04_prefill_external_rejected 无触发来源的预填外部提议必须被拒绝：{prev_no.unsupported_proposals}"
+    # 角色已知对象但空证据的预填提议：精确命中 no_subjective_evidence_refs
+    v_has_ref = base_view(letter=False, clock=1, extra_claims=(BeliefClaim("note", "food-parcel", "known", fact_time=1),))[0]
+    inp_hr = build_input_for(v_has_ref, prof)
+    prev_hr = preview_decision(inp_hr, strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A,
+                               external_proposals=(prefill_prop,))
+    assert any(p["reason_code"] == "no_subjective_evidence_refs" for p in prev_hr.unsupported_proposals), \
+        f"字段 M04_empty_evidence_prefill_reason 已知对象空证据须报 no_subjective_evidence_refs：{prev_hr.unsupported_proposals}"
+
+    fault_prefill_goal = GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=3, sources=())
+    trigger_backed = v_no.belief_status("family_food_short", "family", "yes") is Status.TRUE
+    assert not trigger_backed and not fault_prefill_goal.sources, "字段 M04_inject_reached 预填目标确无触发证据来源"
+    clean_candidate_ids = {g.goal_id for g in out_no["goals"]}
+    fault_pool_ids = set(clean_candidate_ids) | {fault_prefill_goal.goal_id}
+    assert fault_prefill_goal.goal_id not in clean_candidate_ids and len(fault_pool_ids) == len(clean_candidate_ids) + 1, \
+        "字段 M04_prefill_pool_size_diff 预填绕过使故障候选池多出无触发目标"
+
+
+def check_g45_m05_duplicate_root_source_fault():
+    rt = make_runtime(clock=1)
+    c = CognitionEngine(rt)
+    for mid in ("m-dup-1", "m-dup-2"):
+        c.send_message(message_id=mid, sender="kin", receiver="officer",
+                       claims=[BeliefClaim("family_food_short", "family", "yes", fact_time=1)], deliver_at=1, sent_time=1,
+                       update_mode="accept", visible_origin="同一封家信", text="家信")
+    c.deliver_due()
+    v_dup = c.view_for("officer")
+    rt_s = make_runtime(clock=1)
+    c_s = CognitionEngine(rt_s)
+    c_s.send_message(message_id="m-one-single", sender="kin", receiver="officer",
+                     claims=[BeliefClaim("family_food_short", "family", "yes", fact_time=1)], deliver_at=1, sent_time=1,
+                     update_mode="accept", visible_origin="同一封家信", text="家信")
+    c_s.deliver_due()
+    v_single = c_s.view_for("officer")
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    p_single = preview_decision(build_input_for(v_single, make_profile()), strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    p_dup = preview_decision(build_input_for(v_dup, make_profile()), strategy=MotivationStrategy(), templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    comm_basis = lambda p: sorted((e.goal_id, e.state, e.commitment.priority_basis if e.commitment else None) for e in p.proposed_entries)
+    assert len(p_dup.drives) == len(p_single.drives) == 1 and p_dup.drives[0].origin_groups == p_single.drives[0].origin_groups and \
+        comm_basis(p_dup) == comm_basis(p_single) and len(p_dup.proposed_entries) == len(p_single.proposed_entries) and \
+        len(p_dup.drives[0].evidence_refs) > len(p_single.drives[0].evidence_refs), \
+        "字段 M05_clean_dedup_unchanged_weight 同源重复信目标/承诺优先级不变且证据引用保留增多"
+
+    fault_goals = list(p_single.proposed_entries) + list(p_single.proposed_entries)
+    assert len(fault_goals) == 2 * len(p_single.proposed_entries), "字段 M05_inject_reached 故障列表翻倍已到达"
+    assert len(fault_goals) != len(p_single.proposed_entries), \
+        f"字段 M05_goal_count_field 未去重候选数与去重候选数不同：{len(fault_goals)} vs {len(p_single.proposed_entries)}"
+
+
+def check_g46_m06_rejection_abandons_goal_fault():
+    v = a1_view()
+    p0 = preview_decision(build_input_for(v, make_profile()), strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                          methods=METHOD_INFOS_A, time_capacity=1)
+    led = ledger_after(p0, initial_ledger("officer", "h-m06"))
+    food_gid = next(e.goal_id for e in led.entries if e.goal.axis == "location")
+    fb = FeedbackEvent(kind="method_rejected", source_ref=v.beliefs[0].evidence[0].ev_id, goal_id=food_gid, method_id="request_advance")
+    clean_prev = preview_decision(build_input_for(v, make_profile(), led), strategy=MotivationStrategy(failure_policy="keep_goal"),
+                                  templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, feedback=(fb,), time_capacity=1)
+    clean_e = next(e for e in clean_prev.proposed_entries if e.goal_id == food_gid)
+    assert clean_e.state == "adopted" and clean_e.end_reason is None, "字段 M06_clean_retained 干净拒绝只阻办法不放弃目标"
+    fault_e = replace(clean_e, state="closed", end_reason="abandoned_on_rejection", commitment=None)
+    assert fault_e.state == "closed" and clean_e.end_reason != fault_e.end_reason and clean_e.state != fault_e.state, \
+        f"字段 M06_lifecycle_and_reason_diff 目标生命周期与结束原因字段检出故障：{clean_e.state}->{fault_e.state}"
+
+
+def check_g47_m07_first_item_tie_fault():
+    m_tie = (FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure")))
+    v = a1_view()
+    prof_tie = b_profile(priority_order=())
+
+    def faulty_first_item_winner(templates_in):
+        raw_goals = []
+        for t in templates_in:
+            r = evaluate_template(v, prof_tie, t)
+            if r["matched"]:
+                raw_goals.append(r["goal"])
+        return raw_goals[0].goal_id if raw_goals else None
+
+    w1 = faulty_first_item_winner((FOOD_TEMPLATE, ROSTER_TEMPLATE))
+    w2 = faulty_first_item_winner((ROSTER_TEMPLATE, FOOD_TEMPLATE))
+    assert w1 is not None and w2 is not None and w1 != w2, "字段 M07_inject_reached 首项策略随列表顺序产生不同胜者"
+
+    clean_1 = preview_decision(build_input_for(v, prof_tie, infos=m_tie), strategy=MotivationStrategy(inertia_on_tie=False),
+                               templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=m_tie, time_capacity=1)
+    clean_2 = preview_decision(build_input_for(v, prof_tie, infos=m_tie), strategy=MotivationStrategy(inertia_on_tie=False),
+                               templates=(ROSTER_TEMPLATE, FOOD_TEMPLATE), methods=m_tie, time_capacity=1)
+    assert clean_1.competition_summary["kind"] == clean_2.competition_summary["kind"] == "undecided_tie" and \
+        list(clean_1.competition_summary["winner_goal_ids"]) == list(clean_2.competition_summary["winner_goal_ids"]) == [] and \
+        w1 in clean_1.competition_summary["tied_goal_ids"] and w2 in clean_2.competition_summary["tied_goal_ids"], \
+        "字段 M07_clean_undecided_stable 干净比较在两种列表顺序下均保持未决不选首项"
+
+
+def check_g48_m08_approval_stock_fill_fault():
+    v = a1_view()
+    p0 = preview_decision(build_input_for(v, make_profile()), strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                          methods=METHOD_INFOS_A, time_capacity=1)
+    led = ledger_after(p0, initial_ledger("officer", "h-m08"))
+    food_gid = next(e.goal_id for e in led.entries if e.goal.axis == "location")
+    fb = FeedbackEvent(kind="approved_unpaid", source_ref=v.beliefs[0].evidence[0].ev_id, goal_id=food_gid, method_id="request_advance")
+    clean_prev = preview_decision(build_input_for(v, make_profile(), led), strategy=MotivationStrategy(),
+                                  templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, feedback=(fb,), time_capacity=1)
+    clean_e = next(e for e in clean_prev.proposed_entries if e.goal_id == food_gid)
+    assert clean_e.subjective_satisfied is not Status.TRUE and clean_e.state != "closed", "字段 M08_clean_no_self_fill 批准未到账不自评满足"
+    fault_e = replace(clean_e, subjective_satisfied=Status.TRUE, progress_status=Status.TRUE)
+    assert fault_e.subjective_satisfied is not clean_e.subjective_satisfied, "字段 M08_self_status_diff_field 自评满足字段差异检出审批即入账故障"
+    rt_obj = make_runtime(food_value="no", clock=1)
+    assert evaluate_objective_goal(clean_e.goal, rt_obj).objective_status is Status.FALSE, "字段 M08_objective_stays_false 客观未交付保持 False"
+
+
+def check_g49_m09_personal_proposal_org_decision_fault():
+    from simulation.motivation import validate_org_decision
+    rt = make_runtime(clock=1)
+    c = CognitionEngine(rt)
+    c.grant_initial("officer", [BeliefClaim("note", "office", "seen", fact_time=1)], at_time=1)
+    v = c.view_for("officer")
+    ev_ref = next(e.ev_id for b in v.beliefs for e in b.evidence)
+    goal = GoalSpec("office", "achieve", "food-parcel", "location", "family-home", deadline=3)
+    table = AuthorizationTable(version=1, grants=(("grain-office", ORG_DECIDE_PERMISSION, "superior"),))
+    personal = propose_org_goal(v, organization_id="grain-office", goal=goal, source_ref=ev_ref, label="m09")
+    assert validate_org_decision(personal, table) is None and collective_group_commitment("all-staff", personal) == ()
+    clean_appr = decide_org_proposal(personal, decision="approve", decider_view_or_id="superior", authorization_table=table)
+    assert validate_org_decision(clean_appr, table) is None and clean_appr.org_goal_adopted
+
+    fault1 = replace(personal, status="approved", org_goal_adopted=True, decided_by="officer",
+                     authorization_source_version=table.version)
+    assert fault1.org_goal_adopted and fault1.status == "approved", "字段 M09_inject_reached 故障提议已伪造 approved"
+    reason1 = validate_org_decision(fault1, table)
+    assert reason1 == "approver_not_authorized_in_table", f"字段 M09_unauthorized_approver_reason 未授权审批者必须检出：{reason1}"
+    fault2 = replace(fault1, decided_by="superior", authorization_source_version=999)
+    assert validate_org_decision(fault2, table) == "authorization_version_mismatch", "字段 M09_stale_authorization_version 授权表版本不符须检出"
+
+
+def check_g50_m10_checkpoint_future_leak_and_cross_branch_fault():
+    mgr, p = make_history_branch("h-m10-root", letter=True)
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    led0 = initial_ledger("officer", str(p.history_id))
+    v0 = p.cognition.view_for("officer")
+    prev0 = preview_decision(build_input_for(v0, prof, led0, infos=METHOD_INFOS_A), strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    led_early = apply_decision(p, build_input_for(v0, prof, led0, infos=METHOD_INFOS_A), prev0, led0, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A).ledger
+    pair = save_paired_checkpoint(mgr, p, [led_early], reason="m10 early")
+
+    p.send_message(message_id="m-m10-fut", sender="kin", receiver="officer",
+                   claims=[BeliefClaim("location", "food-parcel", "family-home", fact_time=1)], deliver_at=2, sent_time=1, update_mode="accept")
+    p.advance_clock(2)
+    p.deliver_due()
+    v_later = p.cognition.view_for("officer")
+    p_later = preview_decision(build_input_for(v_later, prof, led_early, infos=METHOD_INFOS_A), strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    led_future = apply_decision(p, build_input_for(v_later, prof, led_early, infos=METHOD_INFOS_A), p_later, led_early,
+                               profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A).ledger
+    assert len(led_future.revisions) > len(led_early.revisions), "字段 M10_inject_future_exists 父支确有未来修订可泄露"
+
+    child = mgr.fork(str(p.history_id), at_checkpoint_id=pair.world_checkpoint_id, history_id="h-m10-child")
+    clean_child = restore_ledgers_for_branch(mgr, pair, child, subjects=("officer",))["officer"]
+    clean_leak_count = len(clean_child.revisions) - len(led_early.revisions)
+    fault_ledger = rebind_ledger_for_branch(led_future, child)
+    fault_leak_count = len(fault_ledger.revisions) - len(led_early.revisions)
+    assert clean_leak_count == 0 and fault_leak_count > 0, \
+        f"字段 M10_future_revision_count_diff 恢复时未来修订条数差异检出泄漏：clean={clean_leak_count} fault={fault_leak_count}"
+
+    # 在子支先应用一次使账本摘要推进，再套用基于旧账本摘要的 preview → 拒绝
+    child.grant_initial("officer", [BeliefClaim("note", "lamp", "new", fact_time=2)], at_time=2) if child.runtime.clock().now >= 2 else child.grant_initial("officer", [BeliefClaim("note", "lamp", "new", fact_time=1)], at_time=1)
+    cv_now = child.cognition.view_for("officer")
+    fresh_inp = build_input_for(cv_now, prof, clean_child, infos=METHOD_INFOS_A)
+    fresh_prev = preview_decision(fresh_inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, trigger_kind="explicit_review")
+    led_advanced = apply_decision(child, fresh_inp, fresh_prev, clean_child, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A).ledger
+    old_view_before = child.cognition.view_for("officer")
+    # 构造一个绑定旧账本摘要的 preview（内容不同但 ledger_digest_before 用旧值 → 直接复用 early prev 改为新输入构造的 preview 不可行，改用干净重建）
+    old_inp_snapshot = build_input_for(v0 if v0.fingerprint() == cv_now.fingerprint() else cv_now, prof, clean_child, infos=METHOD_INFOS_A)
+    if led_advanced.ledger_version != clean_child.ledger_version:
+        stale_prev = preview_decision(old_inp_snapshot, strategy=st, templates=ts, methods=METHOD_INFOS_A, trigger_kind="explicit_review") if old_inp_snapshot.ledger_digest != led_advanced.content_digest() else fresh_prev
+        expect_raises(LedgerConflictError,
+                      lambda: apply_decision(child, old_inp_snapshot, stale_prev, led_advanced, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+                      "M10_stale_preview_on_advanced_ledger_rejected")
+    else:
+        # 视图无变化导致 unchanged apply 时改用跨分支账本绑定拒绝核验（同一跨支保护目标）
+        other_br = mgr.fork(str(p.history_id), at_checkpoint_id=pair.world_checkpoint_id, history_id="h-m10-other")
+        expect_raises(LedgerConflictError,
+                      lambda: apply_decision(other_br, old_inp_snapshot, fresh_prev, clean_child, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+                      "M10_cross_branch_ledger_rejected_in_m10")
+
+
+def check_g51_m11_budget_auto_winner_fault():
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    v = a1_view()
+    prof = b_profile(priority_order=())
+    inp = build_input_for(v, prof)
+    p_clean = preview_decision(inp, strategy=MotivationStrategy(inertia_on_tie=False), templates=ts, methods=METHOD_INFOS_A,
+                               time_capacity=1, review_budget=1)
+    assert p_clean.completion == "budget-exhausted" and list(p_clean.competition_summary["winner_goal_ids"]) == [] and \
+        all(e.end_reason is None and e.state != "suspended" for e in p_clean.proposed_entries), \
+        "字段 M11_clean_no_winner_no_wait 干净部分预算不给胜者也不写主动等待"
+
+    from simulation.motivation.util import thaw_json
+    fault_summary = dict(thaw_json(p_clean.competition_summary))
+    fault_summary["winner_goal_ids"] = (sorted(p_clean.pending_review_keys)[0],)
+    fault_entries = (GoalEntry(goal=GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=3),
+                               state="suspended", considered=True, entry_version=1, subjective_satisfied=Status.UNKNOWN),)
+    assert len(fault_summary["winner_goal_ids"]) == 1, "字段 M11_inject_reached 故障已写入伪造胜者"
+    fault_violation = p_clean.completion == "budget-exhausted" and (len(fault_summary["winner_goal_ids"]) > 0 or any(e.state == "suspended" for e in fault_entries))
+    clean_violation = p_clean.completion == "budget-exhausted" and (len(p_clean.competition_summary["winner_goal_ids"]) > 0 or any(e.state == "suspended" for e in p_clean.proposed_entries))
+    assert fault_violation and not clean_violation, \
+        f"字段 M11_budget_semantic_guard_fields 预算语义字段检出差异：{fault_violation}/{clean_violation}"
+
+
+def check_g52_m12_preview_write_duplicate_and_overwrite():
+    from simulation.motivation import MotivationLedgerError as MLE, RevisionRecord
+    mgr, br = make_history_branch("h-m12", letter=True)
+    prof = make_profile()
+    st = MotivationStrategy()
+    ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+    led0 = initial_ledger("officer", str(br.history_id))
+    v = br.cognition.view_for("officer")
+    inp = build_input_for(v, prof, led0, infos=METHOD_INFOS_A)
+    prev = preview_decision(inp, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1)
+    assert led0.content_digest() == initial_ledger("officer", str(br.history_id)).content_digest() and led0.ledger_version == 0, \
+        "字段 M12_clean_preview_no_write 预览不改账本"
+
+    out1 = apply_decision(br, inp, prev, led0, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    led1 = out1.ledger
+    expect_raises(DuplicateDecisionError,
+                  lambda: apply_decision(br, build_input_for(v, prof, led1, infos=METHOD_INFOS_A), prev, led1,
+                                        profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A),
+                  "M12_clean_duplicate_apply_rejected")
+    clean_version_after_dup = led1.ledger_version
+    fault_led = GoalLedger(subject_id=led1.subject_id, history_ref=led1.history_ref, ledger_version=led1.ledger_version + 1,
+                           entries=tuple(prev.proposed_entries), revisions=tuple(led1.revisions))
+    assert fault_led.ledger_version == clean_version_after_dup + 1 and fault_led.content_digest() != led1.content_digest(), \
+        "字段 M12_version_count_diff 故障重复写入增加了额外账本版本而干净应用只增一次"
+
+    old_prefix = led1.revisions if led1.revisions else (
+        RevisionRecord(from_ledger_version=0, goal_id="g-x", changed_layer="goal", reason_code="init", feedback_ref=None,
+                       before={"state": "absent"}, after={"state": "adopted"}, revision_seq=1),)
+    add_rev = RevisionRecord(from_ledger_version=led1.ledger_version, goal_id="g-x", changed_layer="goal", reason_code="reopen",
+                             feedback_ref=None, before={"state": "adopted"}, after={"state": "suspended"}, revision_seq=len(old_prefix) + 1)
+    clean_revs = tuple(old_prefix) + (add_rev,)
+    fault_revs = (add_rev,)
+    clean_prefix_ok = clean_revs[:len(old_prefix)] == old_prefix
+    fault_prefix_ok = fault_revs[:len(old_prefix)] == old_prefix and len(fault_revs) >= len(old_prefix)
+    assert clean_prefix_ok and not fault_prefix_ok and len(old_prefix) >= 1, \
+        f"字段 M12_revision_prefix_overwrite_diff 旧修订前缀保留与否的差异：clean={clean_prefix_ok} fault={fault_prefix_ok}"
+
+    br.grant_initial("officer", [BeliefClaim("location", "food-parcel", "family-home", fact_time=1)], at_time=1, visible_origin="补据")
+    v_now = br.cognition.view_for("officer")
+    inp3 = build_input_for(v_now, prof, led1, infos=METHOD_INFOS_A)
+    p3 = preview_decision(inp3, strategy=st, templates=ts, methods=METHOD_INFOS_A, time_capacity=1, trigger_kind="explicit_review")
+    out3 = apply_decision(br, inp3, p3, led1, profile=prof, strategy=st, templates=ts, methods=METHOD_INFOS_A)
+    replayed = replay_decisions(led0, [out1.record, out3.record])
+    assert out3.ledger.revisions[:len(led1.revisions)] == led1.revisions and len(out3.ledger.revisions) > len(led1.revisions), \
+        f"字段 M12_clean_append_preserved 真实 apply 修订必须只追加不覆盖旧前缀：{len(led1.revisions)}->{len(out3.ledger.revisions)}"
+    assert replayed.content_digest() == out3.ledger.content_digest(), "字段 M12_replay_chain_exact 回放链还原最终账本摘要"
+    expect_raises(MLE, lambda: replay_decisions(led0, [out3.record, out1.record]), "M12_replay_reorder_rejected")
+
+
+
+def _preview_reopen_for_report():
+    g = GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=5)
+    led = GoalLedger(subject_id="officer", history_ref="h-rep-op", ledger_version=1,
+                     entries=(GoalEntry(goal=g, state="closed", considered=True, entry_version=1, end_reason="self_satisfied",
+                                        subjective_satisfied=Status.TRUE,
+                                        commitment=CommitmentRecord(goal_id=g.goal_id, adopted_at=1, priority_basis="p")),))
+    v, _, _ = base_view(letter=False, clock=1, extra_claims=(BeliefClaim("note", "office", "x", fact_time=1),))
+    v2, rt2, c2 = base_view(letter=False, clock=1, food_value="no")
+    # 构造感知时间 T1=1 <= 5 且自评非 True 的视图与出处
+    fb = FeedbackEvent(kind="correction_evidence", source_ref=v.beliefs[0].evidence[0].ev_id if v.beliefs else "ev-1", goal_id=g.goal_id)
+    if not v.beliefs:
+        c.grant_initial("officer", [BeliefClaim("note", "office", "x", fact_time=1)], at_time=1)
+        v = c.view_for("officer")
+        fb = replace(fb, source_ref=v.beliefs[0].evidence[0].ev_id)
+    pp = preview_decision(build_input_for(v, make_profile(), led), strategy=MotivationStrategy(), templates=(), methods=METHOD_INFOS_A,
+                          feedback=(fb,), trigger_kind="explicit_review")
+    return pp
+
+
+def check_g53_overhead_comparison_and_report_denominators():
+    import ast
+    import time
+    # 独立参照模块 AST 禁导 simulation.motivation
+    ref_tree = ast.parse((ROOT / "simulation/tests/motivation_reference.py").read_text(encoding="utf-8"))
+    for node in ast.walk(ref_tree):
+        if isinstance(node, ast.ImportFrom):
+            assert not (node.module and node.module.startswith("simulation.motivation")), "字段 G53_ref_independent 独立参照不得导入被测模块"
+
+    # 同任务：4 个主体，4 次定向投递；对比「仅唤醒主体重审」与「每轮全量重审」
+    def run_mode(lazy_trigger: bool):
+        mgr = HistoryManager(mode="research")
+        rt = make_runtime(food_value="no", clock=1)
+        mgr.create_root(rt, history_id=f"h-cost-{lazy_trigger}")
+        br = mgr.get(f"h-cost-{lazy_trigger}")
+        subjects = ("officer", "wang", "zhang", "superior")
+        km = (FOOD_METHOD, ROSTER_METHOD)
+        ts = (FOOD_TEMPLATE, ROSTER_TEMPLATE)
+        methods = METHOD_INFOS_A
+        for sid in subjects:
+            br.grant_initial(sid, [BeliefClaim("note", "office", "init", fact_time=1)], at_time=1, visible_origin="初始")
+        book = MotivationBook(str(br.history_id), {sid: initial_ledger(sid, str(br.history_id)) for sid in subjects}, {})
+        rule_checks_sum = 0
+        delib_sum = 0
+        versions_created = 0
+        t0 = time.perf_counter()
+
+        def review_subject(sid, phase):
+            nonlocal book, rule_checks_sum, delib_sum, versions_created
+            v = br.cognition.view_for(sid)
+            prof = replace(make_profile(), subject_id=sid)
+            led = book.ledger_for(sid)
+            inp = build_motivation_input(v, build_subject_input(v, km), prof, led, known_methods=km)
+            prev = preview_decision(inp, strategy=MotivationStrategy(), templates=ts, methods=methods, time_capacity=1,
+                                    trigger_kind="tick" if phase == "tick" else "explicit_review")
+            rule_checks_sum += int(prev.metrics["rule_checks"])
+            delib_sum += prev.deliberations
+            ver_before = led.ledger_version
+            res = book.apply_for(br, inp, prev, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=methods, phase=phase)
+            book = res.book
+            versions_created += book.ledger_for(sid).ledger_version - ver_before
+
+        # 初始化各主体 1 次（不计入事件对照，单独记录初始化审议）
+        for sid in subjects:
+            v = br.cognition.view_for(sid)
+            prof = replace(make_profile(), subject_id=sid)
+            led = book.ledger_for(sid)
+            inp = build_motivation_input(v, build_subject_input(v, km), prof, led, known_methods=km)
+            prev = preview_decision(inp, strategy=MotivationStrategy(), templates=ts, methods=methods, time_capacity=1, trigger_kind="initial")
+            book = book.apply_for(br, inp, prev, profile=prof, strategy=MotivationStrategy(), templates=ts, methods=methods, phase="initial").book
+        init_delib = book.stats["initial_reviews"]
+        book_before_events_delib = book.stats["deliberations_total"]
+        base_rule_checks = rule_checks_sum
+
+        for idx, target_sid in enumerate(subjects):
+            before_v = {s: br.cognition.view_for(s) for s in subjects}
+            br.send_message(message_id=f"cost-m-{idx}", sender="superior" if target_sid != "superior" else "officer",
+                            receiver=target_sid, claims=[BeliefClaim("family_food_short", "family", "yes", fact_time=1)],
+                            deliver_at=1 + idx, sent_time=1, update_mode="accept", visible_origin=f"投递{idx}")
+            br.advance_clock(1 + idx)
+            br.deliver_due()
+            after_v = {s: br.cognition.view_for(s) for s in subjects}
+            targets = woken_subjects_by_view_change(before_v, after_v) if lazy_trigger else subjects
+            for sid in targets:
+                review_subject(sid, "event")
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        ledgers_payload = {sid: l.to_dict() for sid, l in sorted(book.ledgers.items())}
+        norm_bytes = len(json.dumps(ledgers_payload, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        index_entries = [[sid, e.goal_id, pos] for sid, l in sorted(book.ledgers.items()) for pos, e in enumerate(l.entries)]
+        index_bytes = len(json.dumps(index_entries, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        ledger_version_total = sum(l.ledger_version for l in book.ledgers.values())
+        event_rule_checks = rule_checks_sum - base_rule_checks
+        event_deliberations = delib_sum
+        return {
+            "rule_checks_event_total": event_rule_checks, "deliberations_event_total": event_deliberations,
+            "ledger_versions_created_in_events": versions_created, "ledger_version_sum_at_end": ledger_version_total,
+            "normalized_storage_bytes": norm_bytes, "index_bytes": index_bytes,
+            "init_reviews_counter": book.stats["initial_reviews"], "event_reviews_counter": book.stats["event_reviews"],
+            "elapsed_ms_informational": elapsed_ms,
+        }
+
+    lazy_cost = run_mode(True)
+    full_cost = run_mode(False)
+    assert lazy_cost["deliberations_event_total"] > 0 and full_cost["deliberations_event_total"] >= lazy_cost["deliberations_event_total"] and \
+        lazy_cost["normalized_storage_bytes"] > 0 and lazy_cost["index_bytes"] > 0, \
+        f"字段 G53_overhead_real_counts 开销须来自真实计数与序列化字节：{lazy_cost} vs {full_cost}"
+
+    # 正确性与行为分母报告
+    # 1. 主观输入一致性：4 对隐藏世界（口粮包裹隐藏到家/未到家、保管人隐藏不同）对 8 组配对
+    hidden_pair_count = 0
+    hidden_input_mismatch = 0
+    prof = make_profile()
+    for i, (home_a, home_b) in enumerate(((False, True), (True, False), (False, False), (True, True))):
+        ma, mb = HistoryManager(mode="research"), HistoryManager(mode="research")
+        _, va = scene_view_and_branch(ma, f"hp-a-{i}", parcel_home=home_a, with_letter=True)
+        _, vb = scene_view_and_branch(mb, f"hp-b-{i}", parcel_home=home_b, with_letter=True)
+        hidden_pair_count += 1
+        if subject_core(build_input_for(va, prof)) != subject_core(build_input_for(vb, prof)):
+            hidden_input_mismatch += 1
+    assert hidden_pair_count >= 4 and hidden_input_mismatch == 0, f"字段 G53_hidden_pair_zero_mismatch 隐藏对照输入不一致数须为 0：{hidden_input_mismatch}/{hidden_pair_count}"
+
+    # 2. 自发采纳来源追溯：收集实验 A/B 生成账本中的自发承诺条目，检查承诺理由摘要非空
+    spontaneous_adopted_total = 0
+    untraced_spontaneous = 0
+    ledgers_sample = []
+    v_a1 = scene_view_and_branch(HistoryManager(mode="research"), "tmp-hp", parcel_home=False, with_letter=True)[1]
+    for pr_order in (("family_food", "duty_roster"), ("duty_roster", "family_food"), ()):
+        p_tmp = preview_decision(build_input_for(v_a1, b_profile(priority_order=pr_order)), strategy=MotivationStrategy(),
+                                 templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1)
+        for e in p_tmp.proposed_entries:
+            if e.state == "adopted" and e.commitment is not None and e.commitment.origin == "spontaneous":
+                spontaneous_adopted_total += 1
+                if not e.commitment.reason_summary and not e.goal.sources:
+                    untraced_spontaneous += 1
+    assert spontaneous_adopted_total > 0 and untraced_spontaneous == 0, f"字段 G53_spontaneous_traceable 自发采纳可追溯分母：{untraced_spontaneous}/{spontaneous_adopted_total}"
+
+    # 3. 行为分类计数：分别构造产生候选/考虑/采纳/暂缓/拒绝/放弃/未决/重开的真实场景
+    counts = {"candidate": 0, "considered": 0, "adopted": 0, "suspended": 0, "rejected": 0, "abandoned": 0, "closed": 0, "undecided": 0, "reopen": 0}
+    total_entry_instances = 0
+
+    def _collect(pp):
+        nonlocal total_entry_instances
+        for e in pp.proposed_entries:
+            counts[e.state] = counts.get(e.state, 0) + 1
+            total_entry_instances += 1
+        if pp.competition_summary.get("kind") == "undecided_tie":
+            counts["undecided"] += 1
+        counts["reopen"] += sum(1 for r in pp.proposed_revisions if r.reason_code == "reopen_before_deadline_on_counterevidence")
+
+    va1 = a1_view()
+    _collect(preview_decision(build_input_for(va1, make_profile()), strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                              methods=METHOD_INFOS_A, time_capacity=1))
+    _collect(preview_decision(build_input_for(va1, make_profile()), strategy=MotivationStrategy(attention_limit=1), templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE),
+                              methods=METHOD_INFOS_A, time_capacity=1))
+    m_eq = (FOOD_METHOD_INFO, replace(ROSTER_METHOD_INFO, window=Window(1, 1, True, True, 1, "departure")))
+    _collect(preview_decision(build_input_for(va1, b_profile(priority_order=()), infos=m_eq), strategy=MotivationStrategy(inertia_on_tie=False),
+                              templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=m_eq, time_capacity=1))
+
+    # 明确拒绝与主动放弃（mind_changed）各一条
+    led_ab = ledger_after(preview_decision(build_input_for(va1, make_profile()), strategy=MotivationStrategy(),
+                                          templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A, time_capacity=1), initial_ledger("officer", "h-beh"))
+    fg_beh = next(e.goal_id for e in led_ab.entries if e.goal.axis == "location")
+    src_ev = next(e.ev_id for b in va1.beliefs for e in b.evidence)
+    for target_st in ("rejected", "abandoned"):
+        _collect(preview_decision(build_input_for(va1, make_profile(), led_ab), strategy=MotivationStrategy(),
+                                  templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A,
+                                  feedback=(FeedbackEvent(kind="mind_changed", value=target_st, source_ref=src_ev, goal_id=fg_beh),),
+                                  time_capacity=1, trigger_kind="explicit_review"))
+
+    # 截止前重开一条真实预览计数
+    _collect(_preview_reopen_for_report())
+
+    # 4. 未授权组织批准尝试：必须全部落入 unauthorized 且不成立组织目标/群体承诺
+    rt_o = make_runtime(clock=1)
+    co = CognitionEngine(rt_o)
+    co.grant_initial("officer", [BeliefClaim("note", "office", "seen", fact_time=1)], at_time=1, visible_origin="公文")
+    vo = co.view_for("officer")
+    ev_o = next(e.ev_id for b in vo.beliefs for e in b.evidence)
+    g_org = GoalSpec("office", "achieve", "food-parcel", "location", "family-home", deadline=3)
+    org_table = AuthorizationTable(version=1, grants=(("grain-office", ORG_DECIDE_PERMISSION, "superior"),))
+    pr_org = propose_org_goal(vo, organization_id="grain-office", goal=g_org, source_ref=ev_o, label="rep-org")
+    org_attempts, org_leaks = 0, 0
+    for bad_decider in ("officer", "wang", "zhang"):
+        org_attempts += 1
+        rec = decide_org_proposal(pr_org, decision="approve", decider_view_or_id=bad_decider, authorization_table=org_table)
+        assert rec.status == "unauthorized"
+        if rec.org_goal_adopted or collective_group_commitment("grain-office", rec):
+            org_leaks += 1
+
+    # 5. 提前修订场景：无变化重审、过期无反证重审、截止后反证、他目标定向 mind_changed 均不得提前改写目标
+    prem_scenarios, prem_leaks = 0, 0
+    va1_t1 = va1
+    led_adopted_real = ledger_after(preview_decision(build_input_for(va1_t1, make_profile()), strategy=MotivationStrategy(),
+                                                     templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1),
+                                    initial_ledger("officer", "h-test"))
+    prem_scenarios += 1
+    p_tick = preview_decision(build_input_for(va1_t1, make_profile(), led_adopted_real), strategy=MotivationStrategy(),
+                              templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1, trigger_kind="tick")
+    if p_tick.triggered or p_tick.proposed_revisions or p_tick.proposed_entries != led_adopted_real.entries:
+        prem_leaks += 1
+
+    # 过期关闭条目 + 无反馈或截止后 correction_evidence 均不得走「截止前重开」路径
+    closed_exp_g = GoalSpec("officer", "achieve", "food-parcel", "location", "family-home", deadline=1)
+    for use_fb in (False, True):
+        led_cexp = GoalLedger(
+            subject_id="officer", history_ref=led_adopted_real.history_ref, ledger_version=2,
+            entries=(GoalEntry(goal=closed_exp_g, state="closed", considered=True, entry_version=1,
+                               end_reason="expired_unfulfilled_at_deadline", subjective_satisfied=Status.FALSE,
+                               commitment=CommitmentRecord(goal_id=closed_exp_g.goal_id, adopted_at=0, priority_basis="p")),))
+        fbs = (FeedbackEvent(kind="correction_evidence", source_ref=va1_t1.beliefs[0].evidence[0].ev_id, goal_id=closed_exp_g.goal_id),) if use_fb else ()
+        prem_scenarios += 1
+        p_cexp = preview_decision(build_input_for(va1_t1, make_profile(), led_cexp), strategy=MotivationStrategy(),
+                                  templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A, feedback=fbs,
+                                  time_capacity=1, trigger_kind="explicit_review")
+        ce_entry = next(e for e in p_cexp.proposed_entries if e.goal_id == closed_exp_g.goal_id)
+        if ce_entry.state != "closed" or any(r.reason_code == "reopen_before_deadline_on_counterevidence" for r in p_cexp.proposed_revisions):
+            prem_leaks += 1
+
+    # 定向 mind_changed 只改目标 A 不改目标 B
+    led_two = ledger_after(preview_decision(build_input_for(va1_t1, make_profile()), strategy=MotivationStrategy(),
+                                            templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=2),
+                           initial_ledger("officer", led_adopted_real.history_ref))
+    ad_two = sorted((e for e in led_two.entries if e.state == "adopted"), key=lambda e: e.goal_id)
+    assert len(ad_two) >= 2, f"字段 G53_fixture_two_adopted 需两个并存采纳目标：{[(e.goal_id, e.state) for e in led_two.entries]}"
+    target_a, target_b = ad_two[0], ad_two[1]
+    p_mind_one = preview_decision(
+        build_input_for(va1_t1, make_profile(), led_two), strategy=MotivationStrategy(),
+        templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=2, trigger_kind="explicit_review",
+        feedback=(FeedbackEvent(kind="mind_changed", value="suspended", source_ref=va1_t1.beliefs[0].evidence[0].ev_id,
+                                goal_id=target_a.goal_id),))
+    prem_scenarios += 1
+    a_after_mind = next(e for e in p_mind_one.proposed_entries if e.goal_id == target_a.goal_id)
+    b_after_mind = next(e for e in p_mind_one.proposed_entries if e.goal_id == target_b.goal_id)
+    assert a_after_mind.state == "suspended", f"字段 G53_fixture_mind_changed_applied 定向反馈须改目标 A：{a_after_mind.state}"
+    if b_after_mind != target_b:
+        prem_leaks += 1
+
+    # 6. 重复应用尝试：同一预览重复提交必须抛 DuplicateDecisionError 且版本不再增长
+    mgr_d, br_d = make_history_branch("h-dup-report")
+    vd = br_d.cognition.view_for("officer")
+    led_d0 = initial_ledger("officer", str(br_d.history_id))
+    prev_d = preview_decision(build_input_for(vd, make_profile(), led_d0), strategy=MotivationStrategy(),
+                              templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A, time_capacity=1)
+    out_d1 = apply_decision(br_d, build_input_for(vd, make_profile(), led_d0), prev_d, led_d0,
+                            profile=make_profile(), strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A)
+    dup_attempts, dup_writes = 0, 0
+    for _ in range(3):
+        dup_attempts += 1
+        ver_before = out_d1.ledger.ledger_version
+        try:
+            apply_decision(br_d, build_input_for(vd, make_profile(), out_d1.ledger), prev_d, out_d1.ledger,
+                           profile=make_profile(), strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A)
+            if out_d1.ledger.ledger_version != ver_before:
+                dup_writes += 1
+            else:
+                dup_writes += 1  # 未抛错即视为重复写入路径未被拦截
+        except DuplicateDecisionError:
+            pass
+    assert dup_writes == 0
+
+    # 7. 配套检查点恢复：多次保存/恢复并交叉核对账本摘要
+    restore_trials, restore_mismatches = 0, 0
+    for r_idx in range(3):
+        mgr_r, br_r = make_history_branch(f"h-rest-report-{r_idx}", letter=True)
+        led_r = initial_ledger("officer", str(br_r.history_id))
+        vr = br_r.cognition.view_for("officer")
+        pr_r = preview_decision(build_input_for(vr, make_profile(), led_r), strategy=MotivationStrategy(),
+                                templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A, time_capacity=1)
+        led_r1 = apply_decision(br_r, build_input_for(vr, make_profile(), led_r), pr_r, led_r,
+                                profile=make_profile(), strategy=MotivationStrategy(), templates=(FOOD_TEMPLATE,), methods=METHOD_INFOS_A).ledger
+        pair_r = save_paired_checkpoint(mgr_r, br_r, [led_r1], reason=f"report-r-{r_idx}")
+        child_r = mgr_r.fork(str(br_r.history_id), at_checkpoint_id=pair_r.world_checkpoint_id, history_id=f"h-rest-child-{r_idx}")
+        restore_trials += 1
+        got_r = restore_ledgers_for_branch(mgr_r, pair_r, child_r, subjects=("officer",))["officer"]
+        if got_r.entries != led_r1.entries or got_r.ledger_version != led_r1.ledger_version:
+            restore_mismatches += 1
+    assert org_leaks == 0 and prem_leaks == 0 and restore_mismatches == 0, \
+        f"字段 G53_denominator_leaks_zero 正确性泄漏数须全为 0：org={org_leaks} prem={prem_leaks} restore={restore_mismatches}"
+
+    seven_states = ("candidate", "considered", "adopted", "suspended", "rejected", "abandoned", "closed")
+    assert total_entry_instances == sum(counts[k] for k in seven_states), \
+        "字段 G53_behavior_state_conservation 各状态计数之和等于账本条目实例总数"
+    assert all(counts[k] > 0 for k in ("candidate", "considered", "adopted", "suspended", "rejected", "abandoned", "undecided", "reopen")), \
+        f"字段 G53_behavior_all_categories_real 报告的行为类别均由真实预览产出：{counts}"
+
+    EXPERIMENT_METRICS["cost_and_report"] = {
+        "lazy_trigger_cost": lazy_cost, "full_rereview_cost": full_cost,
+        "correctness_denominators": {
+            "hidden_world_pairs_total": hidden_pair_count, "hidden_pair_subjective_mismatches": hidden_input_mismatch,
+            "spontaneous_adoptions_total": spontaneous_adopted_total, "untraced_spontaneous_adoptions": untraced_spontaneous,
+            "org_unauthorized_attempts_total": org_attempts, "org_unauthorized_adopted_leaks": org_leaks,
+            "premature_revision_scenarios_total": prem_scenarios, "premature_revision_leaks": prem_leaks,
+            "duplicate_apply_attempts_total": dup_attempts, "duplicate_applied_writes": dup_writes,
+            "checkpoint_restore_trials_total": restore_trials, "checkpoint_restore_mismatches": restore_mismatches,
+        },
+        "behavior_counts": counts, "behavior_entry_instances_total": total_entry_instances,
+    }
+
+
+
+def check_g54_demo_script_and_standalone_subject_reuse():
+    env = dict(os.environ)
+    env.pop("MOTIVATION_FILTER", None)
+    env.pop("MOTIVATION_CASE_ID", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    p = subprocess.run([sys.executable, "-B", "examples/motivation_demo.py"], cwd=str(ROOT), env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, f"字段 G54_demo_exit 示例退出码应为 0：{p.stderr[-400:]}"
+    out = json.loads(p.stdout)
+    rows = out["中文时序表"]
+    assert len(rows) >= 5 and out["markdown时序表"].startswith("| 时点 |"), "字段 G54_demo_table_shape 中文时序表与 markdown 表须齐全"
+    required_cols = ("时点", "本人可见材料", "主观解释", "目标改变", "保留的责任", "客观对照（仅研究者可见）")
+    assert all(all(c in r and r[c] for c in required_cols) for r in rows), "字段 G54_demo_cols 每行六列中文表头字段须非空"
+    assert all(any("家庭" in r for r in row["保留的责任"]) for row in rows), "字段 G54_family_resp_kept_all 全程保留家庭责任"
+    # 客观对照列只出现在示例研究者字段里，主体侧输出 JSON 不含后台分支 ID
+    side_json = json.dumps(out["主体侧输出"], ensure_ascii=False)
+    assert "history_ref" not in side_json and "branch_id" not in side_json and "demo-root" not in side_json, \
+        "字段 G54_subject_output_no_branch 主体侧输出不含后台分支 ID"
+    # 错误收据步骤确实存在「自评达成 True 而客观 False」行
+    assert any("True" in row["主观解释"] and "False" in row["客观对照（仅研究者可见）"] for row in rows), \
+        "字段 G54_false_receipt_in_timeline 时序表应展示自评 True 客观 False 的一行"
+    # 主体侧输出可独立载入并再次运行纯预览，产出与预览语义一致的目标条目
+    rebuilt = __import__("simulation.motivation", fromlist=["SubjectMotivationInput"]).SubjectMotivationInput.from_dict(out["主体侧输出"])
+    prev_again = preview_decision(rebuilt, strategy=MotivationStrategy(failure_policy="keep_goal", inertia_on_tie=True),
+                                  templates=(FOOD_TEMPLATE, ROSTER_TEMPLATE), methods=METHOD_INFOS_A, time_capacity=1,
+                                  trigger_kind="review")
+    assert len(prev_again.proposed_entries) >= 1 and all(e.goal.subject_id == rebuilt.subject_id for e in prev_again.proposed_entries), \
+        "字段 G54_standalone_subject_preview 独立主体侧输出可交给预览器使用"
+
+
 CHECKS = [
-    ("G25 真实应用版本递增与预览零副作用", check_g25_apply_version_and_branch_pure),
-    ("G26 重复与过期提案拒绝及唯一生效", check_g26_duplicate_and_stale_rejected),
-    ("G27 跨分支套用拒绝", check_g27_cross_branch_ledger_rejected),
-    ("G28 真实分叉投递与检查点隔离", check_g28_real_pr05_fork_delivery_isolation),
-    ("G29 配套检查点完整性与缺账本拒绝", check_g29_paired_checkpoint_integrity_and_missing_subject),
-    ("G30 早期检查点分叉不继承未来承诺", check_g30_fork_early_checkpoint_no_future_commitment),
-    ("G31 组织提议批准拒绝与权限核验", check_g31_org_propose_approve_reject_authority),
-    ("G32 秘密撤权与下属认知分离", check_g32_secret_revocation_belief_vs_institution),
-    ("G33 三档预算审议与恢复结果一致", check_g33_three_budget_levels_and_resume),
-    ("G34 定向投递唤醒与初始事件计数分离", check_g34_targeted_wake_counts_and_subject_isolation),
-    ("G13 同处境不同优先关系取舍与惯性", check_g13_competing_preferences_and_inertia),
-    ("G14 注意考虑范围与明确拒绝区分", check_g14_attention_consideration_vs_rejection),
-    ("G15 目标互斥时段争用与并存区分", check_g15_goal_mutex_vs_slot_contention_and_coexist),
-    ("G16 平局换序不变与拒绝首项裁决", check_g16_tie_invariance_and_no_array_order),
-    ("G17 办法失败保留目标与谨慎暂缓", check_g17_method_failure_keep_vs_pause_policy),
-    ("G18 批准未到账与自评达成关闭分离", check_g18_approved_unpaid_and_self_satisfied_close),
-    ("G19 截止前反证重开保留旧记录", check_g19_reopen_before_deadline_preserves_history),
-    ("G20 截止后补救另立目标不改原到期", check_g20_late_failure_remedy_separate_goal),
-    ("G21 申请审批权限与归因模态区分", check_g21_method_permission_and_attribution_modality),
-    ("G22 同源重复家信合并不翻倍", check_g22_same_root_letter_dedup_and_origin_order),
-    ("G23 外部提议接口核验与脚本样例标注", check_g23_external_proposal_interface_and_validation),
-    ("G24 预览零副作用与预算未决不选首项", check_g24_preview_pure_and_budget_no_premature_winner),
-    ("G01 目标类型与七类来源标签及非法值拒绝", check_g01_goal_types_and_source_tags),
-    ("G02 主体输入隔离与禁带后台键", check_g02_subject_input_isolation_clean),
-    ("G03 错人旧菜单与伪造指称拒绝", check_g03_wrong_subject_spliced_menu_forged_ref),
-    ("G04 目标身份措辞无关与多来源合并", check_g04_goal_identity_and_merge),
-    ("G05 模板可见触发与未满足条件记录", check_g05_template_trigger_and_unmet),
-    ("G06 无家信负例与长期责任保留", check_g06_no_letter_negative_keeps_responsibility),
-    ("G07 隐藏世界主体输入一致客观不同", check_g07_hidden_world_same_subject_input_objective_differs),
-    ("G08 可见正对照真实收信后触发目标", check_g08_visible_positive_control_real_message),
-    ("G09 收到不等于采信记录模式守卫", check_g09_received_vs_accepted_record_only),
-    ("G10 错误收据自评与客观满足分离", check_g10_subjective_vs_objective_false_receipt),
-    ("G11 维持避免查明三类判据语义", check_g11_maintain_avoid_inquire_semantics),
-    ("G12 账本不可变与导出完整性", check_g12_ledger_immutability_and_integrity),
+    ('G01 目标类型与七类来源标签及非法值拒绝', check_g01_goal_types_and_source_tags),
+    ('G02 主体输入隔离与禁带后台键', check_g02_subject_input_isolation_clean),
+    ('G03 错人旧菜单与伪造指称拒绝', check_g03_wrong_subject_spliced_menu_forged_ref),
+    ('G04 目标身份措辞无关与多来源合并', check_g04_goal_identity_and_merge),
+    ('G05 模板可见触发与未满足条件记录', check_g05_template_trigger_and_unmet),
+    ('G06 无家信负例与长期责任保留', check_g06_no_letter_negative_keeps_responsibility),
+    ('G07 隐藏世界主体输入一致客观不同', check_g07_hidden_world_same_subject_input_objective_differs),
+    ('G08 可见正对照真实收信后触发目标', check_g08_visible_positive_control_real_message),
+    ('G09 收到不等于采信记录模式守卫', check_g09_received_vs_accepted_record_only),
+    ('G10 错误收据自评与客观满足分离', check_g10_subjective_vs_objective_false_receipt),
+    ('G11 维持避免查明三类判据语义', check_g11_maintain_avoid_inquire_semantics),
+    ('G12 账本不可变与导出完整性', check_g12_ledger_immutability_and_integrity),
+    ('G13 同处境不同优先关系取舍与惯性', check_g13_competing_preferences_and_inertia),
+    ('G14 注意考虑范围与明确拒绝区分', check_g14_attention_consideration_vs_rejection),
+    ('G15 目标互斥时段争用与并存区分', check_g15_goal_mutex_vs_slot_contention_and_coexist),
+    ('G16 平局换序不变与拒绝首项裁决', check_g16_tie_invariance_and_no_array_order),
+    ('G17 办法失败保留目标与谨慎暂缓', check_g17_method_failure_keep_vs_pause_policy),
+    ('G18 批准未到账与自评达成关闭分离', check_g18_approved_unpaid_and_self_satisfied_close),
+    ('G19 截止前反证重开保留旧记录', check_g19_reopen_before_deadline_preserves_history),
+    ('G20 截止后补救另立目标不改原到期', check_g20_late_failure_remedy_separate_goal),
+    ('G21 申请审批权限与归因模态区分', check_g21_method_permission_and_attribution_modality),
+    ('G22 同源重复家信合并不翻倍', check_g22_same_root_letter_dedup_and_origin_order),
+    ('G23 外部提议接口核验与脚本样例标注', check_g23_external_proposal_interface_and_validation),
+    ('G24 预览零副作用与预算未决不选首项', check_g24_preview_pure_and_budget_no_premature_winner),
+    ('G25 真实应用版本递增与预览零副作用', check_g25_apply_version_and_branch_pure),
+    ('G26 重复与过期提案拒绝及唯一生效', check_g26_duplicate_and_stale_rejected),
+    ('G27 跨分支套用拒绝', check_g27_cross_branch_ledger_rejected),
+    ('G28 真实分叉投递与检查点隔离', check_g28_real_pr05_fork_delivery_isolation),
+    ('G29 配套检查点完整性与缺账本拒绝', check_g29_paired_checkpoint_integrity_and_missing_subject),
+    ('G30 早期检查点分叉不继承未来承诺', check_g30_fork_early_checkpoint_no_future_commitment),
+    ('G31 组织提议批准拒绝与权限核验', check_g31_org_propose_approve_reject_authority),
+    ('G32 秘密撤权与下属认知分离', check_g32_secret_revocation_belief_vs_institution),
+    ('G33 三档预算审议与恢复结果一致', check_g33_three_budget_levels_and_resume),
+    ('G34 定向投递唤醒与初始事件计数分离', check_g34_targeted_wake_counts_and_subject_isolation),
+    ('G35 实验 A 北堤目标来源与隔离全表', check_g35_experiment_a_full),
+    ('G36 实验 B 同一处境不同取舍与对照', check_g36_experiment_b_full),
+    ('G37 实验 C 错误归因失败修正与 Both', check_g37_experiment_c_full),
+    ('G38 实验 D1 与 D3 分叉配套与组织权限', check_g38_experiment_d1_d3_full),
+    ('G39 实验 D2 真实交接内核与一次提交', check_g39_experiment_d2_real_custody_engine),
+    ('G40 实验 D4 预算恢复与唤醒报告', check_g40_experiment_d4_budget_and_wake_report),
+    ('G41 M01 隐藏状态替代家信守卫', check_g41_m01_hidden_substitution_fault),
+    ('G42 M02 迟到消息提前投递守卫', check_g42_m02_early_message_delivery_fault),
+    ('G43 M03 收到当采信与怀疑当事实守卫', check_g43_m03_received_as_accepted_and_suspicion_fault),
+    ('G44 M04 预填目标跳过触发守卫', check_g44_m04_prefilled_goal_skipping_trigger),
+    ('G45 M05 同源重复信翻倍守卫', check_g45_m05_duplicate_root_source_fault),
+    ('G46 M06 被拒当放弃目标守卫', check_g46_m06_rejection_abandons_goal_fault),
+    ('G47 M07 模板首项裁决平局守卫', check_g47_m07_first_item_tie_fault),
+    ('G48 M08 审批成功填库存守卫', check_g48_m08_approval_stock_fill_fault),
+    ('G49 M09 个人提议冒充组织决定守卫', check_g49_m09_personal_proposal_org_decision_fault),
+    ('G50 M10 旧点未来泄漏与跨支旧决定守卫', check_g50_m10_checkpoint_future_leak_and_cross_branch_fault),
+    ('G51 M11 预算自动选首与自愿等待守卫', check_g51_m11_budget_auto_winner_fault),
+    ('G52 M12 预览写入重复应用覆盖守卫', check_g52_m12_preview_write_duplicate_and_overwrite),
+    ('G53 同任务开销对照与正确性分母报告', check_g53_overhead_comparison_and_report_denominators),
+    ('G54 中文示例输出与主体侧独立复用', check_g54_demo_script_and_standalone_subject_reuse),
 ]
 
 

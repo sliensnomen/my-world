@@ -75,6 +75,7 @@ class DecisionPreview:
     pending_review_keys: tuple
     metrics: MappingProxyType
     strategy_version: int = 1
+    next_step_intention: object = None
 
     def __post_init__(self):
         if self.completion not in ("complete", "budget-exhausted"):
@@ -83,6 +84,8 @@ class DecisionPreview:
             raise MotivationError("reviews_performed 必须是非负整数")
         object.__setattr__(self, "competition_summary", freeze_json(dict(self.competition_summary)))
         object.__setattr__(self, "metrics", freeze_json(dict(self.metrics)))
+        if self.next_step_intention is not None:
+            object.__setattr__(self, "next_step_intention", freeze_json(thaw_json(self.next_step_intention)))
 
     @property
     def decision_id(self) -> str:
@@ -106,7 +109,7 @@ class DecisionPreview:
             "analysis_candidates": thaw_json(self.analysis_candidates),
             "unsupported_proposals": thaw_json(self.unsupported_proposals),
             "pending_review_keys": list(self.pending_review_keys),
-            "metrics": thaw_json(self.metrics), "strategy_version": self.strategy_version,
+            "metrics": thaw_json(self.metrics), "strategy_version": self.strategy_version, "next_step_intention": thaw_json(self.next_step_intention),
         }
 
 
@@ -120,7 +123,7 @@ def _visible_feedback_refs(view) -> tuple:
     return visible_local_refs(view)
 
 
-def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map):
+def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map, profile):
     """计算一个目标各已知办法的窗口、权限与当前可及时办理状态。"""
     rows = []
     viable_ids = []
@@ -134,9 +137,12 @@ def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map):
         open_at_view = bool(win.allows_start(view.perceived_time)) if view.perceived_time is not None else False
         mstate = mp_map.get(mid, "")
         rejected_or_closed = mstate in ("rejected", "window_closed")
-        timely = bool(open_at_view and not rejected_or_closed)
+        role_ok = True if mi.required_role is None else (mi.required_role in profile.roles)
+        timely = bool(open_at_view and not rejected_or_closed and role_ok)
         reason = "ok"
-        if rejected_or_closed:
+        if not role_ok:
+            reason = "role_not_eligible"
+        elif rejected_or_closed:
             reason = "method_rejected" if mstate == "rejected" else "window_closed"
         elif view.perceived_time is None:
             reason = "perceived-time-unknown"
@@ -148,6 +154,7 @@ def _method_rows_for_entry(e: GoalEntry, view, methods_by_id, mp_map):
             "goal_id": e.goal_id, "method_id": mid, "declared": True,
             "window": win.to_dict(), "window_end": win.end,
             "timely": timely, "viable": timely, "reason": reason,
+            "role_eligible": role_ok, "required_role": mi.required_role,
             "permission_authority": mi.permission_authority, "controller": mi.controller or mi.permission_authority,
             "applicant": view.subject_id, "approval_needed": mi.permission_authority != view.subject_id,
             "method_progress": mstate or "none",
@@ -234,7 +241,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         if evaluate_subjective_goal(pe.goal, view)["status"] != pe.subjective_satisfied:
             status_changed = True
         mp_now = dict(pe.method_progress)
-        _, viable_now = _method_rows_for_entry(pe, view, methods_by_id, mp_now)
+        _, viable_now = _method_rows_for_entry(pe, view, methods_by_id, mp_now, profile)
         if tuple(viable_now) != tuple(pe.available_method_ids):
             method_avail_changed = True
     is_initial = subject_input.ledger_version == 0 or (subject_input.ledger_version == 1 and not prior_entries)
@@ -312,7 +319,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
             notes.setdefault(gid, []).append((prev, bumped, layer, code, fb_ref))
 
     # 注意范围（考虑）选择：旧采纳承诺优先保留在考虑集内，其余按确定性公开键（截止、goal_id）排定顺序后受 attention_limit 截断
-    active_ids = sorted(gid for gid, e in cur.items() if e.state not in ("closed", "rejected"))
+    active_ids = sorted(gid for gid, e in cur.items() if e.state not in ("closed", "rejected", "abandoned"))
     prior_adopted_ids = sorted(gid for gid in active_ids if prior_entries.get(gid) is not None and prior_entries[gid].state == "adopted")
     rest_ids = sorted((gid for gid in active_ids if gid not in prior_adopted_ids),
                       key=lambda gid: (cur[gid].goal.deadline is None,
@@ -385,7 +392,7 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         # 方法可用性与主观自评刷新
         e2 = cur[gid]
         mp_map2 = dict(e2.method_progress)
-        method_rows, viable_ids = _method_rows_for_entry(e2, view, methods_by_id, mp_map2)
+        method_rows, viable_ids = _method_rows_for_entry(e2, view, methods_by_id, mp_map2, profile)
         all_method_rows.extend(method_rows)
         se = evaluate_subjective_goal(e2.goal, view)
         new_e = replace(e2, available_method_ids=viable_ids, subjective_satisfied=se["status"],
@@ -395,10 +402,9 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         # 主动改变主意
         mind_fb = next((fb for fb in fb_for_goal if fb.kind == "mind_changed" and (fb.goal_id is None or fb.goal_id == gid)), None)
         if mind_fb is not None and e2.state != "closed":
-            target_state = mind_fb.value if mind_fb.value in ("suspended", "abandoned") else "suspended"
-            new_e = replace(new_e, state=target_state,
-                            end_reason="mind_changed" if target_state == "abandoned" else None,
-                            reject_reason=None)
+            target_state = mind_fb.value if mind_fb.value in ("suspended", "abandoned", "rejected") else "suspended"
+            new_e = replace(new_e, state=target_state, end_reason=None,
+                            reject_reason="mind_changed_explicit_reject" if target_state == "rejected" else None)
             _apply_entry_change(gid, new_e, "commitment", "active_mind_change", mind_fb.source_ref)
             protected_ids.add(gid)
             continue
@@ -465,7 +471,9 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
                     protected_ids.add(gid)
                     continue
 
-        # 普通状态刷新（若只是字段变化才记修订）
+        # 普通状态刷新（若只是字段变化才记修订；已明确拒绝/放弃的保留原生命周期状态）
+        if e2.state in ("rejected", "abandoned"):
+            continue
         if e2.state == "adopted" and new_e.commitment is None:
             new_e = replace(new_e, commitment=e2.commitment)
         _apply_entry_change(gid, new_e, "evidence", "subjective_status_refresh", fb_ref_for_change)
@@ -612,8 +620,24 @@ def preview_decision(subject_input, *, strategy, templates, methods=(), feedback
         {"goal": e.goal.to_dict(), "considered": e.considered, "state": e.state, "origin_kind": origin_kind.get(e.goal_id, "prior")}
         for e in final_entries)
 
+    next_intent = None
+    win_ids = list(comp_summary.get("winner_goal_ids", ()))
+    if len(win_ids) == 1:
+        we = next((e for e in final_entries if e.goal_id == win_ids[0] and e.state == "adopted"), None)
+        if we is not None and we.available_method_ids:
+            cand_methods = [methods_by_id[mid] for mid in we.available_method_ids if mid in methods_by_id]
+            if cand_methods:
+                chosen_m = sorted(cand_methods, key=lambda m: (m.window.end if m.window.end is not None else 10 ** 9, m.method_id))[0]
+                next_intent = {
+                    "method_id": chosen_m.method_id, "action_type": chosen_m.action_type,
+                    "window": chosen_m.window.to_dict(), "window_end": chosen_m.window.end,
+                    "permission_authority": chosen_m.permission_authority, "for_goal_id": we.goal_id,
+                    "is_proposal_only": True, "executed": False,
+                }
+
     return DecisionPreview(
         subject_id=view.subject_id, view_fingerprint=view.fingerprint(), strategy_version=strategy.version,
+        next_step_intention=next_intent,
         subject_input_digest=subject_input.input_digest(), ledger_version_before=subject_input.ledger_version,
         ledger_digest_before=subject_input.ledger_digest, config_digest=cfg_digest,
         triggered=True, trigger_reason="triggered_review", completion="complete",

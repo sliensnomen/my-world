@@ -22,7 +22,7 @@ SOURCE_TAGS = (
     "social_influence",        # 社会影响
 )
 GOAL_TYPES = ("achieve", "maintain", "avoid", "inquire")
-GOAL_STATES = ("candidate", "considered", "adopted", "suspended", "rejected", "closed")
+GOAL_STATES = ("candidate", "considered", "adopted", "suspended", "rejected", "abandoned", "closed")
 ATTRIB_MODALITIES = ("unknown", "suspected", "believed")
 
 
@@ -169,6 +169,7 @@ class MethodInfo:
     permission_authority: str = "self"  # self 或他人/机构标识（如审批者角色 id）
     label: str = ""
     controller: str | None = None
+    required_role: str | None = None
 
     def __post_init__(self):
         _nonempty(self.method_id, "MethodInfo.method_id")
@@ -179,12 +180,14 @@ class MethodInfo:
             raise MotivationError("MethodInfo.window 必须是 PR07 Window")
         if self.duration <= 0:
             raise MotivationError("MethodInfo.duration 必须为正数")
+        if self.required_role is not None:
+            _nonempty(self.required_role, "MethodInfo.required_role")
 
     def to_dict(self) -> dict:
         return {"method_id": self.method_id, "action_type": self.action_type,
                 "window": self.window.to_dict(), "duration": self.duration,
                 "permission_authority": self.permission_authority, "label": self.label or self.action_type,
-                "controller": self.controller}
+                "controller": self.controller, "required_role": self.required_role}
 
 
 @dataclass(frozen=True)

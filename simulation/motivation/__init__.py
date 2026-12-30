@@ -20,7 +20,7 @@ from .apply import AppliedDecision, ApplyOutcome, apply_decision, rebind_ledger_
 from .checkpoint import (PairedCheckpoint, pair_existing_checkpoint, restore_ledgers_for_branch,
                          save_paired_checkpoint, verify_paired_checkpoint)
 from .org import (ORG_ADAPTER_BOUNDARY, ORG_DECIDE_PERMISSION, AuthorizationTable, OrgGoalProposal,
-                  collective_group_commitment, decide_org_proposal, propose_org_goal)
+                  collective_group_commitment, decide_org_proposal, propose_org_goal, validate_org_decision)
 from .book import MotivationBook, woken_subjects_by_view_change
 
 __all__ = [
@@ -39,6 +39,6 @@ __all__ = [
     "AppliedDecision", "ApplyOutcome", "apply_decision", "rebind_ledger_for_branch", "replay_decisions",
     "PairedCheckpoint", "pair_existing_checkpoint", "restore_ledgers_for_branch", "save_paired_checkpoint",
     "verify_paired_checkpoint", "ORG_ADAPTER_BOUNDARY", "ORG_DECIDE_PERMISSION", "AuthorizationTable",
-    "OrgGoalProposal", "collective_group_commitment", "decide_org_proposal", "propose_org_goal",
+    "OrgGoalProposal", "collective_group_commitment", "decide_org_proposal", "propose_org_goal", "validate_org_decision",
     "MotivationBook", "woken_subjects_by_view_change",
 ]

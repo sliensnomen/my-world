@@ -1,0 +1,265 @@
+# simulation/motivation/ · 主体动力、归因与目标承诺（PR08）
+
+**产品状态**：现行主线，部分交付（PR08 V1 有限规则版：确定性模板触发、主观归因、目标竞争与承诺、版本化目标账本与配套检查点、标注为场景适配器的组织授权流程；不含 PR09 复合规划、真实 LLM 调用或通用制度引擎）。
+**一句话说明**：让人物只凭自己看得见的消息、观察和既有责任去形成目标、解释成败、在冲突和期限内做取舍并修订承诺；人物自以为达成了什么与世界上实际发生了什么分开记录，事后可以逐条回放回答「他为什么此时追求这个目标，后来又为什么改主意」。
+
+## 它能解决什么问题
+
+以值守员场景为例：T1 下值前收到家信得知家里明日可能断粮，预支申请必须在 T1 下值前递交且由上级审批，名册交接在 T2。相邻货箱夜里悄悄被邻居补满（无人告知）和没有补满这两个世界里，值守员应当做出**完全一样**的主观决定；而他收到一张有误的送粮收据时，会真诚地自认口粮目标已达成并关闭追求，尽管客观包裹仍在办公室——等后来收到更正消息，又应当在截止前重开同一个目标，而不是把原目标悄悄删掉或改成「从来没错过」。PR08 就是把这套「主观决定链」和「客观事实核验」同时落地并可核查。
+
+## 使用入口和一个最小例子
+
+```bash
+# 运行中文时序表演示（stdout 输出 JSON，含「中文时序表」「markdown时序表」「主体侧输出」「隐藏对照摘要」）
+python3 examples/motivation_demo.py
+
+# 运行模块独立测试（54 项，编号 G01–G54；支持 MOTIVATION_FILTER 与 MOTIVATION_CASE_ID）
+python3 simulation/tests/run_motivation_tests.py
+
+# 通过分级测试工具跑单用例与直接依赖模块组（动力 + 机会 + 认知 + 历史）
+python3 tools/check.py case motivation G01
+python3 tools/check.py module motivation
+```
+
+最小代码用法（预览只读、不提交事件、不改世界时钟；应用才产生新账本版本）：
+
+```python
+from simulation.motivation import (
+    MotivationStrategy, build_motivation_input, initial_ledger, preview_decision, apply_decision,
+)
+# view：PR04 的 SubjectView；menu：用同一 view 与 known_methods 调 PR07 build_subject_input 得到的菜单
+led0 = initial_ledger(view.subject_id, str(branch.history_id))
+inp = build_motivation_input(view, menu, profile, led0, known_methods=known_methods)
+prev = preview_decision(inp, strategy=MotivationStrategy(), templates=templates, methods=method_infos, time_capacity=1)
+assert prev.triggered  # 预览不产生任何副作用
+out = apply_decision(branch, inp, prev, led0, profile=profile, strategy=MotivationStrategy(),
+                     templates=templates, methods=method_infos)
+new_ledger = out.ledger   # 新 GoalLedger，ledger_version + 1；branch 上的正式世界/认知记录不变
+```
+
+输入参数缩写示例（模板、档案、已知办法）的完整可运行构造见 `examples/motivation_demo.py` 与测试 `simulation/tests/run_motivation_tests.py` 中的 `FOOD_TEMPLATE`、`ROSTER_TEMPLATE`、`make_profile()`。
+
+## 正式支持的范围
+
+### 四个清楚的操作边界
+
+1. **构造主体输入 `build_motivation_input`**：接收本人 `SubjectView`（PR04 人物视图）、由同一视图构造的 PR07 菜单 `SubjectDecisionInput`、本人 `SubjectProfile`（主体档案：角色、关系、长期责任、底线、风险偏好、公开声明的优先顺序等）和既有 `GoalLedger`（目标账本）。
+   - 只接受 `SubjectView`，拒绝传入后台运行时（`Runtime`）、分支（`Branch`）或客观世界对象；档案、账本、菜单与视图四者的 `subject_id` 必须一致。
+   - 重新调用 PR07 `build_subject_input` 重建菜单并做逐字节 JSON 比对：拼接旧菜单、他人菜单或塞入不可见指称的伪造菜单直接抛 `SubjectInputError`（输入错误异常）。
+   - 导出的 `to_dict()` 递归禁带 `branch_id`、`history_ref`、`parent_history_id`、`origin_id` 及 PR04 禁带后台键；但保留对人物有意义的本地消息顺序、本人可见消息原文、`perceived_time`（本人感知的时点）与 `ledger_version`。
+   - `from_dict` 支持从导出的主体侧 JSON 字典独立还原输入并重跑预览（验证主体输出可交给后续决策器独立消费）。
+2. **预览决定 `preview_decision`**：纯函数、无副作用；不导入 `Runtime`、`Branch`、`EffectiveWorld`、`objective.py`（客观核验模块）或事件执行器（由 G24 的 AST 检查钉住）。返回不可变的 `DecisionPreview`（决定预览），内含触发原因、候选与考虑标记、归因、方法评估、竞争摘要、建议条目与建议修订、下一步意向及计数指标（`rule_checks`、`candidates_generated`、`reviews_performed`、`deliberations` 等）。
+3. **应用决定 `apply_decision`**：外层核验分支前缀（`history_ref` 必须等于目标分支 ID）、主体一致、档案一致、策略版本一致、模板与办法配置摘要一致、`preview` 与账本及输入的摘要/版本一致、`view_fingerprint` 未过期、`decision_id` 未应用过。任何一项不符分别抛 `LedgerConflictError`（账本/版本/前缀冲突）或 `DuplicateDecisionError`（重复决定）。成功后只返回新 `GoalLedger` 与 `AppliedDecision`（应用记录，含前后账本摘要与哈希链字段），**不写 PR03/04/05 的正式记录**。
+4. **客观核验与回放**：`evaluate_objective_goal`（客观目标核验）独立读取被授权的运行时状态给出客观满足状态；`compare_inquiry_answer`（查明答案核对）比对人物自认查明的答案与客观事实，不回填人物信念；`replay_decisions`（按记录回放）依据初始账本与 `AppliedDecision` 链重放并逐版本核对前后摘要，顺序颠倒或篡改会抛错。
+
+### 目标、来源、触发与归因
+
+- **目标类型 `GOAL_TYPES`（4 类）**：`achieve`（达成）、`maintain`（维持）、`avoid`（避免）、`inquire`（查明）。
+- **来源标签 `SOURCE_TAGS`（7 类）**：`drive`（驱力/需要）、`value_identity`（价值/认同）、`role_institution`（角色/制度职责）、`relation_commitment`（关系/承诺）、`belief_attribution`（信念/归因引发）、`resource_opportunity`（资源/机会）、`social_influence`（社会影响）。
+- **目标身份 `GoalSpec.identity_tuple`**：由 `(subject_id, goal_type, object_id, axis, expected_value, deadline, window_start, window_end)` 决定，`goal_id` 是其内容哈希。措辞 `wording` 不进身份；不同来源指向同一身份时合并为一个目标，合并 `source_tags` 与 `sources`（证据/来源引用），同源重复家信不翻倍目标也不虚增优先权重（G04、G22）。
+- **模板触发 `GoalTemplate` 与 `instantiate_from_templates`**：模板只在本人信念满足 `trigger_beliefs`（触发信念三元组，值按 `SubjectView.belief_status` 为四值判断）且具备 `required_responsibility_tag`（要求的长期责任）时产生目标。信念为 `Unknown`（未知）或仅收到未采信消息（如 `record_only`（仅记录）模式消息）不会触发目标；未满足条件逐条记录在 `unmet_conditions` 里供检查（G05、G06、G09）。`object_override` 可指定目标对象（区别于责任归属对象 `beneficiary`）。
+- **主观归因 `attribution.py`**：把人物可见线索归入多个备选 `CauseSpec`（原因说明，如运输延迟、被人扣留），输出 `AttributionHypothesis`（归因假设）并标明模态 `modality`：`believed`（采信）、`suspected`（怀疑，上限受 `suspicion_cap` 约束，不会自动升级成事实）等；每条归因携带可见 `evidence_refs` 与 `counter_refs`，无理由拒信不会自动推出「上级恶意」（G17、G21）。
+
+### 竞争、承诺、反馈与预算
+
+- **考虑与状态生命周期**：`GOAL_STATES` 含 `candidate`（候选，尚未进入本轮考虑，如受关注度上限限制）、`considered`（已考虑但未采纳）、`adopted`（已采纳/承诺中）、`suspended`（暂缓，保留承诺记录）、`rejected`（明确拒绝，含拒绝原因 `reject_reason`）、`abandoned`（主动放弃）、`closed`（已关闭，含 `end_reason` 结束原因）。`candidate`（没顾上考虑）与 `rejected`（想清楚后明确拒绝）严格区分（G14）。
+- **时间窗口与时段争用**：`MethodInfo` 携带 PR07 `Window`（窗口起止与可及时性）、持续时间、审批权威 `permission_authority` 等。`time_capacity` 显式给定且合格候选数超过容量时才发生时段争用；容量足够或可容纳时目标并存采纳（G15）。
+- **争用裁决顺序**：先看可及时办理办法的最早关闭窗口紧迫度（窗口越紧越优先），再看本人档案公开声明的 `priority_order`（个人优先顺序）。因此保护不可恢复窗口的示例策略优先于一般个人排序（A1）；换模板列表顺序、换人物名称或换同源证据展示顺序不影响结果（G16、B 对照）。
+- **平局处理**：平手时若策略 `inertia_on_tie=True`（允许延续惯性）且并列组里恰有一个旧 `adopted` 承诺，延续该旧承诺并记 `inertia_continue`（有来源惯性）；否则返回 `undecided_tie`（平局未决），**绝不靠列表或哈希首项选一个赢家**（G16、B 四行）。
+- **反馈 `FeedbackEvent`（7 类）**：`application_submitted`、`approved_unpaid`、`method_rejected`、`window_closed`、`late_failure_notice`、`mind_changed`、`correction_evidence`。所有反馈的 `source_ref` 必须存在于本人当前视图的可见证据/观察/消息引用中，否则抛 `SubjectInputError`——未获知的后台结果不能当反馈。
+  - 办法受阻（申请被拒/窗口关闭）：`failure_policy="keep_goal"` 保留目标与采纳状态继续追（只把受阻办法移出可用列表）；`"cautious_pause"` 在唯一办法且无未受阻替代办法时暂缓。一次受挫不改变人格或长期责任，也不把拒信等同于放弃口粮目标（G17、M06）。
+  - 批准未到账：`approved_unpaid` 只更新办法进度 `method_progress`，自评不因此变 `True`，不关闭目标；本人自评达成关闭（`self_satisfied`）与客观交付分离（G18）。
+  - 截止前反证：先前自认达成关闭的目标在截止前收到反证且当前自评不再满足时，重开**同一个 `goal_id`**，保留旧结束原因于修订历史（`reopen_before_deadline_on_counterevidence`）；截止后得知失败则保留原到期关闭记录（`expired_unfulfilled_at_deadline`），另立 `remedy_of_goal_id` 指向原目标的新补救目标，补救成功也不把原目标改写成按时达成（G19、G20）。
+  - 主动改变主意：`mind_changed` 支持 `suspended`、`abandoned`、`rejected`，只作用于指定 `goal_id`（或全局未指定目标），不会波及兄弟目标（G53）。
+- **预算与续跑**：`review_budget=0` 实际审议次数为 0、零新采纳、不触发竞争赢家；部分预算只审议前 `review_budget` 个候选，返回 `completion="budget-exhausted"` 与 `pending_review_keys`（待审议清单），其余条目保持原承诺状态，不把预算耗尽写成人物自愿等待/暂缓或自动放弃。续跑剩余待办与一次性满预算结果逐字段一致（G24、G33、M11）。
+- **唤醒与分阶段计数**：`MotivationBook`（多主体账本集合）按 `phase="initial"`（初始化审议）与 `phase="event"`（事件后审议）分开累计 `initial_reviews` / `event_reviews`；`woken_subjects_by_view_change` 只比较前后 `SubjectView` 指纹找出视图真正变化的主体（单次定向投递只唤醒接收者本人，G34）。
+
+### 组织授权与外部提议（明确标为适配器边界）
+
+- **组织目标流程 `org.py`**：每条组织记录与权限表都带 `boundary="scenario-adapter"`（场景适配器）标记，常量 `ORG_ADAPTER_BOUNDARY` 同步标注。
+  - `propose_org_goal`：个人向组织提议目标，初始 `status="proposed"`、`org_goal_adopted=False`，`collective_group_commitment` 返回空元组——个人提议和「全体职员」标签都不会自动产生组织决定或群体统一意志。
+  - `decide_org_proposal`：对照 `AuthorizationTable`（不可变授权三元组 `(组织, 权限, 主体)` 表，`ORG_DECIDE_PERMISSION="decide_org_goal"`）核验审批者。有权批准→`approved` 且成立组织目标；有权拒绝→`rejected`（是有效组织决定但提议不成立）；无权限/已失去权限（含秘密撤权后）→`unauthorized` 记录且不生效。
+  - 秘密撤权只改客观权限表，不提前改变下属信念；正式投递撤权通知（`correct`（更正）模式）送达后下属信念才改变（G32）。
+  - `validate_org_decision`：复核伪造 `approved` 或过期授权版本的决定记录，返回具体原因码（如 `approver_not_authorized_in_table`、`authorization_version_mismatch`），供 M09 与审计核对。
+- **可替换候选提议入口 `proposal.py`**：`run_proposer` 只把 `subject_input.to_dict()` 传给提议函数；`scripted_sample_proposer`（固定脚本样例提议器）强制标记 `provider_kind="scripted-fixture"`。`validate_external_proposals` 独立核验主体、已知指称（允许人物信念中虚构的对象，不查后台实体表以免泄密）、可见证据引用非空、期限不早于当前感知时间、模板轴已声明；不通过的提议进入 `unsupported_proposals`（分析侧拒绝记录），不改写档案、规则或事实，也不跳过承诺程序。
+
+### 账本、前缀与配套检查点
+
+- `GoalLedger` 为冻结不可变数据类，`content_digest()` 对规范化内容求摘要；`export_ledger` / `load_ledger` 带 `integrity_digest`（完整性摘要）校验，篡改导出内容会抛 `MotivationLedgerError`（G12）。
+- 账本通过 `history_ref` 绑定历史分支前缀。跨检查点分叉时用 `rebind_ledger_for_branch` 把早期账本重绑定到新分支（保留旧条目、旧修订与版本号，记录 `parent_ledger_digest`，不修改原账本）；跨分支直接套用账本会被 `apply_decision` 拒绝（G27）。
+- `PairedCheckpoint`（配套检查点）把真实 PR05 世界检查点（`HistoryManager.save_checkpoint` 产物）与当时各主体的账本导出配对并带 `pair_digest`（配套摘要）。`save_paired_checkpoint`、`verify_paired_checkpoint`、`restore_ledgers_for_branch` 在保存/核验/恢复时做完整性检查：
+  - 从早期配套检查点分叉出的子支只恢复该时点的账本，不继承父支后续产生的未来承诺与修订（G30、D1）；
+  - 跨分支或跨前缀恢复抛 `CheckpointPairError`；
+  - 恢复时缺少某主体的配套账本记录，明确抛 `CheckpointPairError`（目标历史不可恢复），**绝不默认该人物没有承诺**（G29）。
+- `MotivationBook` 在分支内追加变更，跨分支通过外层显式分叉与 `rebind_ledger_for_branch` 处理；不重写父支或旧检查点账本。
+
+## 怎样理解结果
+
+### 四值判断 `Status`
+
+人物自评与客观核验共用 PR01 四值语义，每个属性独立判断，不做隐式补值：
+
+| 状态 | 含义（在本模块中的典型例子） |
+|---|---|
+| `True`（真） | 有支持且无否定。如采信收据显示包裹在 `family-home` → 人物自评达成 `True` |
+| `False`（假） | 无支持且有否定（或排他轴上信念明确指向其他值/客观状态相反） |
+| `Unknown`（未知） | 既无支持也无否定。如未收家信时 `family_food_short` 信念为 `Unknown`，不触发口粮目标 |
+| `Both`（冲突） | 同时存在支持与否定。必须同一对象、同一命题轴且同一 `fact_time`（事实时点）通过 PR04 `keep_conflict`（保留冲突）模式产生；前后不同时点的变化不算冲突（G37） |
+
+### 三层视角必须分开读
+
+| 视角/字段 | 来源 | 含义与常见组合 |
+|---|---|---|
+| 意愿/承诺状态 `GoalEntry.state`（及 `pursuing`） | 竞争与承诺裁决 | 人物决定怎么分配追求；可 `adopted`（正在追）但自评仍 `Unknown`（还没送到） |
+| 主观自评 `subjective_satisfied` / `progress_status` / `interval_complete` | `evaluate_subjective_goal` | 只读人物信念与档案。`maintain`（维持）须时段完整（`interval_complete`）且状态为 `True` 才算维持完成；`avoid`（避免）时段未结束或未观察到违规但无法排除时不报 `True`；`inquire`（查明）只给人物自认的答案 `answer` 与自评状态（G11、G18） |
+| 客观满足 `ObjectiveAssessment.objective_status` | `evaluate_objective_goal` | 只读后台世界状态独立判断，不进入 `SubjectMotivationInput`。错误收据场景下 `subjective_satisfied=True`（关闭）而 `objective_status=False` 是预期结果（G10、A4） |
+
+补充规则：
+- **预算耗尽 `completion="budget-exhausted"`**：表示计算预算不足，不是人物主动不作为、不是世界失败，也不是目标过期；此时 `pending_review_keys` 非空且 `winner_goal_ids` 为空。
+- **自评状态刷新不改变已明确终结的生命周期**：处于 `rejected`（明确拒绝）或 `abandoned`（主动放弃）的条目不会被普通证据刷新偷偷改回采纳；要改主意需显式反馈或重审路径。
+- **注意力参数不入理由**：`attention_limit`（注意力/考虑上限）、`review_budget`（计算预算）与全知优先级只控制哪些候选进入本轮处理，不会写进人物的承诺理由 `reason_summary`，人物能看到的理由只有目标来源、窗口、个人优先关系、惯性与反馈。
+
+### 四组实验实测摘要（G35–G40）
+
+完整结构化指标在测试运行后写入 `EXPERIMENT_METRICS`（本仓库测试内聚收集）。实测结果与独立参照 `simulation/tests/motivation_reference.py`（手写表与独立规则函数，AST 核验不导入 `simulation.motivation`）一致：
+
+| 组 | 实测结果（全部通过） |
+|---|---|
+| A 北堤粮署目标来源 | A0：无家信时口粮目标不生成（`food_present=False`），名册目标在（`roster_present=True`），家庭责任保留、断粮信念 `Unknown`。A1：真实投递家信后自发生成口粮目标且采纳（`commitment.origin="spontaneous"`），名册责任保留，申请窗口止 `T1`、审批权威为 `superior`（未替上级批准），示例策略优先窗口（`winner_is_food=True`）。A2：背后邻居送粮（客观 `objective_food=True` vs A1 `False`），A1 与 A2 的规范化主体输入与主观预览（目标/竞争理由/承诺）逐字段相等。A3：在 A2 上真实投递并采信收据（`officer` 消息数增加，`wang` 未收到），口粮条目关闭为 `self_satisfied`、自评 `True`、家庭责任不消失、旧修订一条不丢。A4：与 A3 视图 JSON 完全相同但后台未送粮，主观条目逐字段相等，客观 `A3=True` vs `A4=False`。A5：本人得知申请窗口已闭后原目标 `goal_id` 不变、需求保留，申请办法 `timely=False` 且移出当前可用办法 |
+| B 同一处境不同取舍 | 名册截止提前至 T1 使两事争用时：`family`（家庭优先）→口粮 `adopted`、名册 `suspended`、下一步 `request_advance`；`duty`（职责优先）→名册 `adopted`、口粮 `suspended`、下一步 `check_roster`（承认可能错过申请/失职的记录保留在条目与理由中）；`no_order_tie`（无先后无旧承诺）→`undecided_tie`，两者均 `considered`、`winner` 为空、下一步意向为空；`no_order_inertia`（无先后、已采纳核册、允许惯性）→`inertia_continue` 延续名册 `adopted`。独立资格对照：改变已知职位/预支资格使 `role_eligible`、可用办法及理由字段实际改变（`qualification_control_changed=True`）。换人物名、换模板注册顺序后语义映射完全一致（`name_and_order_invariant=True`），且目标集合、承诺、下一步意向分别核对 |
+| C 错误归因、失败与修正 | 从同一 PR05 检查点真实分叉 5 条分支分别投递无理由拒信、批准未到账、可信送粮凭据、矛盾凭据与后续更正。矛盾凭据通过 PR04 `keep_conflict` 在**同一 `fact_time`** 产出 `Both`（`same_fact_time_both="Both"`）；拒信只产生怀疑或核查目标（无理由拒信下 `malice_believed` 为假），归因模态保持 `suspected`；坚持策略与谨慎策略对同一拒信分别产出 `["adopted", "suspended"]`（`keep_vs_pause_states`），差别定位到策略 `failure_policy`；截止前重开与截止后另立补救各演示一次（G19/G20）；双村误报小例中官员选错村后自认查明 `inquiry_self_status="True"`，而独立客观核验 `inquiry_answer_matches_objective=False`（不选青河就反推青河缺粮） |
+| D1 分叉与配套隔离 | 真实 PR05 父支采纳前后建配套点，从早期点分叉不继承父支未来承诺（`early_fork_inherits_future_commitments=False`）；同一前缀两子支只向一支定向投递拒绝/更正后，兄弟支、父支旧前缀与旧检查点账本摘要不变（`sibling_unchanged_after_single_delivery=True`） |
+| D2 真实交接内核对照 | 用 PR07 机会菜单与 PR03 `CustodyTransferRule` 对同一角色主体视图做交接分析：后台保管人为本人（`custodian="officer"`）时 PR03 判 `valid`，为他人（`custodian="zhang"`）时判 `rejected`；两世界角色 `SubjectView` 与主观预览完全一致（`subjective_identical=True`）。在可执行分支由测试显式 `branch.execute_event` 提交一次后保管人变 `wang`，第二次同样交接被拒绝且保管人不变（`custodian_after_once="wang"`、`custodian_after_second_attempt="wang"`）；PR08 自身提交正式事件数为 `0`（`pr08_committed_events=0`） |
+| D3 组织权限与边界 | 观测到 `proposed` / `approved` / `rejected` / `unauthorized` 四种状态记录，均有 `boundary="scenario-adapter"`；秘密撤权不提前改下属信念、撤权后旧批准者不能再批准；无组织「全体职员」无群体承诺（G31/G32） |
+| D4 预算恢复与唤醒 | 零预算实际审议 `zero_budget_reviews=0` 且无新采纳；部分预算续跑结果与满预算逐字段一致（`partial_resume_matches_full=True`）；初始化与事件后重审计数器分开（`initial_vs_event_counters_separate=True`）；对无关主体集合做单次定向投递，实际重审人数 `targeted_delivery_woken_subjects=1` |
+
+### 正确性分母与行为计数（G53 实测）
+
+每项正确性指标都给真实循环分母，不用总体通过率掩盖单项泄漏：
+
+| 指标 | 分母（总次数） | 泄漏/不一致/差异数 | 说明 |
+|---|---|---|---|
+| 隐藏世界主观输入不一致 | 4 对隐藏世界配对 | 0 | 包裹到家与否 4 种真假组合，主体规范化输入逐字段比较 |
+| 自发采纳无来源可追溯 | 3 次自发采纳承诺 | 0 | 承诺理由与目标来源均非空可追溯 |
+| 越权组织批准成立 | 3 次无权限审批尝试 | 0 | 提议者自批及无授权同事审批均落 `unauthorized`、无群体承诺 |
+| 错误提前修订 | 4 个场景（无变化 tick、过期无反证、截止后反证、定向改别人主意） | 0 | 不误重开已过期目标、不误改兄弟目标承诺 |
+| 重复写入 | 3 次重复应用同一决定 | 0 | 全部抛 `DuplicateDecisionError`，账本版本不再增长 |
+| 恢复差异 | 3 次独立保存配套点→分叉→恢复 | 0 | 恢复账本条目与版本与保存时一致 |
+
+行为分类计数（同一 G53 内由真实预览累计的条目实例，`candidate` 到 `abandoned` 七类账本状态之和恒等于条目实例总数 `total_entry_instances`）：
+
+| 类别 | 次数 | 来源场景举例 |
+|---|---|---|
+| `candidate`（未考虑候选） | 1 | `attention_limit=1` 下未进入本轮考虑的名册目标 |
+| `considered`（已考虑未采纳） | 2 | 平局未决时两个目标都经过考虑但均未承诺 |
+| `adopted`（采纳） | 3 | 单候选/竞争胜出采纳 |
+| `suspended`（暂缓） | 1 | 容量争用中落选或主动 `mind_changed` 暂缓 |
+| `rejected`（明确拒绝） | 1 | `mind_changed(value="rejected")` |
+| `abandoned`（主动放弃） | 1 | `mind_changed(value="abandoned")` |
+| `closed`（关闭） | 0（本采样批内未新增；关闭场景见 G10/G19/G20） | 本批采样聚焦上述分类路径 |
+| 未决（事件/轮次计数） | 1 | `undecided_tie` 轮次 |
+| 重开（修订计数） | 1 | `reopen_before_deadline_on_counterevidence` 修订 |
+
+双向对照：「情境改变而目标应保持」——隐藏客观包裹已送达但未通知（A2）与无变化 `tick`（G53 提前修订第 1 场景）下原目标与承诺保持；「触发已发生而目标应调整」——可见收据送达（A3 关闭）、可见更正消息送达（A3→A4 后续投递或 G19/G37 重开）后目标状态与条目版本确实调整。这保证「永远不改目标」与「每次都乱改目标」两种实现都过不了。
+
+### 同任务开销对照（G53 实测，非性能基准承诺）
+
+任务：4 个主体（`officer`/`wang`/`zhang`/`superior`），初始化各做 1 次基线预览（初始化阶段候选数为 0，故两模式初始化审议计数均为 0；非零初始化审议的分离证据见 G34/D4），随后做 4 次定向家信投递并推进时钟投递。比较「只重审视图变化的被唤醒主体（lazy）」与「每轮全量重审全部 4 主体（full）」：
+
+| 指标（事件后阶段） | 仅唤醒主体重审 | 每轮全量重审 |
+|---|---|---|
+| 规则检查次数合计 `rule_checks_event_total` | 8 | 38 |
+| 实际审议/事件审议次数 `deliberations_event_total` | 4 | 10 |
+| 事件阶段账本版本增量 `ledger_versions_created_in_events` | 4 | 4 |
+| 结束时账本版本号合计 `ledger_version_sum_at_end` | 4 | 4 |
+| 账本规范化存储字节 `normalized_storage_bytes` | 32,733 | 32,737 |
+| 条目索引字节 `index_bytes` | 332 | 332 |
+| `MotivationBook` 事件审议计数 `event_reviews_counter` | 4 | 10 |
+
+计时环境与口径：本表计数与字节数为确定性结果，与机器无关；本地墙钟参考值（Python 3.14.10，Linux）约 50ms 对 129ms，仅作信息记录、不设固定加速倍数验收。规则检查、审议、版本数与字节数均是真实执行计数与 `json.dumps` 序列化长度，不是推算值。回放成本单独由 `replay_decisions` 沿修订/决定链顺序重算摘要（G26/G52 验证逐字节还原），未混入上表事件审议口径。
+
+### 变异证据：测试夹具故障注入 vs 生产源码变异（两类严格分开）
+
+**第一类：测试夹具故障注入（G41–G52 对应 M01–M12）**。这些用例在测试进程内构造一个被故意改错的输入、替身视图或篡改副本，验证「干净实现字段不变 + 注入确实到达目标路径 + 指定语义字段能区分干净与故障」，**不修改生产源码**：
+
+| 编号（用例） | 测试前状态 → 单一注入 | 到达证据与指定语义字段差异 | 应保持相等的干净字段 |
+|---|---|---|---|
+| M01（G41） | 干净隐藏包裹状态不进门角色输入 → 故障替身视图直接读隐藏送粮布尔值 | `faulty_view` JSON 随隐藏值变化（到达）；目标 `subjective_satisfied` 随隐藏值翻转（`M01_hidden_replaces_letter_detected`） | 干净管线在隐藏两态下主体输入与口粮目标集合完全相等 |
+| M02（G42） | 纠正消息 T4 送达、T2 不重开 → 故障模式让消息 T2 提前投递 | T2 视图 `messages` 长度=1 且 `received_time=2`（到达）；T2 产生 `reopen_before_deadline_on_counterevidence` 修订而干净为 0（`M02_earliest_revision_time_diff`） | 干净 T2 未收到消息、无重开修订 |
+| M03（G43） | `record_only` 收到未采信不触发目标、归因保持怀疑 → 故障逻辑按消息数生成目标并把模态写成 `believed` | 故障目标列表长度 1 vs 干净 0、模态 `believed` vs `suspected`；生产守卫另由 SM04 源码变异直接命中 | 干净未采信目标为空、怀疑模态不被抬高 |
+| M04（G44） | 无家信无预填目标 → 外部提议塞入无证据/空证据口粮目标 | 生产接口将空证据提议列入 `unsupported_proposals`（原因 `no_subjective_evidence_refs`）；故障候选池手动并入无来源目标后候选数 +1（到达与池大小差异字段） | 干净无家信目标集合为空；外部无来源提议不进入采纳池 |
+| M05（G45） | 同源两封家信去重为一个目标 → 故障列表把预览条目复制拼接两遍 | 故障候选数 = 干净 2 倍（`M05_goal_count_field`） | 干净单目标去重、优先级不因重复信翻倍、证据引用保留增多（G22 一并核对） |
+| M06（G46） | 办法被拒目标仍 `adopted` → 故障条目把状态改为 `closed`/`abandoned_on_rejection` | 生命周期 `state` 与 `end_reason` 字段不同（`M06_lifecycle_and_reason_diff`） | 干净条目保持 `adopted` 且 `end_reason=None` |
+| M07（G47） | 等窗口平局返回 `undecided_tie` → 故障函数直接取传入列表首个候选 | 交换模板顺序后故障赢家在 food/roster 间切换（到达），干净两种顺序均 `undecided_tie` 且结果相同 | 干净平局状态与空 `winner_goal_ids` 稳定 |
+| M08（G48） | 批准未到账自评非 `True`、客观 `False` → 故障条目直接写 `subjective_satisfied=True` | 自评字段 `True` vs 非 `True`（`M08_self_status_diff_field`）；独立客观核验仍 `False` | 干净自评与客观都未虚增 |
+| M09（G49） | 个人提议 `proposed` 且非组织决定 → 故障副本伪造 `approved`+自批者或伪造 `superior`+错误授权版本 | `validate_org_decision` 返回 `approver_not_authorized_in_table` 与 `authorization_version_mismatch` 精确原因码（生产核验函数直接测） | 干净个人提议校验通过但不成立组织目标 |
+| M10（G50） | 早期点恢复账本修订数等于早期值 → 故障路径把父支未来账本重绑定到子支（带入未来修订） | 故障未来修订条数 - 干净 = 正数（`M10_future_revision_count_diff`）；跨支旧决定由 `apply_decision` 抛 `LedgerConflictError`（标签 `M10_cross_branch_ledger_rejected_in_m10`） | 干净恢复无未来修订、跨支应用被拒且原账本不变 |
+| M11（G51） | 部分预算 `winner_goal_ids=[]` 且无 `suspended` 等待条目 → 故障摘要写入首候选为赢家并塞入暂缓条目 | 预算语义字段组合判定故障为真、干净为假（`M11_budget_semantic_guard_fields`） | 干净 `completion="budget-exhausted"`、无胜者、无自愿等待、世界时钟未变 |
+| M12（G52） | 预览后账本摘要不变、重复应用被拒、修订只追加 → 故障账本直接多增一版并丢弃旧修订前缀 | 版本号差 +1 且摘要不同（`M12_version_count_diff`）；`clean_prefix_ok=True` vs `fault_prefix_ok=False`；生产 `apply_decision` 追加核验 `M12_clean_append_preserved` 与回放链精确还原 | 干净预览零写入、重复提交抛错、修订前缀完整、回放摘要一致 |
+
+**第二类：生产源码定向变异（SM01–SM20，20/20 命中指定语义字段）**。在独立临时目录副本中复制整个 `simulation/` 后修改真实生产 `.py` 文件（仓库工作区跟踪文件零改动，临时目录用完即删），每次先用同一环境跑对应单用例确认干净基线 `rc=0`，再跑变异副本：要求 `rc=1` 且 `FAIL` 输出精确包含下表标签，锚点唯一性、`compile()` 语法检查均在运行前核验。对「守卫被绕过」类变异（`if False:`），失败信息为 `expect_raises` 的「期望抛出 … 实际未抛出」或后续精确字段断言失败——这本身就是注入代码已执行到目标分支并改变控制流的到达证据（若变异未执行，测试不会走到该断言差异）。
+
+| 编号 | 生产文件与行（基于提交时行号） | 改动语义 | 用例 | 命中标签 | 基线→变异退出码 |
+|---|---|---|---|---|---|
+| SM01 | `templates.py:40` | `if st is Status.TRUE:` → `if st is not Status.FALSE:`（未知信念也触发目标） | G06 | `G06_only_roster_goal` | 0→1 |
+| SM02 | `input.py:106` | 菜单同源重建比对改 `if False:` | G03 | `G03_stale_menu_rejected` | 0→1 |
+| SM03 | `criteria.py:39` | 维持目标去掉 `interval_complete` 时段完成条件 | G11 | `G11_maintain_partial_progress` | 0→1 |
+| SM04 | `attribution.py:70` | `modality = spec.suspicion_cap` → `modality = "believed"`（怀疑抬为采信） | G43 | `M03_suspicion_cap_guard` | 0→1 |
+| SM05 | `proposal.py:91` | 外部提议证据非空检查去掉 `or not ev_refs` | G44 | `M04_empty_evidence_prefill_reason` | 0→1 |
+| SM06 | `engine.py:545` | 平局 `len(top_group) == 1` 改 `if True:` 取首项 | G16 | `G16_order_invariant_no_first_item` | 0→1 |
+| SM07 | `engine.py:343` | `review_budget` 截断条件改 `if False:` | G24 | `G24_zero_budget_no_review_no_adopt` | 0→1 |
+| SM08 | `engine.py:218` | 反馈 `source_ref` 可见性检查改 `if False:` | G24 | `G24_feedback_source_not_visible_rejected` | 0→1 |
+| SM09 | `engine.py:398` | 刷新自评时把 `approved_unpaid` 写成 `Status.TRUE` | G18 | `G18_approved_unpaid_not_delivered` | 0→1 |
+| SM10 | `engine.py:467` | `keep_goal` 分支的 `keep_state` 改成 `suspended` | G17 | `G17_keep_goal_on_method_fail` | 0→1 |
+| SM11 | `engine.py:493` | 时段争用 `contends` 恒置 `False`（忽略容量全并存） | G36 | `expB_three_outputs_separate` | 0→1 |
+| SM12 | `apply.py:96` | `decision_id` 重复应用检查改 `if False:` | G26 | `G26_duplicate_apply_raises` | 0→1 |
+| SM13 | `apply.py:137` | 新账本修订 `ledger.revisions + new_revs` 改为只写 `new_revs`（覆盖前缀） | G52 | `M12_clean_append_preserved` | 0→1 |
+| SM14 | `checkpoint.py:124` | 配套恢复 `same_branch or forked_at_pair` 前缀限制改 `if False:` | G30 | `M10_cross_prefix_restore_rejected` | 0→1 |
+| SM15 | `checkpoint.py:129` | 恢复缺主体 `if missing:` 报错改 `if False:` | G29 | `G29_missing_subject_no_default_empty` | 0→1 |
+| SM16 | `org.py:143` | 组织审批 `if not granted:` 拒绝改 `if False:` | G31 | `G31_unauthorized_self_approve_blocked` | 0→1 |
+| SM17 | `org.py:173` | `validate_org_decision` 审批者权限核对去掉 | G49 | `M09_unauthorized_approver_reason` | 0→1 |
+| SM18 | `ledger.py:184` | 账本载入 `integrity_digest` 核对改 `if False:` | G12 | `G12_tamper_rejected` | 0→1 |
+| SM19 | `engine.py:405` | `mind_changed` 目标状态忽略 `value` 恒为 `suspended` | G53 | `G53_behavior_all_categories_real` | 0→1 |
+| SM20 | `apply.py:187` | `rebind_ledger_for_branch` 不重写 `history_ref` 为新分支 | G30 | `G30_no_future_in_fork_from_early` | 0→1 |
+
+还原与复跑：全部变异都在用完即删的 `/tmp` 副本内进行，仓库内没有需要手工还原的改动；变异前后仓库工作区 `git status` 一致。同一批干净代码在本仓库全量套件下 G01–G54 共 54 项全通过（无跳过）。开发过程中曾尝试把「时间窗口紧迫度与个人排序互换」和「去掉 rejected/abandoned 跳过守卫」作为变异，前者被现有示例排序输入掩盖、后者只少写刷新修订而不改生命周期状态字段——这两项没有计入命中，而是替换为上表中更直接命中目标语义的 SM11 与 SM19。
+
+## 现在明确做不到的事
+
+- **不做自主推演与事件提交**：`preview_decision` 与 `apply_decision` 都不会调用 `branch.execute_event`、不会推进 PR05 时钟或投递消息；外部信息必须经 PR04 `send_message`/`deliver_due` 或 `grant_initial` 正式到达人物视图后才成为下一轮输入（D2、A3 已验证）。复合计划、多步条件分支、多人联合行动属于 PR09，未实现。
+- **不做真实 LLM 调用**：不联网、不训练、不调用任何模型 API；`scripted_sample_proposer` 只是固定脚本样例（`provider_kind="scripted-fixture"`），其结果不能报告成真实 LLM 实验。
+- **不建通用制度/法律引擎**：`org.py` 的授权三元组表与审批四态是明确标注 `scenario-adapter` 的场景适配器；没有通用法人权限继承、合同违约法定推理或组织间制度演化。群体承诺只在存在一条有效 `approved` 授权记录时成立，不模拟群体内部协商。
+- **不证明真实人类偏好或普遍社会规律**：本轮只验证「在给定驱力、目标模板、策略和窗口参数下，目标形成、竞争与修订是否按声明语义运行且主观/客观隔离」，不能据此声称学得了真实人类偏好、发现普遍社会规律，或证明神经符号方案优于纯规则方案。
+- **不改变 PR05 快照格式，不支持只靠旧世界快照恢复目标**：目标账本独立于 PR05 检查点存储；若只拿到世界快照而没有配套 `PairedCheckpoint` 或账本导出/记录链，本模块无法恢复当时的目标承诺（也不会默认空承诺）。跨进程持久化需调用方自行保存 `export_ledger`/`PairedCheckpoint.to_dict()` 或 `AppliedDecision` 记录。
+- **有限域与简化判据**：目标状态谓词限于 `achieve`/`maintain`/`avoid`/`inquire` 及档案声明轴；时间离散且与 `SubjectView.perceived_time` 对齐，未感知精确时间的条目以视图感知时间为参照；未做大规模调度、跨主体并发写入事务或海量分支性能矩阵。
+- **个性化研究边界**：长期责任、底线、风险偏好在档案内为显式声明输入，一次受挫或单次更正不会自动演化人格参数（`profile.version` 不被引擎自改，G06）。
+
+## 维护地图
+
+本模块夹具直接在测试与示例内构造（`simulation/tests/run_motivation_tests.py`、`examples/motivation_demo.py`），不走 `tests/make_worlds.py` 卡夹具生成器；因此修改场景参数直接改上述文件并重跑套件即可。
+
+| 要改什么 | 主要代码 | 现有测试证据 |
+|---|---|---|
+| 目标类型/来源标签/身份元组/档案与策略字段/反馈类型 | `model.py`、`engine.py`（`FEEDBACK_KINDS`） | G01、G04、G14、G20、G23 |
+| 输入隔离、菜单同源核验、导出导入 `from_dict`、禁带后台键 | `input.py`（`build_motivation_input`、`SubjectMotivationInput`）、`proposal.py`（`visible_local_refs`） | G02、G03、G54；源码变异 SM02 |
+| 目标模板触发、信念四值门槛、未满足条件、来源合并 | `templates.py`（`evaluate_template`、`instantiate_from_templates`） | G05–G09、G22、实验 A（G35）；源码变异 SM01 |
+| 主观满足/进度/维持时段/查明答案与客观核验分离 | `criteria.py`（`evaluate_subjective_goal`）、`objective.py`（`evaluate_objective_goal`、`compare_inquiry_answer`） | G10、G11、G18、C 双村误报（G37）；源码变异 SM03 |
+| 主观归因、怀疑模态上限、多备选解释与核查提议 | `attribution.py`（`CauseSpec`、`build_attributions`） | G17、G21、G37；源码变异 SM04 |
+| 触发判断、竞争与平局/惯性、承诺、7 类反馈修订、预算与待办 | `engine.py`（`preview_decision`）、`model.py`（`MotivationStrategy`） | G13–G21、G24、G33、实验 A–C（G35–G37）；源码变异 SM06–SM11、SM19 |
+| 外部提议入口与核验、脚本样例标记 | `proposal.py`（`run_proposer`、`validate_external_proposals`、`scripted_sample_proposer`） | G23、G44；源码变异 SM05 |
+| 账本不可变、导出完整性摘要、版本链与回放 | `ledger.py`（`GoalLedger`、`export_ledger`、`load_ledger`） | G12、G25、G26、G52；源码变异 SM18 |
+| 应用核对、重复/过期拒绝、跨分支重绑定与回放链 | `apply.py`（`apply_decision`、`replay_decisions`、`rebind_ledger_for_branch`） | G25–G27、G52；源码变异 SM12、SM13、SM20 |
+| 配套检查点保存/核验/恢复、早期分叉、缺记录报错 | `checkpoint.py`（`save_paired_checkpoint`、`verify_paired_checkpoint`、`restore_ledgers_for_branch`、`pair_existing_checkpoint`） | G28–G30、D1（G38）；源码变异 SM14、SM15 |
+| 组织提议/审批/撤权/授权核验（`scenario-adapter`） | `org.py` | G31、G32、D3（G38）、G49；源码变异 SM16、SM17 |
+| 多主体账本簿、初始/事件计数分离与按视图变化唤醒 | `book.py`（`MotivationBook`、`woken_subjects_by_view_change`） | G33、G34、D4（G40）、G53 |
+| 实验 A–D 独立参照表与规则 | `simulation/tests/motivation_reference.py`（禁止导入 `simulation.motivation`，G53 AST 核对） | G35–G40、G53 |
+| 中文时序表演示与主体侧独立复用 | `examples/motivation_demo.py` | G54 |
+| 测试分级、CI、模块筛选与环境守卫 | `tools/check.py`、`.github/workflows/canonlint.yml`、`CONTRIBUTING.md`、`docs/使用参考/协作流程.md` | `tools/tests/run_check_tests.py`、`tests/test_docs.py`；`case`/`module`/`fast`/`full` 实测 |
+
+套件运行环境守卫：原生 runner 支持 `MOTIVATION_FILTER`（子串筛选）与 `MOTIVATION_CASE_ID`（精确 `G\d+` 编号，供 `tools/check.py case motivation <G编号>` 调用）。同时设置两种筛选、零匹配、`MOTIVATION_CASE_ID` 多匹配、CI 环境（`GITHUB_ACTIONS=true`）带筛选、`sys.flags.optimize != 0`（如 `python -O`）均非零退出。子进程调用统一使用 `-B` 与 `PYTHONDONTWRITEBYTECODE=1`（G54 同此），避免旧 `.pyc` 缓存干扰。
+
+## 文档入口
+
+- 使用教程（任务驱动、逐步操作顺序）：目前专文尚不存在，属于已知文档缺口；上手请直接运行本文件「使用入口和一个最小例子」中的 `python3 examples/motivation_demo.py` 与最小代码片段，并参考 `examples/motivation_demo.py` 内的分步注释。
+- 维护指南：仓库级测试分级、CI 对账与提交纪律见 `CONTRIBUTING.md` 与 `docs/使用参考/协作流程.md`；同层机会查询接口语义见 `simulation/opportunity/README.md`，认知与消息可见性语义见 `simulation/cognition/README.md`，历史分支与检查点见 `simulation/history/README.md`。
+- 项目入口与功能总览：根 `README.md`。

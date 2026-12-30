@@ -45,7 +45,31 @@ class SubjectMotivationInput:
             "view_local_version": self.view_local_version, "view_fingerprint": self.view_fingerprint,
             "view": thaw_json(self.view_payload), "menu": thaw_json(self.menu_payload),
             "profile": self.profile.to_dict(), "prior_goals": thaw_json(self.prior_goals),
+            "ledger_version": self.ledger_version, "ledger_digest": self.ledger_digest,
         }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SubjectMotivationInput":
+        from .model import SubjectProfile, Responsibility
+        pd = d["profile"]
+        prof = SubjectProfile(
+            subject_id=pd["subject_id"], roles=tuple(pd["roles"]), social_positions=tuple(pd["social_positions"]),
+            relations=tuple((r[0], r[1]) for r in pd["relations"]),
+            responsibilities=tuple(Responsibility(r["tag"], r["label"], r["object_id"], r["deadline"], r["source_tag"], r["source_ref"])
+                                   for r in pd["responsibilities"]),
+            bottom_lines=tuple(pd["bottom_lines"]), risk_preference=pd["risk_preference"],
+            priority_order=tuple(pd["priority_order"]), known_institutions=tuple(pd["known_institutions"]),
+            known_object_ids=tuple(pd["known_object_ids"]), sources=tuple((s[0], s[1]) for s in pd["sources"]),
+            version=pd["version"],
+        )
+        obj = cls(
+            subject_id=d["subject_id"], perceived_time=d["perceived_time"],
+            view_local_version=d["view_local_version"], view_fingerprint=d["view_fingerprint"],
+            view_payload=d["view"], menu_payload=d["menu"], profile=prof,
+            prior_goals=tuple(d["prior_goals"]), ledger_version=d["ledger_version"], ledger_digest=d["ledger_digest"],
+        )
+        _assert_clean_subject_payload(obj.to_dict())
+        return obj
 
     def input_digest(self) -> str:
         return digest(self.to_dict())

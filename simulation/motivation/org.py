@@ -161,3 +161,21 @@ def collective_group_commitment(group_label: str, decision_record: OrgGoalPropos
             and decision_record.org_goal_adopted and decision_record.is_authorized_org_decision):
         return ()
     return ((group_label, decision_record.proposal_id, decision_record.decided_by),)
+
+
+def validate_org_decision(record, authorization_table: AuthorizationTable) -> str | None:
+    """核验组织批准决定是否确有授权来源且字段自洽；合法返回 None，否则返回具体原因码。"""
+    if not isinstance(record, OrgGoalProposal):
+        return "not_org_record"
+    if record.org_goal_adopted:
+        if record.status != "approved":
+            return "adopted_without_approved_status"
+        if not record.decided_by or not authorization_table.has_permission(
+                record.organization_id, ORG_DECIDE_PERMISSION, record.decided_by):
+            return "approver_not_authorized_in_table"
+        if record.authorization_source_version != authorization_table.version:
+            return "authorization_version_mismatch"
+        return None
+    if record.status == "approved":
+        return "approved_status_without_adoption_flag"
+    return None
