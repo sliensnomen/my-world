@@ -1,6 +1,6 @@
 # simulation/opportunity/ · 行动机会与有限视野验证（PR07）
 
-**产品状态**：现行主线，部分交付（PR07 V1 经首轮审计 R1–R7 修复后的只读机会查询与有限前缀比较；不含 PR08 目标/归因、PR09 复合规划或 LLM）。
+**产品状态**：现行主线，部分交付（PR07 V1 经首轮审计 R1–R7 与复审 P1–P3/O45 修复后的只读机会查询与有限前缀比较；不含 PR08 目标/归因、PR09 复合规划或 LLM）。
 **一句话说明**：在一个已声明的有限世界里，少展开一些无关未知细节，同时把某人能尝试什么、谁能拒绝他、窗口何时关闭、他当时能知道什么查清楚，并能用独立参照表核对提前展开与按需展开是否保留了同样的机会。
 
 ## 它能解决什么问题
@@ -33,6 +33,8 @@ subject_input = build_subject_input(branch.cognition.view_for("li"), known_metho
   1. 结构性范围外（动作类型未在 `scope.declared_actions`、阶段与 `scope.stage` 不符、`scope.rule_versions` 声明的规则 ID 缺失或版本不等于规则对象版本）直接返回 `in_scope=False`、`completion="unsupported"`、`quantifier="undetermined"`。
   2. 身份不自洽（`action.actor != proposal.actor`、映射后 `event_type` 与提案或规则不符、`proposal.rule_version != rule.version`、参与者/客体/提案参数值不符，或出现既无显式映射也不在提案字段中的动作参数）抛类型化异常 `ActionBindingError`（属于 `OpportunityError`）。参数名不同的适配器用 `ProposalBinding(event_type_map=..., param_map=...)` 声明 `participant` / `object_index` / `param` / `location` 映射；也可指定 `rule_id` 绑定。
   3. 主体与时间范围外（动作主体不在 `scope.subjects` 中，或分析时点超过 `scope.horizon`）返回范围外 `unsupported`。
+- **规则实现权威与缓存隔离（`RuleConflictError`）**：PR06 基类的执行器缓存按 `(rule_id, version, event_type)` 存键。`OpportunityContext` 通过 `register_rule_implementation`（或构造参数 `rules=`）登记唯一权威规则对象，`OpportunityEngine` 构造时把 `event_rules` 注册进上下文。上下文的 `_engine`、`evaluate_event`/`evaluate_observation` 和 `_event_outcome` 都会先把规则对象规范化为该登记实例再验证，并对同一 `rule_id` 下 `type` 或 `preconditions`/`check_inputs`/`effects` 函数不同的对象抛 `RuleConflictError`——在验证前抛出，零事件求值、零预算消耗，因此「先正常后宽松」与「先宽松后正常」不会改变正常规则判定。同一规则类的新实例允许使用（内部仍用规范实例执行）；共享上下文的第二个引擎若注册冲突实现也会抛错。机会记录保存 `rule_impl`（实现类路径），`is_current` 一并核对。
+- **行动参数双向完整性**：默认要求提案 `participants` 的每个角色与 `objects` 的每个客体都由 `ActionRef.params`（或 `param_map` 显式映射）提供且值一致，不能只遍历已给的参数单向检查。省略 `receiver` 的「李成交接灯」无法同时借不同接收者提案返回 `valid`/`rejected`（直接抛 `ActionBindingError` 且不耗预算）；完整提供时不同接收者的 `ActionRef.key()` 必不相同。`ProposalBinding` 提供三类显式声明：`identity_params`（必须出现在动作参数中的额外必需身份参数，如提案 `params` 中的键）、`non_identity_params`（免除映射到提案字段的适配器附加参数名；这些名字仍在 `ActionRef.key()` 中）、`non_identity_proposal_fields`（免除必须由动作参数提供的提案字段，如载体对象 `exog` 或非身份参与者角色）。`identity_params` 与 `non_identity_params` 或与 `param_map` 重叠会在构造时报 `ScopeError`。
 - **horizon 单位与生效点**：`AnalysisScope.horizon` 是与世界时钟同单位的**绝对时间终点**（不是相对跨度）。生效于提案分析时点 `proposal.at`（`at` 未给时取当前世界时钟 `now`）；`t_at > horizon` 判为范围外。实验 A 的 T1–T3 是场景决策时点，终局目标探针统一在分析截面时钟 T5 评估（提案 `at=5`、`horizon=5`）。
 - **机会窗口 `Window` 与未知窗口时间**：记录起止、端点是否包含、持续时长 `duration` 与期限类型 `deadline_basis`（`departure` 看启动时刻，`arrival` 看启动+持续后的到达时刻）。窗口时间未知（`proposal.at` 与当前时钟都不可得）时 `OpportunityRecord.window_open` 为 `None` 而不是 `False`，不会直接认定窗口已关闭，`quantifier` 保持 `undetermined`。
 - **PR06 依赖保守透传与预算**：
@@ -66,7 +68,8 @@ subject_input = build_subject_input(branch.cognition.view_for("li"), known_metho
 
 ## 条件记录、深冻结与比较器语义
 
-- **条件证据矩阵与共同摘要**：`OpportunityRecord.condition_assignments` 按条件赋值规范 JSON 排序保存每项 `assignment`（固定变量键为 `AttributeAddress.key()` 字符串）及对应全部 `ConditionItem`（状态、`detail`、`origin_refs`、`support`、`negation`），候选顺序改变不影响结果。`conditions` 只放跨全部记录**状态与证据签名完全一致**的共同条件摘要，世界间分歧不会汇成单个 `Both`。
+- **条件证据矩阵与共同摘要**：`OpportunityRecord.condition_assignments` 按条件赋值规范 JSON 排序保存每项 `assignment`（固定变量键为 `AttributeAddress.key()` 字符串）、该记录的 `verdict` 及对应全部 `ConditionItem`（状态、`detail`、`origin_refs`、`support`、`negation`），候选顺序改变不影响结果。`conditions` 共同摘要要求条件名**在每一条记录中都恰好出现一次**且状态与证据签名完全一致（只在部分世界分支出现的条件不进共同摘要，但仍完整保留在 `condition_assignments`），世界间分歧不会汇成单个 `Both`。
+- **整体前提 `premise_verdict` 与局部观察 `observed_premise_verdict` 分开**：只有 `completion == "complete"` 且非 `budget-exhausted` 时才给 `premise_verdict` 具体结论（含 Both 冲突时的 `conflict`）；预算耗尽或全局未验证等未完整求值情况下整体 `premise_verdict=None`（`objective` 视角 `status` 随之映射为 `Unknown`，不会随候选顺序在 `True`/`False` 间翻转）。已计算世界的局部观察保留在 `observed_premise_verdict`（局部结果一致时的判定）、`verdicts`（出现的判定集合）和 `condition_assignments` 每项的 `verdict` 中。
 - **深层不可变与独立导出**：`costs`、`responder_options`、`possible_feedback`、`consequences`、`condition_assignments`、见证与指标字段都经 `_freeze_json` 递归冻结为 `MappingProxyType`/`tuple`（外部改原输入嵌套字典不会改到记录内部）。`to_dict()` 经 `thaw_json` 每次生成全新的独立嵌套字典/列表副本。
 - **默认核对字段**：`DEFAULT_LAYER_FIELDS` 的 `decision` 层默认包含 `actor`、`controller`、`time`、`subject` 等字段；`time` 不只用于反例排序。实验 A/B 的显式比较字段也纳入了 `time`、`subject` 以及对应的账本/投递字段。
 - **确定缺失 vs 尚未展开**：`compare_records` 可接收 `expansions`（`PrefixExpansion` 序列）与 `unexpanded_match(entry, rec)`。展开结果自带的 `unexpanded_entries`（未展开前沿路径）覆盖到的缺失键进入 `unverified_keys`，**不构造 `missing_record` 反例**、不进入 `missing_keys`；只有未被未展开区域覆盖的确定缺失才进入 `missing_keys` 并报 `missing_record`。
@@ -122,12 +125,13 @@ subject_input = build_subject_input(branch.cognition.view_for("li"), known_metho
 
 - 覆盖 T1 申请/等待、T2 反馈窗口（申请后早信/迟信、等待后）及 T3 暂缓后的反馈窗口共 **5 个声明决策前缀**、7 组条件分支上下文，由 PR06 生成 **21 条条件决策记录**（21 次真实 `event_evaluations`、21 次 `combination_enumerations`、66 次 `variable_reads`）。条件记录本身可 `json.dumps` 序列化（实测约 29,550 UTF-8 字节），不依赖后台 `meta`；世界匹配验证通过各分支 `ctx.matches` 完成。
 - **读集证据来自真实验证**：T1 根节点与两条 `wait` 路径的条件记录 `read_axes == []` 且 `expanded_addresses == []`（不读取副本、审批或其他隐藏属性）；申请但迟信（`reply_arrival=4`）分支只读 `reply_arrival`，`condition_values` 仅含该一项，不读也不计算信件文本；申请且 T2 早信（`reply_arrival=2`）分支真实读取 `has_copy`、`approved`、`short_village`、`reply_arrival` 四个轴。
-- **逐世界验证（全量穷举只用于参照和验证）**：对全部 16 个完整赋值 × 5 个前缀共 80 对，各前缀内 `verify_condition_coverage` 均通过（每个赋值恰命中 1 条对应条件记录、非法赋值命中 0 条、无孤儿记录）。把这 80 对投影后与独立参照表核对 `actor`、`tryable_actions`、`order`、`visible_experience`、`time`、`window`、`window_open` 及后继（映射到对应子条件记录后核对哪些在世界内成立），`status` 为 `consistent`。
-- **抹查档变异**：`erase_apply_option=True` 抹掉 T1 申请动作及其后继关联，同时保持终局答案列表逐项不变。比较器在决策层报 `different`、`layer_counts["decision"] == 16`，并给出 `time=1` 的 `tryable_actions` 反例——即使终局答案完全没变、条件记录覆盖依然完整，也能发现查档机会被删。
-- **未覆盖的保证范围如实列明**：条件前缀模块只覆盖上述 5 个决策前缀上的行动者、尝试集合、可见经历、顺序、时间、窗口与条件后继；**没有**把粮车运输、库存转移或所有终局后果都改造成通用 PR06 延迟状态转移。终局目标判定的同任务延迟性质由上面的 R6 目标查询成本单独证明；完整场景的两行规模与字节对照（含未测项标「未测」）在实验 A 断言中单独输出：
-  - 场景候选展开（16 世界逐条记录）：80 决策 + 160 终局记录，PR06 目标探针求值 6 次（`variable_reads` 6），场景记录 JSON 字节 280,368；重建索引字节未测。
-  - 条件决策前缀模块：21 条条件决策记录、7 个分支上下文，PR06 事件求值 21 次，条件记录 JSON 字节 29,550；恢复「世界×前缀→条件记录」映射所需的完整索引字节未测（测试逐对核对过映射正确，但未把该映射序列化成索引文件测字节）。
-  - 两行记录形态不同、第二行未含终局转移逻辑，**不做跨口径的字节压缩率宣称**；场景候选行中的 `event_evaluations` 只是终局目标探针的 PR06 求值数，不含场景适配器自身的账本推演（标为 `scenario-adapter` 边界）。
+- **三项证据分开验证（O45 与候选模块 `project_reachable_a_lazy_decisions`）**：
+  1. **条件赋值覆盖**：用各条件记录所属分支上下文的 `ctx.matches` 配合 `verify_condition_coverage` 分别核对 16 个完整赋值恰命中 1 条、非法赋值（越域村名、`has_copy` 非布尔、到达时刻 3）命中 0 条。报告分 `all_records_assignment_cov`（集合中全部条件记录各自桶内的覆盖）与 `reachable_assignment_cov`（仅图可达子集的覆盖）。
+  2. **图可达性**：从根前缀（`prefix == []`）的记录出发沿 `successors` 做广度优先遍历得到可达 `cond_id` 集合，只对可达子集做「世界×前缀」投影并核对无重复命中。实测：
+     - 正常模型：21 条条件记录中 **21** 条从根可达、0 条孤儿，`all_records_assignment_cov=True`、`reachable_assignment_cov=True`，可达图投影 **80** 对世界×前缀，与独立参照逐字段比较 `consistent`（`matched_count=80`、`missing_keys` 为空）。
+     - 删除查档模型（`erase_apply_option=True`，映射为 `AConfig(delete_t1_apply=True)` 统一菜单源）：条件记录总数仍为 **21** 条，但从根沿 `successors` 只能到达 **3** 条（`[]`、`["wait"]`、`["wait","defer"]` 各 1 条），**18** 条成为不可达孤儿。此时 `all_records_assignment_cov=True`（21 条记录自身的赋值桶覆盖仍在），但 `reachable_assignment_cov=False`（可达子集已无法覆盖 apply 前缀的世界赋值），图可达投影只有 **48** 对世界×前缀而不再是 80。把该可达投影与完整参照 80 条直接比较：结果 `different`、`matched_count=48`、`missing_keys` 恰 **32** 个（全部是 `apply` 起始的查档路径组合）、`missing_record` 反例 32 条，同时根节点 `tryable_actions` 在 T1 的差异也被报出。
+  3. **终局结果保持（真实注入故障的场景生成器）**：分别调用正常配置 `run_a_candidate(cfg=AConfig())` 与故障注入配置 `run_a_candidate(cfg=AConfig(delete_t1_apply=True))`，而不是两次调用同一个未注入故障的生成器。实测：正常场景 **160** 条终局，变异场景 **80** 条终局且全部以 `wait` 开头、无任何 `apply` 路径（故障确实到达场景终局树）。再把变异场景的 80 条可达终局与正常场景中同为 `wait` 前缀的 80 条终局比较 `resources`、`reached_goal`、`transit_ledger`、`tick_totals`、`time`、`decision_time`：结果 `consistent`、`matched_count=80`——可达路径上的终局物理结果完全保持，被删除的 80 条 `apply` 终局路径在变异场景中确定不存在。另断言条件图可达节点的每个 `tryable_actions` 菜单边都在对应世界的变异场景实际路径集合中。
+- **未覆盖的保证范围如实列明**：条件决策前缀模块只保证上述 5 个决策前缀上的条件赋值覆盖与图可达机会字段；变异世界的终局结果保持通过真实场景适配器在 `wait` 可达路径上的生成与对照验证，未把粮车库存转移改造成通用 PR06 延迟状态转移。终局目标判定的同任务延迟性质由 R6 目标查询成本单独证明。
 
 ### 跨 PR03–06 真实接口集成（实验 D）
 
@@ -145,20 +149,20 @@ subject_input = build_subject_input(branch.cognition.view_for("li"), known_metho
 
 ## 维护地图
 
-测试证据均在 `simulation/tests/run_opportunity_tests.py`（41 项检查：`O01`–`O14`、`O20`–`O25`、`O28`、`O29`、`O31`–`O45` 与 `实验 A`–`实验 D`，唯一编号、字面 `CHECKS` 表，支持 `case opportunity <编号>` 精确匹配）：
+测试证据均在 `simulation/tests/run_opportunity_tests.py`（44 项检查：`O01`–`O14`、`O20`–`O25`、`O28`、`O29`、`O31`–`O48` 与 `实验 A`–`实验 D`，唯一编号、字面 `CHECKS` 表，支持 `case opportunity <编号>` 精确匹配）：
 
 | 要改什么 | 主要代码 | 测试证据 |
 |---|---|---|
-| 行动标识、参数绑定映射与窗口 | `model.py` | O20、O21、O35、O05 |
+| 行动标识、参数绑定映射与窗口 | `model.py` | O20、O21、O35、O47、O05 |
 | 范围声明、horizon 单位 | `scope.py` | O20、O25、O35 |
 | 三栏记录、条件矩阵、共同摘要与深冻结 | `records.py`、`engine.py` | O22、O23、O39 |
-| 查询绑定/范围校验、预算上限、rebind、规则表与视图复用 | `engine.py` | O24、O25、O35、O37、O38、O41、O11 |
+| 查询绑定/范围校验、规则实现权威缓存隔离、预算与前提分栏、rebind、视图复用 | `engine.py` | O24、O25、O35、O37、O38、O41、O46、O47、O48、O11 |
 | 四视角、考虑时点/Both、社会规则占位与参数 | `perspectives.py` | O28、O36、O40、O08、O10 |
 | 主体侧菜单、可见参数指纹与集合/顺序/主观比较 | `subject.py` | O03、O04、O29、O40 |
 | 有限前缀比较、确定缺失 vs 未展开、共享前缀预算 | `compare.py` | O01、O02、O06、O07、O14、O32、O42 |
 | 实验 A/B/C 独立参照（禁导 PR07） | 测试侧 `simulation/tests/opportunity_reference.py` | 实验 A–C、O01–O14、O43、O44 |
 | 场景适配器与 R7 条件决策前缀模块 | 测试侧 `simulation/tests/opportunity_candidate.py` | 实验 A–D、O41、O43、O44、O45 |
 
-首轮审计新增用例分工：O35（绑定/范围/horizon/未知窗口）、O36（同动作四视角与错配负例、社会主体隔离）、O37（四类依赖与 rebind/origin）、O38（规则注册表与视图指纹复用入口）、O39（条件矩阵与深冻结）、O40（考虑时点/Both/版本与菜单比较契约）、O41（共享组合与作用域预算、局部/全局覆盖分离）、O42（确定缺失 vs 未展开、已证差异与默认时间/主体核对）、O43（途中两段账变异、按需档案 0 预取、真实二次运输拒绝）、O44（行会消息因果三类独立变异与乙完整信念）、O45（条件前缀覆盖、读集与抹查档决策层检出）。
+首轮与复审新增用例分工（O46/O47/O48 为复审 P1/P2/P3）：O35（绑定/范围/horizon/未知窗口）、O36（同动作四视角与错配负例、社会主体隔离）、O37（四类依赖与 rebind/origin）、O38（规则注册表与视图指纹复用入口）、O39（条件矩阵与深冻结）、O40（考虑时点/Both/版本与菜单比较契约）、O41（共享组合与作用域预算、局部/全局覆盖分离）、O42（确定缺失 vs 未展开、已证差异与默认时间/主体核对）、O43（途中两段账变异、按需档案 0 预取、真实二次运输拒绝）、O44（行会消息因果三类独立变异与乙完整信念）、O45（条件赋值覆盖、图可达性与真实故障终局保持三项分离验证）；O46（规则实现注册权威、冲突实现拒绝、同类新实例放行与 `rule_impl` 绑定）、O47（参与者/客体反向完整性、`identity_params` 与两类非身份声明）、O48（部分出现条件不进共同摘要、预算不足整体前提 `None` 而局部判断保留）。
 
 文档入口：本 README 为模块功能底账与维护入口；完整测试纪律与 CI 分级见仓库根 `CONTRIBUTING.md` 第 4 节。
