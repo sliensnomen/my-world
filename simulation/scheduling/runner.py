@@ -379,7 +379,15 @@ class WorldRunner:
                     inp = remaining[0]
                     self._apply_external_input(inp)
                     self._consumed_inputs[inp.input_id] = self._bridge.clock_now()
-                    self._audit("input", clock_now=self._bridge.clock_now(), input_id=inp.input_id, input_kind=inp.kind, declared_at=inp.at)
+                    extra_audit = {}
+                    if inp.kind == "time_signal" and self._bridge.last_signal_sender_info is not None:
+                        snd_used, src_kind = self._bridge.last_signal_sender_info
+                        extra_audit = {
+                            "message_sender": snd_used, "signal_sender_source": src_kind,
+                            "sender_note": "公开报时通道路由来源标识，非角色主动发言",
+                        }
+                    self._audit("input", clock_now=self._bridge.clock_now(), input_id=inp.input_id,
+                                input_kind=inp.kind, declared_at=inp.at, **extra_audit)
                     continue
                 self._phase = "delivery"
                 continue
@@ -460,7 +468,9 @@ class WorldRunner:
         return agenda.order_intake_inputs(items)
 
     def _default_signal_sender(self, to_subjects) -> str:
-        for p in self.config.session_config.profiles:
+        # 兼容默认来源按主体 ID 排序稳定选取，不受 profiles 注册顺序影响；仅作报时通道路由，非角色主动发言
+        ordered_profiles = sorted(self.config.session_config.profiles, key=lambda p: p.subject_id)
+        for p in ordered_profiles:
             if p.subject_id not in set(to_subjects):
                 return p.subject_id
         return to_subjects[0]
@@ -470,9 +480,10 @@ class WorldRunner:
             self._bridge.reschedule_delivery(inp.target, inp.new_due)
         elif inp.kind == "time_signal":
             sender = self._default_signal_sender(inp.to)
-            self._bridge.send_external_input(inp, default_sender=sender)
+            self._bridge.send_external_input(
+                inp, default_sender=sender, configured_sender=self.config.signal_sender)
         else:
-            self._bridge.send_external_input(inp, default_sender=inp.sender or "")
+            self._bridge.send_external_input(inp, default_sender=inp.sender if inp.sender is not None else "")
         self._update_bound()
 
     def _run_one_turn(self, sid: str) -> None:

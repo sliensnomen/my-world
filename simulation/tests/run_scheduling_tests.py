@@ -1835,7 +1835,7 @@ def check_r01_restore_rejects_advanced_schedule_prefix_and_fork_control():
     inputs_before = {k: v.to_dict() for k, v in r._inputs.items()}
     consumed_before = tuple(r.consumed_input_ids)
 
-    e = _expect_exc(SchedulingCheckpointError, lambda: restore_runner(m, b, cp), "R1_stale_package_over_live_schedule")
+    e = _expect_exc(SchedulingCheckpointError, lambda: restore_runner(m, b, cp), "schedule_prefix_stale_over_live_rejected")
     assert "schedule_prefix" in str(e), f"字段 schedule_prefix_diverged 应给出业务日程前缀拒绝标签：{e}"
 
     assert r.session.generation == gen_before and not r._superseded, \
@@ -1900,7 +1900,10 @@ def check_r02_cross_runtime_cycle_and_same_generation_duplicate_guard():
             m.resume(h, reason="r02-resume")
             _expect_exc(SchedulingError, lambda: cur_r.run_until(4, budget=20), f"R02_old_ref_after_{step_op}_resume")
             prev_r = cur_r
-            cur_r = restore_runner(m, b, cp)
+            try:
+                cur_r = restore_runner(m, b, cp)
+            except SchedulingCheckpointError as e:
+                raise AssertionError(f"字段 r02_cross_runtime_allowed 跨运行代次恢复同包不应被同代守卫误拦：{e}") from e
             assert cur_r is not prev_r and cur_r.session.generation > prev_gen and prev_r._superseded, \
                 f"字段 r02_generation_advanced {label} 跨代恢复须安装新代次并取代旧驱动"
             prev_gen = cur_r.session.generation
@@ -1937,7 +1940,7 @@ def check_r03_reschedule_time_order_static_and_atomic_batch():
     did = next(d.delivery_id for d in b.cognition.deliveries(status="pending") if d.receiver == "b")
 
     # 1) 构造器与字典反序列化：new_due < at 一律拒绝并带明确字段标签
-    e1 = _expect_exc(SchedulingInputError, lambda: ExternalInput.reschedule("bad-c", 2, did, 1), "R03_ctor_new_due_lt_at")
+    e1 = _expect_exc(SchedulingInputError, lambda: ExternalInput.reschedule("bad-c", 2, did, 1), "reschedule_new_due_before_at_ctor")
     assert "reschedule_new_due_before_at" in str(e1) or "new_due" in str(e1)
     bad_dict = {"input_id": "bad-d", "kind": "reschedule", "at": 2, "new_due": 1, "target": did, "source": "t"}
     _expect_exc(SchedulingInputError, lambda: ExternalInput.from_dict(bad_dict), "R03_from_dict_new_due_lt_at")
@@ -2017,6 +2020,193 @@ def check_r03_reschedule_time_order_static_and_atomic_batch():
             f"字段 actual_delivery_time {label} new_due={nd} 应生效：deliver_at={d_res.deliver_at} delivered_at={d_res.delivered_at}"
 
 
+
+def check_r04_signal_sender_priority_restore_and_provenance():
+    from dataclasses import replace as dc_replace
+    from simulation.cognition import BeliefClaim as BC
+
+    # 空字符串不能用真假回退绕过：time_signal.sender 与 config.signal_sender 空串均在构造拒绝
+    _expect_exc(SchedulingInputError, lambda: ExternalInput.time_signal("s-empty", 3, ("a",), sender=""), "R04_empty_input_sender")
+    _expect_exc(SchedulingInputError, lambda: RunnerConfig(
+        session_config=fx.build_session_config("cooperate"), seats=("a", "b"), signal_sender=""), "R04_empty_cfg_sender")
+
+    # 配置 signal_sender="C"（映射为 c）生效于所有未单条指定 sender 的报时
+    doc = _load_pr10_json()
+    env = {**doc["defaults"], "signal_sender": "C"}
+    m, b, rcfg, sched = sfx.build_lamp_setup(env, history_id="hist-r04-cfg")
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    r.run_until(4, budget=500)
+    got = sorted([(x.message_id, x.sender) for x in b.cognition.messages() if x.message_id.startswith("tsig-")])
+    assert len(got) == 2 and all(s == "c" for _, s in got), f"字段 public_sender 配置 signal_sender=c 时两封 tsig 信封发件人都应为 c：{got}"
+    # 真实接收人观察核对：观察的 origin_label 明确为公开报时通道而非角色主动发言
+    for sid in ("a", "b"):
+        v = b.cognition.view_for(sid)
+        sig_obs = [o for o in v.observations if "public_time_signal" in json.dumps(o.content, ensure_ascii=False)]
+        assert sig_obs and all(o.origin_label == "公开报时" for o in sig_obs), \
+            f"字段 R04_signal_observation_origin 报时观察应标明公开报时来源标签：{[(o.origin_label) for o in sig_obs]}"
+    tsig_audit = [e for e in r.audit_log() if e.get("kind") == "input" and e.get("input_kind") == "time_signal"]
+    assert len(tsig_audit) == 2 and all(e.get("signal_sender_source") == "config_signal_sender" for e in tsig_audit), \
+        f"字段 R04_sender_audit 审计须记录报时来源选择依据 config_signal_sender：{tsig_audit}"
+
+    # 单条显式 sender 覆盖优先于配置 signal_sender；其余仍用配置
+    m2, b2, rcfg2, _ = sfx.build_lamp_setup({"signal_sender": "C", "b_policy": "cooperate", "c_place": "office",
+                                            "visibility": "participants", "external_inputs": [],
+                                            "public_time_signals": [{"at": 3, "to": ["A"]}, {"at": 4, "to": ["A", "B"]}]},
+                                            history_id="hist-r04-override")
+    sch2 = list(sfx.build_lamp_setup({"public_time_signals": [{"at": 3, "to": ["A"]}, {"at": 4, "to": ["A", "B"]}],
+                                    "b_policy": "cooperate", "c_place": "office", "visibility": "participants",
+                                    "external_inputs": []})[3])
+    from dataclasses import replace as drep
+    sch2[0] = drep(sch2[0], sender="b")
+    r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=tuple(sch2))
+    r2.run_until(4, budget=500)
+    tsig2 = sorted((x.sender, x.sent_time) for x in b2.cognition.messages() if x.message_id.startswith("tsig-"))
+    assert tsig2 == sorted([("b", 3), ("c", 4)]), f"字段 public_sender 单条显式 sender=b 应覆盖配置 c，T4 仍用 c：{tsig2}"
+
+    # 人物登记顺序无关 + 无配置默认来源兼容（默认来源确定性且不随 profiles 元组顺序改变）
+    default_senders = []
+    for rev_profiles in (False, True):
+        m3, b3, rcfg3, sched3 = sfx.build_lamp_setup({**doc["defaults"], "b_policy": "silent"}, history_id=f"hist-r04-order-{rev_profiles}")
+        scfg3 = rcfg3.session_config
+        if rev_profiles:
+            scfg3 = dc_replace(scfg3, profiles=tuple(reversed(scfg3.profiles)))
+        rcfg3_r = RunnerConfig(session_config=scfg3, seats=rcfg3.seats, decision_subjects=rcfg3.decision_subjects)
+        r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg3_r, schedule=sched3)
+        r3.run_until(4, budget=500)
+        ts = sorted((x.sent_time, x.sender, x.visible_origin) for x in b3.cognition.messages() if x.message_id.startswith("tsig-"))
+        default_senders.append(ts)
+    assert default_senders[0] == default_senders[1] and len(default_senders[0]) == 2, \
+        f"字段 R04_default_sender_order_invariant 无 signal_sender 配置时默认发件人不得随人物登记顺序改变：{default_senders}"
+
+    # 恢复后 signal_sender 继续生效：T1 保存并分叉子支恢复后 T3/T4 报时仍用 c
+    m4, b4, rcfg4, sched4 = sfx.build_lamp_setup({**doc["defaults"], "signal_sender": "C"}, history_id="hist-r04-restore")
+    r4 = WorldRunner.start(m4, str(b4.history_id), config=rcfg4, schedule=sched4)
+    r4.run_until(1, budget=200)
+    cp4 = r4.save_runner_checkpoint()
+    child4 = m4.fork(str(b4.history_id), at_checkpoint_id=cp4.world_checkpoint_id, history_id="hist-r04-child")
+    rc4 = restore_runner(m4, child4, cp4)
+    assert rc4.config.signal_sender == "c", "字段 R04_restore_signal_sender 恢复后 signal_sender 配置必须保留"
+    rc4.run_until(4, budget=500)
+    ts4 = [x.sender for x in child4.cognition.messages() if x.message_id.startswith("tsig-")]
+    assert ts4 and all(s == "c" for s in ts4), f"字段 R04_restore_signal_sender 恢复后子支报时信封发件人仍应为 c：{ts4}"
+
+
+def _r05_env_snapshot(br):
+    return (sorted((m.message_id, m.sender, tuple(m.claims), m.text, m.sent_time, m.fact_time, m.update_mode, m.visible_origin)
+                   for m in br.cognition.messages()),
+            sorted((d.delivery_id, d.message_id, d.receiver, d.deliver_at, d.status, d.delivered_at)
+                   for d in br.cognition.deliveries()))
+
+
+def _r05_run_collision_variant(case_label, base_inp, expected_mid, pre_kwargs, start_clock, seed_clock):
+    from simulation.cognition import BeliefClaim as BC
+    m, b, _ = fx.make_lamp_world(history_id=f"hist-r05-{case_label}")
+    b.advance_clock(seed_clock)
+    kw = dict(message_id=expected_mid, sender="b", receiver="a",
+              claims=(BC("public_time_signal", "public_clock", "3", False, 3),),
+              deliver_at=3, sent_time=3, update_mode="accept", fact_time=3,
+              observation_type="directed_message", text=None, visible_origin=None)
+    kw.update(pre_kwargs)
+    b.send_message(**kw)
+    rcfg = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("a", "b"))
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=(base_inp,))
+    before_env = _r05_env_snapshot(b)
+    e = _expect_exc(SchedulingStateError, lambda: r.run_until(4, budget=100),
+                    f"external_message_id_collision_{case_label}")
+    assert "external_message_id_collision" in str(e)
+    assert base_inp.input_id not in r.consumed_input_ids, \
+        f"字段 consumed_input_ids {case_label} 冲突信封输入不得被标为已消费"
+    assert _r05_env_snapshot(b) == before_env and b.runtime.clock().now == start_clock and \
+        r.session.plan_book.receipts == () and not [x for x in r.audit_log() if x["kind"] == "turn"], \
+        f"字段 R05_external_and_turns_untouched {case_label} 不得覆写外部信封、推进时钟或推进人物回合"
+
+
+def check_r05_receiver_collision_negative_and_no_resend():
+    from simulation.planning.model import digest as pdigest
+    from simulation.cognition import BeliefClaim as BC
+    base_inp = ExternalInput.time_signal("tsig-receiver-test", 3, ("a",), sender="b")
+    mid = "tsig-" + pdigest(["pr10-tsig", base_inp.input_id])[:24]
+    # 同 sent_time=3 仅收件人不同；另附探针式 sent_time 也不同的收件人错配负例
+    _r05_run_collision_variant("same_sent_time_receiver", base_inp, mid, {"receiver": "c"}, 3, 3)
+
+    doc = _load_pr10_json()
+    m, b, rcfg, sch = sfx.build_lamp_setup(dict(doc["defaults"]), history_id="hist-r05-probe-receiver")
+    from dataclasses import replace as drep
+    sch2 = (drep(sch[0], sender="b"), sch[1])
+    first = sch2[0]
+    pmid = "tsig-" + pdigest(["pr10-tsig", first.input_id])[:24]
+    b.send_message(message_id=pmid, sender="b", receiver="b",
+                   claims=(BC("public_time_signal", "public_clock", "3", False, 3),),
+                   deliver_at=3, sent_time=1, update_mode="accept", fact_time=3, observation_type="directed_message")
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sch2)
+    _expect_exc(SchedulingStateError, lambda: r.run_until(4, budget=100), "external_message_id_collision_probe_receiver")
+    assert first.input_id not in r.consumed_input_ids
+
+    # 已消费输入的正常重复登记不得重新发送
+    m3, b3, _ = fx.make_lamp_world(history_id="hist-r05-no-resend")
+    sig_inp = ExternalInput.time_signal("tsig-once-only", 1, ("a",), sender="b")
+    rcfg3 = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("b",), decision_subjects=("b",))
+    r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg3, schedule=(sig_inp,))
+    tsig_send_calls = []
+    orig_send = b3.send_message
+
+    def send_spy(**kw):
+        if kw.get("message_id", "").startswith("tsig-"):
+            tsig_send_calls.append(kw["message_id"])
+        return orig_send(**kw)
+
+    b3.send_message = send_spy
+    for _ in range(20):
+        if sig_inp.input_id in r3.consumed_input_ids:
+            break
+        r3.step()
+    assert sig_inp.input_id in r3.consumed_input_ids and r3._last_closed_time is None
+    assert r3.enqueue(ExternalInput.from_dict(sig_inp.to_dict())) is False
+    r3.run_until(2, budget=200)
+    assert len(tsig_send_calls) == 1 and len([m for m in b3.cognition.messages() if m.message_id == tsig_send_calls[0]]) == 1, \
+        f"字段 message_count 已消费输入重复登记不得重发信封：{tsig_send_calls}"
+
+
+def check_r06_delivery_collision_negative():
+    from simulation.planning.model import digest as pdigest
+    from simulation.cognition import BeliefClaim as BC
+    base_inp = ExternalInput.time_signal("tsig-delivery-test", 3, ("a",), sender="b")
+    mid = "tsig-" + pdigest(["pr10-tsig", base_inp.input_id])[:24]
+    # 同 sent_time=3 仅 deliver_at 不同
+    _r05_run_collision_variant("same_sent_time_delivery", base_inp, mid, {"deliver_at": 4}, 3, 3)
+
+    doc = _load_pr10_json()
+    m, b, rcfg, sch = sfx.build_lamp_setup(dict(doc["defaults"]), history_id="hist-r06-probe-delivery")
+    from dataclasses import replace as drep
+    sch2 = (drep(sch[0], sender="b"), sch[1])
+    first = sch2[0]
+    pmid = "tsig-" + pdigest(["pr10-tsig", first.input_id])[:24]
+    b.send_message(message_id=pmid, sender="b", receiver="a",
+                   claims=(BC("public_time_signal", "public_clock", "3", False, 3),),
+                   deliver_at=4, sent_time=1, update_mode="accept", fact_time=3, observation_type="directed_message")
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sch2)
+    _expect_exc(SchedulingStateError, lambda: r.run_until(4, budget=100), "external_message_id_collision_probe_delivery")
+    assert first.input_id not in r.consumed_input_ids
+
+
+def check_r07_other_single_field_and_identical_unowned_collision():
+    from simulation.cognition import BeliefClaim as BC
+    from simulation.planning.model import digest as pdigest
+    base_inp = ExternalInput.time_signal("tsig-other-fields", 3, ("a",), sender="b")
+    mid = "tsig-" + pdigest(["pr10-tsig", base_inp.input_id])[:24]
+    variants = [
+        ("baseline_identical_no_write_proof", {}),
+        ("fact_time_only", {"fact_time": 2}),
+        ("update_mode_only", {"update_mode": "keep_conflict"}),
+        ("observation_type_only", {"observation_type": "participant"}),
+        ("claims_only", {"claims": (BC("public_time_signal", "public_clock", "99", False, 3),)}),
+        ("text_only", {"text": "unexpected-text"}),
+        ("sender_source_only", {"sender": "c"}),
+    ]
+    for name, patch in variants:
+        _r05_run_collision_variant(name, base_inp, mid, patch, 3, 3)
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -2062,6 +2252,10 @@ CHECKS = [
     ('R01 业务日程前缀保护旧包恢复与新子支分叉正对照', check_r01_restore_rejects_advanced_schedule_prefix_and_fork_control),
     ('R02 跨运行代次重复恢复放行与同代重复拒绝', check_r02_cross_runtime_cycle_and_same_generation_duplicate_guard),
     ('R03 改期时间静态一致性拒绝与批量原子保护', check_r03_reschedule_time_order_static_and_atomic_batch),
+    ('R04 报时发件来源优先级与恢复及通道来源审计', check_r04_signal_sender_priority_restore_and_provenance),
+    ('R05 收件人同号信封独立负例与已消费防重发', check_r05_receiver_collision_negative_and_no_resend),
+    ('R06 送达时间同号信封独立负例', check_r06_delivery_collision_negative),
+    ('R07 同发送时刻单字段变体与无写入凭据拒绝', check_r07_other_single_field_and_identical_unowned_collision),
 ]
 
 

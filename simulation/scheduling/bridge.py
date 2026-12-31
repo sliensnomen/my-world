@@ -48,6 +48,7 @@ class LegacyBridge:
             "reconciles": 0,
             "queue_checks": 0,
         }
+        self.last_signal_sender_info = None
 
     def metrics_snapshot(self) -> dict:
         return dict(self.metrics)
@@ -137,20 +138,36 @@ class LegacyBridge:
         self.branch.cognition.reschedule_delivery(delivery_id, new_due)
         self.metrics["reschedule_calls"] += 1
 
-    def send_external_input(self, inp, *, default_sender) -> str:
+    def send_external_input(self, inp, *, default_sender, configured_sender=None) -> str:
         now = self.clock_now()
         if inp.kind == "time_signal":
             message_id = f"tsig-{digest(['pr10-tsig', inp.input_id])[:24]}"
-            sender = inp.sender or default_sender
+            # 优先级：单条显式 sender > 配置 signal_sender > 兼容默认来源；严格用 is not None，禁止真假回退吞掉空串
+            if inp.sender is not None:
+                if not isinstance(inp.sender, str) or not inp.sender:
+                    raise SchedulingInputError("字段 time_signal_sender_empty 单条报时显式 sender 不能为空字符串")
+                sender = inp.sender
+                src_kind = "explicit_input"
+            elif configured_sender is not None:
+                if not isinstance(configured_sender, str) or not configured_sender:
+                    raise SchedulingInputError("字段 signal_sender_config_empty 配置 signal_sender 不能为空字符串")
+                sender = configured_sender
+                src_kind = "config_signal_sender"
+            else:
+                sender = default_sender
+                src_kind = "default_fallback"
+            self.last_signal_sender_info = (sender, src_kind)
             claims = (BeliefClaim("public_time_signal", "public_clock", str(inp.at), False, inp.at),)
             deliver_at = inp.at
             update_mode = "accept"
             text = None
             fact_time = inp.at
             obs_type = "directed_message"
+            vis_origin = "公开报时"
         else:
             message_id = f"extm-{digest(['pr10-ext-msg', inp.input_id])[:24]}"
             sender = inp.sender
+            self.last_signal_sender_info = (sender, "external_message_sender")
             claims = tuple(BeliefClaim(c[0], c[1], c[2], c[3], c[4]) for c in inp.claims)
             deliver_at = inp.deliver_at
             update_mode = inp.update_mode
@@ -158,20 +175,21 @@ class LegacyBridge:
             fts = {c[4] for c in inp.claims if c[4] is not None}
             fact_time = next(iter(fts)) if len(fts) == 1 else now
             obs_type = "directed_message"
+            vis_origin = None
 
-        existing = {m.message_id: m for m in self.branch.cognition.messages()}
-        self.metrics["delivery_items_scanned"] += 0
+        # R5：既有同 ID 信封若无本调度输入已成功写入依据，一律拒绝冒认为已发送（不覆写外部、不标 consumed）。
+        # 运行内只有完成 branch.send_message 后调用方才随即标 consumed，因此正常未冲突路径不会走到既有分支。
+        existing = {m.message_id for m in self.branch.cognition.messages()}
         if message_id in existing:
-            m = existing[message_id]
-            if (m.sender != sender or tuple(m.claims) != tuple(claims) or m.text != text):
-                raise SchedulingStateError(
-                    f"字段 external_message_id_collision 确定性消息 ID {message_id} 已被异内容信封占用")
-            return message_id
+            raise SchedulingStateError(
+                f"字段 external_message_id_collision 消息 ID {message_id} 已存在外部信封且无本次调度输入写入凭据，"
+                "拒绝冒认为已发送或覆盖外部信封（输入保持未消费）")
 
         self.branch.send_message(
-            message_id=message_id, sender=sender, receiver=(inp.receiver if inp.kind == "message" else tuple(inp.to)),
+            message_id=message_id, sender=sender,
+            receiver=(inp.receiver if inp.kind == "message" else tuple(inp.to)),
             claims=claims, deliver_at=deliver_at, sent_time=now, update_mode=update_mode,
-            text=text, fact_time=fact_time, observation_type=obs_type,
+            text=text, fact_time=fact_time, observation_type=obs_type, visible_origin=vis_origin,
         )
         self.metrics["external_sends"] += 1
         return message_id
