@@ -16,7 +16,7 @@
 
 | 入口 | 命令 | 是否写世界/落盘 |
 |---|---|---|
-| 规划独立测试套件（P01–P33 共 33 项） | `python3 -B simulation/tests/run_planning_tests.py` | 只在临时测试世界运行，测试后临时目录清理 |
+| 规划独立测试套件（P01–P39 共 39 项） | `python3 -B simulation/tests/run_planning_tests.py` | 只在临时测试世界运行，测试后临时目录清理 |
 | 中文时序对照演示 | `python3 -B examples/planning_demo.py` | 只在临时演示世界运行，打印人物可见/后台分栏表与无后台字段的主体 JSON |
 | 单用例定向（L0） | `python3 -B tools/check.py case planning P01`（或 `P32`） | 只跑指定用例 |
 | 规划模块分组（L1，6 套） | `python3 -B tools/check.py module planning` | 规划、动力、机会、认知、执行、历史六套原规模运行 |
@@ -75,8 +75,9 @@ print(len(registry.get("demo-tpl", 1).nodes), tpl.digest()[:12], eff.to_send_kwa
    - 主体只能从**本人已学模板清单**取得模板（会话配置 `repertoire` 记录 `source` 与 `source_ref`）；注册进库不等于主体已经学会。本轮模板知识来自显式初始知识配置，不声称已实现自主发明或社会传播。
 2. **白名单主体投影与四值纯选路**
    - `SubjectPlanInput` 只含本人视图、同视图生成的 PR07 菜单、公开目标投影、已核验意向公开字段、本人计划公开进度、已学模板（含来源）与本人角色、公开序号提示；拒绝未知字段、整本目标账本、预览/应用记录对象、分支 ID、运行实例、世界/账本摘要、执行计数与预算字段。
+   - 通用消息守卫 `message_match` 支持在同一封已投递消息回执内联合核对主命题、`extra_claims` 附加命题、`claimed_sender` 可见声称来源与 `min/max_claim_fact_time` 事实时间窗（支持 `$perceived_time` 记号）；绝不跨信拼接，也不查询后台真实 `sender` 字段。库房具体合法拒信条件由场景协议模板声明（见附录 D）。
    - 唯一选路函数 `policy.choose_step(subject_input)` 是纯函数（只 1 个参数，AST 禁止导入分支/运行时/执行后台模块），预览、提交前重算共用同一路径。可跨过无副作用的判断节点和已满足唤醒的 `await` 门，最多停在一个写入节点。
-   - 模板选择按已采纳目标、已学清单、角色资格、入口守卫、完整意向与公开 `priority` 优先序过滤；多个相容方案无明确优先序或最高优先并列时返回 `undecided`（未决），绝不取列表首项。活动计划延续优先；换方案走 `start_alternative_plan` 另立实例并记录 `supersedes` 链，旧图无环。
+   - 模板选择按已采纳目标、已学清单、角色资格、入口守卫、完整意向与公开 `priority` 优先序过滤；多个相容方案无明确优先序或最高优先并列时返回 `undecided`（未决），绝不取列表首项。活动计划延续优先；换方案走 `start_alternative_plan` 另立实例并记录 `supersedes` 链，旧图无环。普通与替代共用候选资格函数 `policy.evaluate_template_candidate`（目标存在/已采纳/有承诺/无待重审、模板绑定目标类型、角色、学习来源与引用、参数可解析、入口守卫为 `True`）；初始门槛只在选定方案时判定，当轮意向/窗口为持续条件。`start_alternative_plan` 未通过校验抛 `PlanningInputError` 且旧实例、计划书版本、内部计数与回执完全不变；`public_seq` 严格递增不复用。
 3. **目标审议接线与硬约束**
    - `session.review` 在会话内部构造 PR07 菜单与 PR08 输入，调用 `preview_decision` 后经 `MotivationBook.apply_for` 校验并接收新目标书（兼容 `changed=False` 的有效重审），绝不接受调用者自造的 `preview`/`subject_input`/`ledger`。审议只更新目标账本，不写世界、不推进时钟。
    - 新的 `send` 或 `attempt` 必须具备真实已应用、未消耗的完整审议：预览 `completion` 为 `complete`、目标 `state` 为 `adopted` 且承诺有效、不在 `pending_review_keys` 中、意向 `schedulable_now` 为 True 且 `for_goal_id`/`method_id`/`action_key`/`action` 与当前节点及方法双向匹配；`deferred_action_intention`（延期意向）、空意向、平手未决或纯旧承诺都不能启动外部写入。纯可见进度登记与方案终止不要求可执行行动意向。恢复后绝不补造旧意向，必须重新 `review`。
@@ -116,7 +117,7 @@ print(len(registry.get("demo-tpl", 1).nodes), tpl.digest()[:12], eff.to_send_kwa
 |---|---|---|
 | `Committed`（已提交） | 正式世界写入成功，保留事件 ID 与实际记录引用，随后同步认知；事件本身不可逆 | 仅在可见性规则把交接观察投给本人时，本人视图才获得新信念；无观察时本人计划进度只记 `attempt_pending_feedback`（已尝试待反馈） |
 | `Rejected`（规则拒绝） | 世界无写入。保留已尝试回执与此前步骤；不自动发拒信、不撤销上一步、不关闭目标 | 无结果观察时本人计划进度同样是 `attempt_pending_feedback`（不知道被拒原因） |
-| `Unresolved` / `Conflict`（未决/冲突） | 世界无写入，原样保存 `Unresolved`/`Conflict` 结果，停止有关结算，游标留在原尝试节点不前进到下一步 | 不声明物理失败；意向已消耗，须新依据重新审议后才可发起新尝试 |
+| `Unresolved` / `Conflict`（未决/冲突） | 世界无写入，后台回执原样保存 `Unresolved`/`Conflict` 结果；**公开节点、游标推进、计数、等待原因与下一次选择与其他三种后台结果完全一致**（R2：无新可见材料时公开进度不得泄漏后台结果） | 无结果观察时本人进度同为 `attempt_pending_feedback`（已尝试待反馈），不知道后台未决/冲突；意向已消耗不会自动重试，只有新可见材料才改变后续选择 |
 | `Duplicate`（重复） | 只有本会话已登记同一尝试、同一内容与外部记录时才可对账；非本会话登记的同号结果直接拒绝并进入待核对，绝不计第二次成功 | 不当作一次新的成功 |
 | `Error`（工程错误） | PR03 返回 `Error` 或调用抛异常时保留待核对状态并抛 `PendingReconciliationError`，封锁新写；`reconcile` 核对未写且前缀未变时以同一 `event_id` 受控重试，不把工程故障写成世界内原因 | 主体侧不收到工程错误码 |
 | 消息入队成功 | 记 `message_id`（与 `event_id` 分字段存储）、正文/主张、收发者、发送与预计送达时刻，回执 `result="Enqueued"` | 发件人知道自己发出了信（`subject_progress="message_sent_awaiting_delivery"`），不知道对方是否收到或同意 |
@@ -149,6 +150,7 @@ print(len(registry.get("demo-tpl", 1).nodes), tpl.digest()[:12], eff.to_send_kwa
 | 配套检查点与恢复核验 | `simulation/planning/checkpoint.py` | P27、P28、P29、P31（三分叉、冻结/归档恢复、旧包覆盖/异管理器/裸快照拒绝） |
 | 测试夹具与场景驱动（测试维护，非生成器产出） | `simulation/tests/planning_fixture.py`、`simulation/tests/planning_scenarios.py` | 测试目录自包含，不导入任何旧测试模块作为业务基础；由 P07、P17–P31 驱动 |
 | 独立验收预期文件 | `simulation/tests/pr09_acceptance.json` | 与原始附件逐字节相同（SHA-256 `8cea5cc1affb57344cfacd4a8a5a62fb6c06150c1ee6038d248426ee5dce081e`，P17–P19 每次断言前校验），测试只读 `expected` 用于最终断言 |
+| 复审 R1–R6 新守卫回归测试 | `simulation/planning/checkpoint.py`、`session.py`、`policy.py` 与 `planning_fixture.py` | P34（R1 回执恢复与正式记录严核）、P35（R2 四结果公开进度）、P36（R3 谱系保护）、P37（R4 对账三分支）、P38（R5 共享资格与序号）、P39（R6 联合拒信与跨信拼接） |
 | 分级入口与 CI 接线 | `tools/check.py`、`.github/workflows/canonlint.yml`、`CONTRIBUTING.md`、`simulation/tests/run_opportunity_tests.py`（O33） | P33、O33、`tests/test_docs.py`、`tools/tests/run_check_tests.py` |
 
 **三个唯一实现位置（改代码时不得旁路）**：
@@ -158,11 +160,11 @@ print(len(registry.get("demo-tpl", 1).nodes), tpl.digest()[:12], eff.to_send_kwa
 
 **角色标签映射说明**：仓库卡片 ID 要求小写，因此测试世界实体 ID 用 `a`/`b`/`c`（分别对应人读标签 A/B/C），映射只在测试侧 `planning_fixture.ROLE_LABEL` 与验收对照边界执行；生产 `simulation/planning/` 中没有任何人物或物品名映射。
 
-### 测试分级与套件实测（代码提交 `36313afacee2` 上的 `.py` 实测，后续仅改 README）
+### 测试分级与套件实测（代码提交 `db8ec29898ce` 上的 `.py` 实测，后续仅改 README）
 
-- `simulation/tests/run_planning_tests.py`：字面量 `CHECKS` 共 **33 项（P01–P33）**，全部通过；调度器 AST 精确预期识别 **33** 个唯一用例；文件内只有一处 `print(f"PASS {name}")` 形式的通过打印。支持 `PLANNING_CASE_ID`、`PLANNING_FILTER` 及 CI/`-O` 守卫（P33 用真实子进程逐项验证非零退出）。
-- `python3 -B tools/check.py module planning`：**6 套共 454 PASS / 0 FAIL**（规划 33 + 动力 102 + 机会 46 + 认知 83 + 执行 71 + 历史 119），H71 为原规模 `full-100x100`。
-- `python3 -B tools/check.py fast`：**9 套共 624 PASS / 0 FAIL**（原 8 套 591 + 规划 33），`tools/check.py`、CI 工作流、`CONTRIBUTING.md` 与磁盘仿真入口四方清单对账通过。
+- `simulation/tests/run_planning_tests.py`：字面量 `CHECKS` 共 **39 项（P01–P39）**，全部通过；调度器 AST 精确预期识别 **39** 个唯一用例；文件内只有一处 `print(f"PASS {name}")` 形式的通过打印。支持 `PLANNING_CASE_ID`、`PLANNING_FILTER` 及 CI/`-O` 守卫（P33 用真实子进程逐项验证非零退出）。
+- `python3 -B tools/check.py module planning`：**6 套共 460 PASS / 0 FAIL**（规划 39 + 动力 102 + 机会 46 + 认知 83 + 执行 71 + 历史 119），H71 为原规模 `full-100x100`。
+- `python3 -B tools/check.py fast`：**9 套共 630 PASS / 0 FAIL**（原 8 套 591 + 规划 39），`tools/check.py`、CI 工作流、`CONTRIBUTING.md` 与磁盘仿真入口四方清单对账通过。
 - 双 Python 完整 L3（19 套）与 GitHub CI 四项在最终提交上的实测结果见 PR 正文（随提交后 CI 一并回填）。
 
 ### 实验与验收摘要
@@ -182,30 +184,54 @@ A01–A12 全部逐字段命中独立验收预期（详见附录 C）。B1（A01
 | FD05 | 保留旧 key 但改 receiver 的伪造 ActionRef 字典 | `PlanningInputError` | 行动 key 与按内容重算不符：声明 key='["a","request_transfer",[["deliver_at",2],["item","lamp"],["rece | 零副作用：True |
 | FD06 | 把缺目标/计划配套的 PR05 裸检查点传给 restore_plan_session | `PlanCheckpointError` | bundle 必须是 PlanCheckpointBundle，得到 Checkpoint | 零副作用：True |
 
-**第二类：生产源码定向变异（M01–M16，改生产守卫，16/16 按指定语义标签命中）**。测量基准代码提交 `36313afacee2c654077636148bd4d62dea12bc3c`（其后仅 `simulation/planning/README.md` 文档提交，`simulation/`、`tools/`、`examples/` 的 `.py` 与测试文件均未改动）。
+**第二类：生产源码定向变异（改生产守卫，分两张表：原 M01–M16 回归复核 16/16，复审新增 R 守卫 RM01–RM17 17/17）**。两组测量基准均为代码提交 `db8ec29898ce4fb8e46195df13c3f58a67be5741`（其后仅 `simulation/planning/README.md` 文档提交，所有 `.py` 文件与测试均未改动）。
 
-- **隔离与判定规则**：在 `/tmp/pr09-mut-*` 临时副本中只改 `simulation/planning/*.py`（仓库工作区零改动，跑完整个临时目录删除）；子进程 `python -B` 与 `PYTHONDONTWRITEBYTECODE=1`，用 `PLANNING_CASE_ID` 精确跑单个目标用例并清除其他筛选与 CI 变量。
-- **命中硬条件（四项同时满足）**：① 生产文件锚点子串 `count == 1`；② `compile()` 语法检查通过；③ 干净临时副本跑同一用例基线 `rc == 0`；④ 变异副本 `rc != 0`（实测全为 `1`）且 `stdout+stderr` 匹配正则 `^FAIL [^:\n]+: 字段 [^\n]*<标签>`——该正则要求 `FAIL` 后第一个冒号紧跟 `字段 <标签>`，只有测试 `AssertionError` 消息是这个格式，非零异常（如 `TypeError`/`PlanningInputError`）或导入失败都**不会**被计为命中。
-- **结果**：M01–M16 共 **16/16** 命中对应任务书字段标签，无未命中项；还原靠临时副本用完即删，测量后干净工作区套件 33 项仍全绿。
+- **隔离与判定硬条件**：在 `/tmp` 临时副本中只改 `simulation/planning/*.py`（仓库工作区零改动，跑完整个临时目录删除）；子进程 `python -B` 与 `PYTHONDONTWRITEBYTECODE=1`，用 `PLANNING_CASE_ID` 精确跑单个目标用例并清除其他筛选与 CI 变量。命中必须同时满足：① 生产锚点 `count == 1`；② `compile()` 语法通过；③ 干净临时副本同用例基线 `rc == 0`；④ 变异副本 `rc == 1` 且输出匹配正则 `^FAIL [^:\n]+: 字段 [^\n]*<标签>`——只有测试 `AssertionError` 的 `字段` 消息行符合此格式，`TypeError` 等非断言异常或导入失败一律不计命中。
+- **结果**：原 M01–M16 复核 **16/16** 命中、复审新守卫变异 **17/17** 命中，合计 **33/33**，无未命中项；还原靠临时副本用完即删，测量后干净工作区套件 39 项仍全绿。
 
-| 编号 | 故意放入的生产错误 | 文件:行号 | 锚点改动摘要（单行 before → after） | 用例 | 命中标签 | 基线→变异 rc | 实际 FAIL 行（截断展示） |
-|---|---|---|---|---|---|---|---|
-| M01 | 主体输入携带额外账本摘要计数键 | `simulation/planning/subject.py:239` | `"public_seq_hint": self.public_seq_hint, }` → `"public_seq_hint": self.public_seq_hint, "goal_ledger_summary_count": len(se…` | P06 | `subject_input_equal` | 0→1 | FAIL P06 主体计划输入白名单与后台字段隔离: 字段 subject_input_equal 主体输入顶层字段超集：['goal_ledger_summary_count', 'goals', 'intention |
-| M02 | await 无唤醒信号也未超时仍穿过等待门 | `simulation/planning/policy.py:221` | `if not wake_ids and not timed_out:` → `if False:` | P20 | `receiver_before_delivery` | 0→1 | FAIL P20 异常对账写锁与前缀保护、过期票据: 字段 receiver_before_delivery 无回复且未到时限时必须停在 await 等待：{'subject_id': 'a', 'node_id': ' |
-| M03 | 消息匹配忽略命题取值（非拒信取值冒充拒信） | `simulation/planning/policy.py:67` | `if c[0] == axis and c[2] == val and bool(c[3]) == neg and (subj is None or c…` → `if c[0] == axis and True and bool(c[3]) == neg and (subj is None or c[1] == …` | P25 | `refusal_preserved` | 0→1 | FAIL P25 B3 请求关联否定文本与声称来源边界: 字段 refusal_preserved accepted 取值必须判 False：Status.TRUE |
-| M04 | 已消耗意向不再标记为不可用 | `simulation/planning/session.py:508` | `if ar is None or ar.consumed or ar.preview.completion != "complete": return …` → `if ar is None: return None` | P14 | `applied_intention_only` | 0→1 | FAIL P14 已应用意向硬约束与窗口判据: 字段 applied_intention_only 已消耗的发信意向不得在未重新 review 时重复返回 |
-| M05 | validate_binding 跳过 expected_params 参数值核验 | `simulation/planning/bindings.py:229` | `if expected_params is not None:` → `if False:` | P05 | `exact_action_binding` | 0→1 | FAIL P05 validate_binding 与 build_effect 双向精确绑定: 字段 P05_exact_action_binding 应抛 <class 'simulation.planning.er |
-| M06 | message_match 忽略关联 subject（旧请求拒信串到当前请求） | `simulation/planning/policy.py:67` | `if c[0] == axis and c[2] == val and bool(c[3]) == neg and (subj is None or c…` → `if c[0] == axis and c[2] == val and bool(c[3]) == neg and True:` | P25 | `request_correlation` | 0→1 | FAIL P25 B3 请求关联否定文本与声称来源边界: 字段 request_correlation 旧请求/否定/纯文本不得放行当前拒绝节点：{'subject_id': 'a', 'node_id': 'n_end |
-| M07 | Both 冲突不走冲突待审而落入 else/False 分支 | `simulation/planning/policy.py:179` | `has_both = any(st is Status.BOTH for _, _, st in case_evals) has_unknown = a…` → `has_both = any(st is Status.BOTH for _, _, st in case_evals) has_unknown = a…` | P11 | `guard_status` | 0→1 | FAIL P11 四值守卫选路与换序不变: 字段 guard_status Both 必须冲突待审不得走 else：{'subject_id': 'u_both', 'node_id': 'e_else', 'base_ |
-| M08 | 窗口检查改用出发区间端点比较替代 Window.allows_start（忽略 arrival 判据） | `simulation/planning/policy.py:247` | `if view.perceived_time is None or not win.allows_start(view.perceived_time):` → `if view.perceived_time is None or not (win.start <= view.perceived_time <= w…` | P14 | `window_basis` | 0→1 | FAIL P14 已应用意向硬约束与窗口判据: 字段 window_basis 在 t=18 arrival 窗口判定错误：{'subject_id': 'u-w', 'node_id': 'att', 'base_no |
-| M09 | preview_step 预览时递增计划书版本 | `simulation/planning/session.py:707` | `return StepPreview(step=step, ticket=ticket)` → `self._plan_book = PlanBook(book_version=self._plan_book.book_version + 1, in…` | P13 | `preview_side_effects` | 0→1 | FAIL P13 预览十次零副作用与凭据字段: 字段 preview_side_effects 十次预览输出必须一致 |
-| M10 | commit_step 跳过票据新鲜度与重选一致性核验 | `simulation/planning/session.py:926` | `self._assert_ticket_fresh(ticket, inst_base_for_version) if step_budget == 0…` → `# [M10 变异] 跳过票据新鲜度与重选一致性核验，按票据内嵌步骤与当前时钟重新构造效果执行 step_re = ticket.subject_ste…` | P20 | `stale_ticket` | 0→1 | FAIL P20 异常对账写锁与前缀保护、过期票据: 字段 stale_ticket 视图已变旧票必须按过期拒绝 |
-| M11 | 交接提案时间填过去时刻使原可成功交接被规则拒（破坏首次提交前缀） | `simulation/planning/bindings.py:296` | `participants=(("receiver", receiver),), objects=(item,), at=clock_now,` → `participants=(("receiver", receiver),), objects=(item,), at=clock_now - 1,` | P18 | `committed_prefix` | 0→1 | FAIL P18 实验 A05–A08 独立验收与 Both 边界: 字段 committed_prefix 第一次交接成功不得被后续失败撤销或跳过规则：{'messages': ['request'], 'attemp |
-| M12 | reconcile 对已写世界的正式事件视而不见导致恢复流程卡死/误判 | `simulation/planning/session.py:1110` | `rec = branch.runtime.execution_lookup(cmd.event_id)` → `rec = None` | P20 | `external_effect_count` | 0→1 | FAIL P20 异常对账写锁与前缀保护、过期票据: 字段 external_effect_count 已写世界仅同步中断的尝试必须能 reconcile 完成：PendingReconciliationError: 字 |
-| M13 | 去掉旧会话关闭与活动令牌隔离校验 | `simulation/planning/session.py:375` | `if self._closed: raise SessionFrozenError(f"会话已失效（{self._close_reason or 'cl…` → `holder = self._holder()` | P28 | `session_generation` | 0→1 | FAIL P28 C2 冻结归档恢复与旧会话旧票兄弟票拒绝: 字段 session_generation 应抛 <class 'simulation.planning.errors.SessionFrozenError' |
-| M14 | step_budget=0 仍继续执行消耗机会 | `simulation/planning/session.py:928` | `if step_budget == 0:` → `if False:` | P19 | `step_budget_zero` | 0→1 | FAIL P19 实验 A09–A12 独立验收与故障对账计数: 字段 step_budget_zero 零步骤预算不执行不写回执 |
-| M15 | 主体模板投影混入所有主体的已学模板清单 | `simulation/planning/session.py:598` | `for _, tid, ver, src, sref in self.config.repertoire_for(subject_id)]` → `for _, tid, ver, src, sref in self.config.repertoire]` | P15 | `repertoire_boundary` | 0→1 | FAIL P15 沉默乙由 PR08 角色资格真实拦截: 字段 repertoire_boundary 主体输入不得混入本人已学清单以外的模板：{'pt-relay-custody'} |
-| M16 | 公开目标查询按状态伪造 closed/self_satisfied 而非真实 PR08 目标状态 | `simulation/planning/session.py:1177` | `return next((e for e in ledger.entries if e.goal_id == goal_id), None)` → `return (lambda e: replace(e, state="closed", end_reason="self_satisfied", su…` | P17 | `goal_evidence_source` | 0→1 | FAIL P17 实验 A01–A04 独立验收对照: 字段 goal_evidence_source 计划超时终止不得把 PR08 目标标为完成：{'goal': {'goal_id': '3d546ba4f025ea |
+**表 2A：原 M01–M16 生产源码变异复核（16/16）**
+
+| 编号 | 注入的生产错误 | 位置 | 用例 | 命中标签 | 基线→变异 rc | before → after 摘要 |
+|---|---|---|---|---|---|---|
+| M01 | 主体输入携带额外账本摘要计数键 | `subject.py:239` | P06 | `subject_input_equal` | 0→1 | `"public_seq_hint": self.public_seq_hint, }` → `"public_seq_hint": self.public_seq_hint, "goal_ledger_summary_coun…` |
+| M02 | await 无唤醒信号也未超时仍穿过等待门 | `policy.py:258` | P20 | `receiver_before_delivery` | 0→1 | `if not wake_ids and not timed_out:` → `if False:` |
+| M03 | 消息匹配忽略命题取值（非拒信取值冒充拒信） | `policy.py:84` | P25 | `refusal_preserved` | 0→1 | `if not (len(c) >= 4 and c[0] == ax_c and (sb_c is None or c[1] == …` → `if not (len(c) >= 4 and c[0] == ax_c and (sb_c is None or c[1] == …` |
+| M04 | 已消耗意向不再标记为不可用 | `session.py:573` | P14 | `applied_intention_only` | 0→1 | `if ar is None or ar.consumed or ar.preview.completion != "complete…` → `if ar is None: return None` |
+| M05 | validate_binding 跳过 expected_params 参数值核验 | `bindings.py:229` | P05 | `exact_action_binding` | 0→1 | `if expected_params is not None:` → `if False:` |
+| M06 | message_match 忽略关联 subject（旧请求拒信串到当前请求） | `policy.py:84` | P25 | `request_correlation` | 0→1 | `if not (len(c) >= 4 and c[0] == ax_c and (sb_c is None or c[1] == …` → `if not (len(c) >= 4 and c[0] == ax_c and True and c[2] == vl_c and…` |
+| M07 | Both 冲突不走冲突待审而落入 else/False 分支 | `policy.py:216` | P11 | `guard_status` | 0→1 | `has_both = any(st is Status.BOTH for _, _, st in case_evals) has_u…` → `has_both = any(st is Status.BOTH for _, _, st in case_evals) has_u…` |
+| M08 | 窗口检查改用出发区间端点比较替代 Window.allows_start（忽略 arrival 判据） | `policy.py:284` | P14 | `window_basis` | 0→1 | `if view.perceived_time is None or not win.allows_start(view.percei…` → `if view.perceived_time is None or not (win.start <= view.perceived…` |
+| M09 | preview_step 预览时递增计划书版本 | `session.py:782` | P13 | `preview_side_effects` | 0→1 | `return StepPreview(step=step, ticket=ticket)` → `self._plan_book = PlanBook(book_version=self._plan_book.book_versi…` |
+| M10 | commit_step 跳过票据新鲜度与重选一致性核验 | `session.py:1000` | P20 | `stale_ticket` | 0→1 | `self._assert_ticket_fresh(ticket, inst_base_for_version) if step_b…` → `# [M10 变异] 跳过票据新鲜度与重选一致性核验，按票据内嵌步骤与当前时钟重新构造效果执行 step_re = ticket.s…` |
+| M11 | 交接提案时间填过去时刻使原可成功交接被规则拒（破坏首次提交前缀） | `bindings.py:296` | P18 | `committed_prefix` | 0→1 | `participants=(("receiver", receiver),), objects=(item,), at=clock_…` → `participants=(("receiver", receiver),), objects=(item,), at=clock_…` |
+| M12 | reconcile 对已写世界的正式事件视而不见导致恢复流程卡死/误判 | `session.py:1257` | P20 | `external_effect_count` | 0→1 | `rec = branch.runtime.execution_lookup(cmd.event_id)` → `rec = None` |
+| M13 | 去掉旧会话关闭与活动令牌隔离校验 | `session.py:440` | P28 | `session_generation` | 0→1 | `if self._closed: raise SessionFrozenError(f"会话已失效（{self._close_rea…` → `holder = self._holder()` |
+| M14 | step_budget=0 仍继续执行消耗机会 | `session.py:1002` | P19 | `step_budget_zero` | 0→1 | `if step_budget == 0:` → `if False:` |
+| M15 | 主体模板投影混入所有主体的已学模板清单 | `session.py:673` | P15 | `repertoire_boundary` | 0→1 | `for _, tid, ver, src, sref in self.config.repertoire_for(subject_i…` → `for _, tid, ver, src, sref in self.config.repertoire]` |
+| M16 | 公开目标查询按状态伪造 closed/self_satisfied 而非真实 PR08 目标状态 | `session.py:1325` | P17 | `goal_evidence_source` | 0→1 | `return next((e for e in ledger.entries if e.goal_id == goal_id), N…` → `return (lambda e: replace(e, state="closed", end_reason="self_sati…` |
+
+**表 2B：复审 R1–R6 新守卫生产源码变异（17/17）**
+
+| 编号 | 注入的新守卫错误 | 位置 | 用例 | 命中标签 | 基线→变异 rc | before → after 摘要 |
+|---|---|---|---|---|---|---|
+| RM01 | Committed 回执不核对正式记录提案内容摘要 | `checkpoint.py:249` | P34 | `receipt_commit_content` | 0→1 | `if not r.effect_digest or r.effect_digest != recomputed_eff_digest…` → `if False:` |
+| RM02 | Committed 回执不核对正式记录序号 sequence | `checkpoint.py:245` | P34 | `receipt_commit_sequence` | 0→1 | `if rec.sequence != r.external_sequence:` → `if False:` |
+| RM03 | 允许非 Committed 尝试回执冒领已提交正式事件 ID | `checkpoint.py:258` | P34 | `receipt_noncommit_ref` | 0→1 | `if r.event_id in exec_by_id or r.event_id in all_exec_lookup_ids o…` → `if False:` |
+| RM04 | 按后台结果是否 Committed 决定公开尝试计数 | `session.py:880` | P35 | `R2_same_public_plan_progress` | 0→1 | `used_attempts = inst_base.used_attempts + (1 if cmd.effect_kind ==…` → `used_attempts = inst_base.used_attempts + (1 if (cmd.effect_kind =…` |
+| RM05 | 按后台 Committed 与否改变主体公开进度状态码 | `session.py:905` | P35 | `R2_same_public_plan_progress` | 0→1 | `subj_prog = "message_sent_awaiting_delivery" if cmd.effect_kind ==…` → `subj_prog = ("message_sent_awaiting_delivery" if cmd.effect_kind =…` |
+| RM06 | 普通 PlanSession.start 忽略已登记规划谱系/检查点来源 | `session.py:373` | P36 | `plan_start_inherited_prefix` | 0→1 | `if plan_lineage_reason is not None:` → `if False:` |
+| RM07 | 对账忽略已存在信封的预计送达时间差异 | `session.py:1162` | P37 | `pending_reconciliation_message_mismatch` | 0→1 | `if d.deliver_at != exp_da:` → `if False:` |
+| RM08 | 对账忽略已存在信封的文本内容差异 | `session.py:1144` | P37 | `pending_reconciliation_message_mismatch` | 0→1 | `if found.text != kw.get("text"):` → `if False:` |
+| RM09 | 未写入重试时原意向失效仍强制按旧决定重试 | `session.py:1183` | P37 | `applied_intention_only` | 0→1 | `if inten_now is None: return "invalidated", "原已应用当轮意向已失效（本人视图/目标账本…` → `if inten_now is None: return "retry", ""` |
+| RM10 | 未发生且全部条件未变时仍拒绝受控原 ID 重试 | `session.py:1200` | P37 | `reconcile_retry_same_id` | 0→1 | `if not win.allows_start(view_now.perceived_time) or not win.allows…` → `if not win.allows_start(view_now.perceived_time) or not win.allows…` |
+| RM11 | 共享候选资格跳过目标已采纳/承诺状态检查 | `policy.py:332` | P38 | `alternative_goal_adopted` | 0→1 | `if goal.get("state") != "adopted" or not goal.get("pursuing") or n…` → `if False:` |
+| RM12 | 共享候选资格忽略入口守卫非 True（False/Unknown/Both 放行） | `policy.py:352` | P38 | `alternative_entry_guard` | 0→1 | `if eg_st is not Status.TRUE:` → `if False:` |
+| RM13 | 替代方案允许复用历史公开请求序号 | `session.py:1378` | P38 | `public_seq_monotonic` | 0→1 | `if isinstance(public_seq_val, bool) or not isinstance(public_seq_v…` → `if isinstance(public_seq_val, bool) or not isinstance(public_seq_v…` |
+| RM14 | 联合消息守卫忽略可见声称来源 | `policy.py:96` | P39 | `joint_reply_binding` | 0→1 | `if cs is not None and m.claimed_sender != cs:` → `if False:` |
+| RM15 | 联合消息守卫忽略同封附加物件命题 | `policy.py:104` | P39 | `joint_reply_binding` | 0→1 | `if not all(any(c_ok(c, ax_e, sb_e, vl_e, ng_e) for c in m_claims) …` → `if False:` |
+| RM16 | 联合消息守卫忽略最小有效事实时间边界 | `policy.py:87` | P39 | `joint_claim_polarity_time` | 0→1 | `if min_ft is not None and (ft_c is None or ft_c < min_ft):` → `if False:` |
+| RM17 | 联合消息守卫忽略命题否定极性 | `policy.py:84` | P39 | `joint_claim_polarity_time` | 0→1 | `and bool(c[3]) == bool(ng_c)):` → `and True):` |
+
 
 ## 8. 文档入口
 
@@ -268,3 +294,21 @@ A01–A12 全部逐字段命中独立验收预期（详见附录 C）。B1（A01
 | `SessionFrozenError`（只读冻结/会话失效） | 旧会话代次票据（`session_generation`）、已被新恢复会话替代的旧会话、分支冻结/归档/只读或会话已关闭 |
 | `StepBudgetExhaustedError`（预算耗尽类别） | 预算异常类别预留；`commit_step(step_budget=0)` 默认返回 `outcome="step_budget_zero"` 的不执行结果而不抛异常 |
 | `PlanCheckpointError`（计划配套检查点） | 包摘要篡改、异管理器未登记、旧包覆盖新状态、目标/计划/模板/前缀不一致、旧 PR05 裸快照缺配套材料（`bundle_tampered`、`plan_checkpoint_*`、`checkpoint_manager_mismatch`） |
+
+
+---
+
+## 附录 D：首轮复审 R1–R6 修复语义与证据边界（对应 P34–P39）
+
+本节记录首轮架构复核（审查版本 `c648025`）R1–R6 的当前生效规则。复审随附独立探针原样（仓库外 `/tmp` 文件，SHA-256 `f3dc27f06ea0f112f48d5545045f403e188ef35e0320a7608d9ecfc99aa7fa30`）在修复前输出 `4 PASS / 11 FAIL / 0 ERROR`（rc=1），修复后输出 **`15 PASS / 0 FAIL / 0 ERROR`（rc=0）**；独立探针未为任何场景 ID 开特例，也未把恢复一概拒绝。
+
+| 复审编号 | 当前唯一生效规则 | 正对照保留 | 正式测试 | 对应新守卫变异 |
+|---|---|---|---|---|
+| R1 拒绝后仍可恢复 | 尝试 ID（`attempt_id`）、业务结果（`result`）与正式提交引用（`committed_event_id` + `external_sequence` + `effect_digest`）分开存于 `StepReceipt`。仅 `Committed` 必须匹配正式执行前缀中同事件 ID、同提案摘要、同序号的正式记录；`Rejected`/`Unresolved`/`Conflict` 保留原尝试回执且其提案 `event_id` 不得出现在已提交账本。保存与恢复共用同一个 `checkpoint.verify_plan_receipts_against_branch` | A01 正常子支/同支恢复继续可用 | P34（A05、A07 子支与同支恢复，另含缺正式记录、错序号、改内容摘要、冒领 ID 反例） | RM01–RM03 |
+| R2 无观察不泄后台结果 | 外部交接四种结果在无新可见材料时统一推进到后继节点、统一记 `subject_progress="attempt_pending_feedback"`、统一 `used_attempts + 1` 且消耗当轮意向；后台 `StepReceipt.result` 分别保留 | 无结果观察时人物仅知道自己已尝试 | P35（`Committed`/`Rejected`/`Unresolved`/`Conflict` 真实四结果下事前输入、事后输入、视图指纹、下一次等待、下一轮同视图重审全部一致；新可见消息到达后选择才改变） | RM04–RM05 |
+| R3 普通启动不清空继承计划 | 按管理器实例维护规划分支谱系与规划配套检查点来源表。带规划谱系或规划检查点来源（含多代祖先/兄弟谱系）的分支调用普通 `PlanSession.start` 抛 `PlanCheckpointError`（`plan_start_inherited_prefix`），子支消息与计划簿零改动；须经 `restore_plan_session` 配套恢复。**不使用「有任意消息/任意历史就拒」的粗暴规则** | 全新根分支、带普通外部消息但未运行过规划的分支首次接入、非规划祖先分叉的子支均可普通 `start` | P36（父/子/多代孙/兄弟支拒绝与配套正恢复计数核对，另两条合法启动正对照） | RM06 |
+| R4 对账区分补记、重试与失效 | `reconcile` 先查外部是否已发生：① 已发生且完全相符只补同步/内部记录（即使此后主体视图已变也不重复执行）；② 消息已存在时核对发送者、声称来源、claims、文本、`sent_time`、`fact_time`、`update_mode`、规则 ID/版本、完整收件人及每个投递 `deliver_at`（发送期间被改 `deliver_at` 等冲突保留待核对、不改外部信封、不写落定回执；外部正常改期请在非待核对时进行）；③ 查实未发生时用统一 `_verify_retry_still_valid` 核对会话、时钟、状态与执行前缀、已应用可执行意向、菜单与完整选路效果、窗口，全部仍有效才按**原命令与原外部 ID** 重试一次；④ 已明确失效（如意向失效）清除待核对锁退回待重审（返回字典含 `invalidated` 计数），不写外部事件；⑤ 无法判明保留待核对 | A10（写后同步前中断）、A11（入队后抛错）与 R4c-control（无新消息原 ID 重试）不回退 | P37（R4a/b/c 全分支 + 附加文本篡改 + 写后视图变化补记不重做） | RM07–RM10 |
+| R5 替代方案同套资格 | 普通与替代共用 `policy.evaluate_template_candidate`。`start_alternative_plan` 校验真实账本目标存在、已采纳、承诺、无待审、模板目标类型、角色、已学来源、参数可解析与入口守卫 True，以及当前可推进意向依据；失败抛 `PlanningInputError` 且旧实例、计数、计划书、回执零改变。`public_seq` 严格递增不复用。新计划 `request_sent_time` 参数记录新起点，结合新 `request_code` 防旧拒信串单 | 满足当前意向与入口守卫的有效替换保留 `supersedes` 链 | P38（缺目标、关闭目标、未采纳/无承诺/待审、错模板、未注册/未学模板、入口 False/Unknown/Both、单调序号正反对照与旧拒信不串新计划） | RM11–RM13 |
+| R6 拒信协议与生产内核分层 | **生产内核**只提供通用 `message_match` 联合单封匹配机制（不硬编码 `plan_reply`/`plan_reply_item` 或特定人物）；**场景协议声明**（在验收夹具 `planning_fixture.py` 的甲模板）把「合法拒信」定义为：同一封已投递消息回执内同时满足可见声称来源（`claimed_sender` 为约定对象）、当前公开请求号命题正向成立、物件命题 `plan_reply_item` 指向当前物件且正向、主/附加命题极性精确、事实时间落在 `[request_sent_time, $perceived_time]` 内。唤醒守卫与 `choose` 选路共用**同一个 `Guard` 实例**。`MessageView` 本身只暴露 `claimed_sender` 不含后台真实 `sender`，内核无法偷查后台发件人 | 合法拒信（含 T2 未到超时提前唤醒路径）与真沉默超时 `A03`、冲突 `A08` 均按原验收通过 | P39（正确来源/物件/极性/时间正反例、可见声称来源不匹配、跨两封信拼接不触发） | RM14–RM17 |
+
+关于「可见声称来源」的边界：按任务书要求内核只使用本人可见的 `claimed_sender`（不读后台 `sender`），因此若外部伪造者自称别人，内核按发件人自称来源匹配，这是主体主观判断而非身份认证；本协议声明通过 `claimed_sender` 与当前请求号、物件、极性和时间联合收窄误配面。
