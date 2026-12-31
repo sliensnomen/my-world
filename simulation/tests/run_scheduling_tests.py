@@ -1926,6 +1926,97 @@ def check_r02_cross_runtime_cycle_and_same_generation_duplicate_guard():
     assert sfx.business_actual(b2, r_first.session) == _json_expected_for("S01"), "当前有效驱动应继续正常工作"
 
 
+
+def check_r03_reschedule_time_order_static_and_atomic_batch():
+    from simulation.scheduling import SchedulingCheckpointError
+    doc = _load_pr10_json()
+    env = dict(doc["defaults"])
+    m, b, rcfg, sched = sfx.build_lamp_setup(env, history_id="hist-r03-main")
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    r.run_until(1, budget=200)
+    did = next(d.delivery_id for d in b.cognition.deliveries(status="pending") if d.receiver == "b")
+
+    # 1) 构造器与字典反序列化：new_due < at 一律拒绝并带明确字段标签
+    e1 = _expect_exc(SchedulingInputError, lambda: ExternalInput.reschedule("bad-c", 2, did, 1), "R03_ctor_new_due_lt_at")
+    assert "reschedule_new_due_before_at" in str(e1) or "new_due" in str(e1)
+    bad_dict = {"input_id": "bad-d", "kind": "reschedule", "at": 2, "new_due": 1, "target": did, "source": "t"}
+    _expect_exc(SchedulingInputError, lambda: ExternalInput.from_dict(bad_dict), "R03_from_dict_new_due_lt_at")
+    # new_due=at 构造合法（正对照静态边界）
+    ok_eq = ExternalInput.reschedule("eq-at", 2, did, 2, source="t")
+    assert ok_eq.new_due == 2 and ok_eq.at == 2
+
+    # 2) start 批量 schedule 混入无效项整批拒绝：不建会话不占分支锁，随后干净 start 仍可用
+    m2, b2, rcfg2, sched2 = sfx.build_lamp_setup(env, history_id="hist-r03-start-atomic")
+    valid_rs = ExternalInput.reschedule("ok-pre", 2, did, 4).to_dict()
+    bad_rs = dict(bad_dict, input_id="bad-pre", target=did)
+    b_clock_before = b2.runtime.clock().now
+    _expect_exc(SchedulingInputError, lambda: WorldRunner.start(
+        m2, str(b2.history_id), config=rcfg2, schedule=(valid_rs, bad_rs)), "R03_start_mixed_rejected")
+    assert b2.runtime.clock().now == b_clock_before and not b2.cognition.messages(), "start 拒绝不得写世界"
+    r2_ok = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    assert r2_ok is not None, "被拒 start 不得留下占用分支的半成品会话或 runner 锁"
+
+    # 3) enqueue 批量混合有效/无效：整批原子拒绝，合法项也不进注册表，时钟与计划不变
+    snap0 = (b.runtime.clock().now, r.session.plan_book.digest(), set(r._inputs), tuple(r.consumed_input_ids))
+    _expect_exc(SchedulingInputError, lambda: r.enqueue([valid_rs, bad_dict]), "R03_enqueue_mixed_batch_atomic")
+    assert (b.runtime.clock().now, r.session.plan_book.digest(), set(r._inputs), tuple(r.consumed_input_ids)) == snap0, \
+        "字段 R03_batch_atomic enqueue 混合批次必须整批拒绝，有效项也不得部分入队"
+
+    # 4) 恢复反序列化路径拒绝含 new_due < at 的包（重算外层摘要），且目标会话与分支状态不变
+    m3, b3, rcfg3, sched3 = sfx.build_lamp_setup(env, history_id="hist-r03-restore")
+    r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg3, schedule=sched3)
+    r3.run_until(1, budget=200)
+    bnd = r3.save_runner_checkpoint()
+    evil_inputs = list(bnd.registered_inputs) + [bad_dict]
+    forged = bnd.recomputed_with_changes(registered_inputs=evil_inputs, remaining_input_ids=bnd.remaining_input_ids + ("bad-d",))
+    gen_before = r3.session.generation
+    _expect_exc(SchedulingError, lambda: restore_runner(m3, b3, forged), "R03_restore_deserialize_rejected")
+    assert r3.session.generation == gen_before and not r3._superseded and b3.runtime.clock().now == 1, \
+        "字段 R03_restore_reject_no_side_effect 恢复反序列化拒绝不得改变原会话代次或状态"
+
+    # 5) 运行时才发现目标不存在或已经投递：抛明确诊断错误、不标 consumed、不改外部投递时间，绝不伪造改期成功
+    # 新起两个干净世界分别验证目标不存在与目标已投递
+    for mode in ("missing", "already_delivered"):
+        mm, bb, rc, sc = sfx.build_lamp_setup(env, history_id=f"hist-r03-dyn-{mode}")
+        if mode == "already_delivered":
+            bb.send_message(message_id="msg-will-deliver", sender="b", receiver="a",
+                            claims=(BeliefClaim("plain_info", "lamp", "ok", False, 1),), deliver_at=2, sent_time=1)
+        rr = WorldRunner.start(mm, str(bb.history_id), config=rc, schedule=sc)
+        rr.run_until(1, budget=200)
+        target_did = ("[nonexistent]" if mode == "missing"
+                      else next(d.delivery_id for d in bb.cognition.deliveries() if d.message_id == "msg-will-deliver"))
+        if mode == "already_delivered":
+            # 先让 T2 该信自然投递完（T2 内目标变 delivered），随后 enqueue 指向它的改期（at 在 T2 或稍后）
+            rr.run_until(2, budget=500)
+            assert next(d for d in bb.cognition.deliveries() if d.delivery_id == target_did).status == "delivered"
+            at_decl = bb.runtime.clock().now + 1
+            inp = ExternalInput.reschedule(f"rs-{mode}", at_decl, target_did, at_decl + 1)
+        else:
+            inp = ExternalInput.reschedule(f"rs-{mode}", 2, target_did, 3)
+        assert rr.enqueue(inp) is True, "new_due>=at 的静态合法改期可登记，存在性留运行时核验"
+        d_before = {d.delivery_id: (d.status, d.deliver_at, d.delivered_at) for d in bb.cognition.deliveries()}
+        e = _expect_exc(SchedulingInputError, lambda: rr.run_until(4, budget=300), f"R03_runtime_diag_{mode}")
+        expected_tag = "reschedule_missing_delivery" if mode == "missing" else "reschedule_not_pending"
+        assert expected_tag in str(e), f"字段 {expected_tag} 运行期诊断应含明确标签：{e}"
+        d_after = {d.delivery_id: (d.status, d.deliver_at, d.delivered_at) for d in bb.cognition.deliveries()}
+        assert d_before == d_after and inp.input_id not in rr.consumed_input_ids, \
+            f"字段 R03_no_fake_reschedule {mode} 失败改期不得标 consumed 或改写投递：consumed={rr.consumed_input_ids}"
+
+    # 6) 正对照：new_due == at 与延至 T4 的真实执行都生效且正确送达
+    for label, nd in (("eq_at", 2), ("to_4", 4)):
+        mm, bb, rc, sc = sfx.build_lamp_setup(env, history_id=f"hist-r03-pos-{label}")
+        # 预置一个非请求的外部 pending 消息投递到 T2，避免 a 的计划请求本身干扰断言定位
+        bb.send_message(message_id=f"pos-target-{label}", sender="b", receiver="a",
+                        claims=(BeliefClaim("pos_axis", "lamp", "pos_v", False, 1),), deliver_at=2, sent_time=1)
+        rr = WorldRunner.start(mm, str(bb.history_id), config=rc, schedule=())
+        target_did = next(d.delivery_id for d in bb.cognition.deliveries() if d.message_id == f"pos-target-{label}")
+        rr.enqueue(ExternalInput.reschedule(f"pos-rs-{label}", 2, target_did, nd))
+        rr.run_until(4, budget=500)
+        d_res = next(d for d in bb.cognition.deliveries() if d.delivery_id == target_did)
+        assert d_res.deliver_at == nd and d_res.delivered_at == nd, \
+            f"字段 actual_delivery_time {label} new_due={nd} 应生效：deliver_at={d_res.deliver_at} delivered_at={d_res.delivered_at}"
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -1970,6 +2061,7 @@ CHECKS = [
     ('C04 分段续跑成本与队列峰值对照小实验', check_c04_segmented_cost_modes),
     ('R01 业务日程前缀保护旧包恢复与新子支分叉正对照', check_r01_restore_rejects_advanced_schedule_prefix_and_fork_control),
     ('R02 跨运行代次重复恢复放行与同代重复拒绝', check_r02_cross_runtime_cycle_and_same_generation_duplicate_guard),
+    ('R03 改期时间静态一致性拒绝与批量原子保护', check_r03_reschedule_time_order_static_and_atomic_batch),
 ]
 
 

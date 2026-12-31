@@ -120,6 +120,9 @@ class ExternalInput:
             if self.new_due is None:
                 raise SchedulingInputError("reschedule.new_due 不能为空")
             _check_time_value(self.new_due, "reschedule.new_due")
+            if self.new_due < self.at:
+                raise SchedulingInputError(
+                    f"字段 reschedule_new_due_before_at 改期新时间 new_due={self.new_due} 不得早于声明时间 at={self.at}")
             if self.to or self.claims or self.receiver is not None or self.deliver_at is not None:
                 raise SchedulingInputError("reschedule 不接受 to/claims/receiver/deliver_at 字段")
 
