@@ -899,12 +899,15 @@ def check_p20_reconcile_locks_and_stale_tickets():
         r1 = sess.reconcile()
     except Exception as e:
         raise AssertionError(f"字段 external_effect_count 已写世界仅同步中断的尝试必须能 reconcile 完成：{type(e).__name__}: {e}") from e
-    assert r1["reconciled"] == 1 and r1["pending"] == 0 and r1["changed"] is True
+    assert r1["reconciled"] == 1 and r1["pending"] == 0 and r1["changed"] is True, \
+        f"字段 external_effect_count 已写世界仅同步中断的尝试须核对落定完成：{r1}"
     assert br.runtime.execution_count() == exec_count_after_fault, "字段 external_effect_count 已写世界的核对恢复不得再执行一次事件"
-    assert br.cognition.view_for("a").belief_status("custodian", "lamp", "a") is Status.TRUE
+    assert br.cognition.view_for("a").belief_status("custodian", "lamp", "a") is Status.TRUE, \
+        "字段 external_effect_count 已提交交接在核对后须同步到本人认知"
     bv1 = sess.plan_book.book_version
     r2 = sess.reconcile()
-    assert r2["reconciled"] == 0 and r2["changed"] is False and sess.plan_book.book_version == bv1
+    assert r2["reconciled"] == 0 and r2["changed"] is False and sess.plan_book.book_version == bv1, \
+        f"字段 external_effect_count 重复对账不得产生新效果或回执变化：{r2}"
 
     # 2) 未作用且时钟/窗口已变：外部确认未写且原窗口已关闭 -> 失效释放解锁，不换 ID 重发（R9 裁决更新）
     mgr2, br2, _ = fx.make_lamp_world()
