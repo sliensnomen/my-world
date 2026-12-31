@@ -60,6 +60,7 @@ class WorldRunner:
         self._issued_reasons: dict[str, str] = {}
         self._obs_cursors: dict[str, int] = {}
         self._observations_harvested_total = 0
+        self._queue_peak = 0
 
         self._audit_log: list[dict] = []
         self._audit_seq = 0
@@ -139,6 +140,7 @@ class WorldRunner:
     def metrics(self) -> dict:
         m = self._bridge.metrics_snapshot()
         m["_observations_harvested"] = self._observations_harvested_total
+        m["queue_peak"] = self._queue_peak
         return m
 
     def save_runner_checkpoint(self):
@@ -550,7 +552,7 @@ class WorldRunner:
                 for (idx, obs_id, obs_type, learned_time, fact_time) in rows:
                     wr = WakeReason(
                         reason_id=f"wobs-{sid}-{idx}", kind="observation", subject_id=sid,
-                        at=at_time, refs=(f"{obs_type}@{learned_time}",))
+                        at=at_time, refs=(f"{obs_id}:{obs_type}@{learned_time}",))
                     if self._add_wake_reason(wr):
                         new_total += 1
                 self._obs_cursors[sid] = cur_count
@@ -566,6 +568,7 @@ class WorldRunner:
             return False
         self._issued_reasons[wr.reason_id] = d
         self._wake_pool.append(wr)
+        self._queue_peak = max(self._queue_peak, len(self._wake_pool))
         return True
 
     def _consume_reason_ids(self, subject_id: str, reason_ids) -> None:

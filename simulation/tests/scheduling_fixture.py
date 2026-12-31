@@ -413,3 +413,63 @@ def build_contention_env():
                               deliver_at=3, source="test"),
     )
     return m, b, rcfg, sched
+
+
+def build_local_wake_env(n: int, *, prefix="u"):
+    """N 个已初始化决策者主体：初始均无触发信念，单封定向信只让目标者出现新观察与稳态回合。"""
+    from simulation.motivation import GoalTemplate, MethodInfo, MotivationStrategy, SubjectProfile
+    from simulation.planning import SessionConfig
+    from simulation.scheduling import RunnerConfig
+
+    sids = tuple(f"{prefix}{i}" for i in range(n))
+    tmp = Path(tempfile.mkdtemp(prefix=f"pr10-local-wake-{n}-"))
+    fx._TEMP_DIRS.append(str(tmp))
+    (tmp / "entries").mkdir(parents=True)
+    for s in sids:
+        (tmp / "entries" / f"{s}.md").write_text(fx._card(s, "character"), encoding="utf-8")
+    (tmp / "entries" / "sink.md").write_text(fx._card("sink", "character"), encoding="utf-8")
+    (tmp / "entries" / "obj.md").write_text(fx._card("obj", "concept"), encoding="utf-8")
+    rt = create_runtime(load_world_state(tmp))
+    rt.advance_clock(1)
+    mgr = HistoryManager()
+    br = mgr.create_root(rt, history_id=f"hist-local-{n}-{digest(list(sids))[:10]}",
+                         execution_rules=(), visibility_rules=())
+
+    w = Window(1, 8, duration=0, deadline_basis="departure")
+    methods, kms = [], []
+    for sid in sids:
+        mid = f"{sid}_m"
+        mo = MethodInfo(mid, "local_notify", w, duration=1, required_role="r", label=mid,
+                        permission_authority="self",
+                        params=(("receiver", "sink"), ("item", "obj"), ("request_code", "$param:request_code"),
+                                ("deliver_at", 999)))
+        methods.append(mo)
+        kms.append(KnownMethod("local_notify", mid, w,
+                               params_template=tuple((pn, "literal", (pv,)) for pn, pv in mo.params)))
+    b_obj = EffectBinding(
+        action_type="local_notify", kind="message",
+        param_keys=("receiver", "item", "request_code", "deliver_at"), receiver_param="receiver",
+        claims=(("echo_local", "$param:item", "$param:request_code", False),), update_mode="accept")
+    # 每个主体自己的目标模板与各自唯一方法，互不串用
+    gts = []
+    reg = TemplateRegistry(methods=tuple(methods), bindings=(b_obj,))
+    for sid in sids:
+        mid = f"{sid}_m"
+        g_i = GoalTemplate(f"gt-{sid}", 1, "achieve", "local_done", "yes", "prio-local", "role_institution",
+                           trigger_beliefs=(("need_signal", "obj", "go"),), deadline_from="explicit",
+                           explicit_deadline=10, method_ids=(mid,))
+        gts.append((sid, (g_i,)))
+        tpl = PlanTemplate(template_id=f"pt-{sid}", version=1, owner_role="r", goal_template_id=g_i.template_id,
+                           entry="n_send",
+                           nodes=(Node("n_send", "send", next="n_end", method_id=mid, action_type="local_notify"),
+                                  Node("n_end", "end", end_reason="local_sent")))
+        reg.register(tpl)
+    profs = tuple(SubjectProfile(sid, roles=("r",), known_object_ids=("obj", "sink"),
+                                 sources=(("role_institution", sid),)) for sid in sids)
+    scfg = SessionConfig(
+        profiles=profs, goal_templates_by_subject=tuple(gts), methods=tuple(methods), known_methods=tuple(kms),
+        strategy=MotivationStrategy(failure_policy="keep_goal", inertia_on_tie=True),
+        plan_registry=reg, bindings=(b_obj,),
+        repertoire=tuple((sid, f"pt-{sid}", 1, "init", "local-lib") for sid in sids), time_capacity=1)
+    rcfg = RunnerConfig(session_config=scfg, seats=sids, decision_subjects=sids)
+    return mgr, br, rcfg

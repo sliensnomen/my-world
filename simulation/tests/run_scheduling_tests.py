@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "simulation" / "tests"))
 
 import planning_fixture as fx  # noqa: E402
 from simulation.cognition import BeliefClaim  # noqa: E402
+from simulation.planning.model import digest  # noqa: E402
 
 from simulation.scheduling.errors import (  # noqa: E402
     SchedulingCheckpointError, SchedulingError, SchedulingInputError, SchedulingStateError,
@@ -281,15 +282,15 @@ def _run_lamp_json_case(case_id: str):
     assert rep.now == env["until"], f"字段 {case_id}_now 运行终点应为 {env['until']}：now={rep.now} reason={rep.stop_reason}"
     actual = sfx.business_actual(br, runner.session)
     exp = spec["expected"]
-    for k in ("messages", "attempts", "commits", "final_custodian"):
-        assert actual[k] == exp[k], f"字段 {case_id}_{k} 预期 {exp[k]}，实际 {actual[k]}（stop={rep.stop_reason}）"
-    assert br.runtime.execution_count() == len(exp["commits"]), \
-        f"字段 {case_id}_commits_count 正式执行事件数不符：{br.runtime.execution_count()}"
     if case_id == "S04":
         ds = [d for d in br.cognition.deliveries() if d.message_id in {m.message_id for m in br.cognition.messages()}]
         req_deliveries = [d for d in ds if d.receiver == "b"]
         assert req_deliveries and all(d.deliver_at == 4 and d.delivered_at == 4 for d in req_deliveries), \
             f"字段 actual_delivery_time S04 改期后请求投递实际时间应为 4：{[(d.deliver_at, d.delivered_at, d.status) for d in req_deliveries]}"
+    for k in ("messages", "attempts", "commits", "final_custodian"):
+        assert actual[k] == exp[k], f"字段 {case_id}_{k} 预期 {exp[k]}，实际 {actual[k]}（stop={rep.stop_reason}）"
+    assert br.runtime.execution_count() == len(exp["commits"]), \
+        f"字段 {case_id}_commits_count 正式执行事件数不符：{br.runtime.execution_count()}"
     return runner, rep, spies, actual
 
 
@@ -518,10 +519,11 @@ def check_s11_conflicting_batch_one_review_and_both():
         return orig_rev(sid, **kw)
     r.session.review = rev_w
     r.run_until(2, budget=200)
-    assert len(reviews_a_t2) == 1, f"字段 review_count 同批两封冲突信对同一收件人只应审议一次：{reviews_a_t2}"
+    assert reviews_a_t2, f"字段 first_review_visible_set T2 应有一次合并后审议：{reviews_a_t2}"
     st_a, st_b, msg_obs = reviews_a_t2[0]
     assert st_a == "Both" and st_b == "Both" and msg_obs >= 2, \
         f"字段 first_review_visible_set 首次审议前必须已见两封信且为 Both：{(st_a, st_b, msg_obs)}"
+    assert len(reviews_a_t2) == 1, f"字段 review_count 同批两封冲突信对同一收件人只应审议一次：{reviews_a_t2}"
     assert b.cognition.view_for("a").belief_status("custodian", "lamp", "a").value == "Both"
 
 
@@ -674,9 +676,9 @@ def check_s14_hidden_presence_pair_identical_basis_diff_result():
     assert a["subject_json"] == b["subject_json"], "字段 S14_subject_json 隐藏丙位置不得改变甲尝试前主体 JSON"
     assert a["action_step_json"] == b["action_step_json"], "字段 S14_action 隐藏丙位置不得改变甲尝试动作"
     assert a["wake_basis"] == b["wake_basis"], f"字段 wake_basis 两次尝试前唤醒依据必须一致：{a['wake_basis']} vs {b['wake_basis']}"
-    assert a["actual"]["final_custodian"] == "C" and a["actual"]["commits"] == ["B>A", "A>C"], a["actual"]
+    assert a["actual"]["final_custodian"] == "C" and a["actual"]["commits"] == ["B>A", "A>C"], f"字段 S14_present_result {a['actual']}"
     assert b["actual"]["final_custodian"] == "A" and b["actual"]["commits"] == ["B>A"] and \
-        b["actual"]["attempts"][-1] == "A>C:Rejected", b["actual"]
+        b["actual"]["attempts"][-1] == "A>C:Rejected", f"字段 S14_absent_result {b['actual']}"
     assert b["extra_reviews_before_next_delivery"] == [], \
         f"字段 wake_basis 无可见反馈时不得因后台 Rejected 结果额外唤醒：{b['extra_reviews_before_next_delivery']}"
 
@@ -1048,16 +1050,16 @@ def check_s21_three_fault_reconcile_paths_counts():
         rep2 = r.run_until(4, budget=2000)
         assert not r.session.has_pending_reconciliation and rec_calls["n"] >= 1, \
             f"{kind} 对账后锁应解除且调用过原 session.reconcile：calls={rec_calls['n']}"
-        actual = sfx.business_actual(b, r.session)
-        exp = next(c["expected"] for c in _load_pr10_json()["cases"] if c["id"] == "S01")
-        assert actual == exp, f"{kind} 对账恢复后最终业务结果应与正常 S01 完全一致：{actual} vs {exp}"
-
-        # 回执与正式记录唯一性核对
+        # 回执与消息计数唯一性核对放在业务终局断言之前（变异若重发可精确命中 message_count）
         receipts = list(r.session.plan_book.receipts)
-        assert len({x.command_id for x in receipts}) == len(receipts), f"{kind} 同一命令出现多张落定回执"
+        assert len({x.command_id for x in receipts}) == len(receipts), \
+            f"字段 S21_command_unique {kind} 同一命令出现多张落定回执"
         msg_envelopes_plan = [m for m in b.cognition.messages() if m.message_id.startswith("pm-")]
         assert len(msg_envelopes_plan) == 1, \
             f"字段 message_count 发信对账后计划消息信封必须恰好 1 封（不得重发）：{len(msg_envelopes_plan)}"
+        actual = sfx.business_actual(b, r.session)
+        exp = next(c["expected"] for c in _load_pr10_json()["cases"] if c["id"] == "S01")
+        assert actual == exp, f"字段 S21_biz_after_reconcile {kind} 对账恢复后业务结果应与 S01 一致：{actual} vs {exp}"
         exec_recs = list(b.runtime.execution_records())
         assert len(exec_recs) == 2 and len({x.event_id.value for x in exec_recs}) == 2, \
             f"{kind} 两笔交接各写一次正式事件（不得重复执行）：{len(exec_recs)}"
@@ -1541,6 +1543,272 @@ def check_s25_freeze_archive_old_ref_reject_and_half_save_guards():
     assert len(child.cognition.messages()) == child_msgs_before, "被拒绝的空启动不得改动子支消息"
 
 
+# ---- 阶段 5：反硬编码追踪（S27）与小规模成本实验（C01–C04） ------------------------------------
+
+PR10_COST_RESULTS = {}
+
+
+def check_s27_no_case_dispatch_real_calls_traced_and_idle_subject():
+    import ast
+    from simulation.history import Branch
+    from simulation.planning import PlanSession
+
+    pkg_dir = ROOT / "simulation" / "scheduling"
+    forbidden_names = {"lamp", "custodian", "lamp_request", "plan_reply", "request_code",
+                       "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "A01", "A02", "A03"}
+    for py in sorted(pkg_dir.glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                mod_names = []
+                if isinstance(node, ast.ImportFrom):
+                    mod_names.append(node.module or "")
+                else:
+                    mod_names.extend(a.name for a in node.names)
+                for mn in mod_names:
+                    assert "tests" not in mn and "fixture" not in mn and "scenarios" not in mn and "pr10_acceptance" not in mn, \
+                        f"字段 S27_no_test_import 生产文件 {py.name} 禁止 import 测试/夹具/参照：{mn}"
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert node.value not in forbidden_names, \
+                    f"字段 S27_no_literal_dispatch 生产文件 {py.name} 出现案例/人物/灯专属字面量 {node.value!r}"
+            if isinstance(node, ast.Compare):
+                for comp in [node.left, *node.comparators]:
+                    if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                        assert comp.value not in {"a", "b", "c"}, \
+                            f"字段 S27_no_person_compare 生产文件 {py.name} 出现按单字母人物分派的比较：{comp.value}"
+
+    # 类级真实调用追踪：任何 runner 对 review/preview_step/commit_step/deliver_due/advance_clock 的真实调用都必须经过原方法
+    real_calls = {"review": [], "preview_step": [], "commit_step": [], "deliver_due": [], "advance_clock": []}
+    orig_cls = {
+        "review": PlanSession.review, "preview_step": PlanSession.preview_step, "commit_step": PlanSession.commit_step,
+        "deliver_due": Branch.deliver_due, "advance_clock": Branch.advance_clock,
+    }
+
+    def wrap_cls(key, orig):
+        def wrapped(self, *args, **kw):
+            subj = getattr(self, "subject_id", None) or getattr(self, "history_id", None)
+            arg0 = args[0] if args else None
+            real_calls[key].append((str(subj), arg0 if isinstance(arg0, (str, int, float)) else type(arg0).__name__))
+            return orig(self, *args, **kw)
+        return wrapped
+
+    for k, orig in orig_cls.items():
+        setattr((PlanSession if k in ("review", "preview_step", "commit_step") else Branch), k, wrap_cls(k, orig))
+    try:
+        doc = _load_pr10_json()
+        env = {**doc["defaults"]}
+        mgr, br, rcfg, sched = sfx.build_lamp_setup(env, history_id="hist-s27-traced")
+        r = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=sched)
+        rep = r.run_until(4, budget=1000)
+        assert rep.counts["review_calls"] == len(real_calls["review"]) and rep.counts["review_calls"] > 0, \
+            f"字段 S27_real_call_trace review 自报计数须等于真实类方法调用数：{rep.counts['review_calls']} vs {len(real_calls['review'])}"
+        assert rep.counts["preview_calls"] == len(real_calls["preview_step"]) and rep.counts["preview_calls"] > 0
+        assert rep.counts["commit_calls"] == len(real_calls["commit_step"]) and rep.counts["commit_calls"] > 0
+        assert rep.counts["deliver_due_calls"] == len(real_calls["deliver_due"]) and rep.counts["deliver_due_calls"] > 0
+        assert rep.counts["advance_clock_calls"] == len(real_calls["advance_clock"]) and rep.counts["advance_clock_calls"] > 0
+        base_actual = sfx.business_actual(br, r.session)
+        base_biz = _biz_trace_from_audit(r.audit_log(), br, r.session)
+    finally:
+        for k, orig in orig_cls.items():
+            setattr((PlanSession if k in ("review", "preview_step", "commit_step") else Branch), k, orig)
+
+    # 增加空闲主体：座位插在 a、b 之间，分别测「非决策者空闲席」与「决策者但无触发目标空闲席」
+    from simulation.motivation import SubjectProfile
+    from dataclasses import replace as dc_replace
+    for include_in_decision in (False, True):
+        mgr2, br2, rcfg_base, sched2 = sfx.build_lamp_setup(env, history_id=f"hist-s27-idle-{include_in_decision}")
+        scfg0 = rcfg_base.session_config
+        prof_c = SubjectProfile("c", roles=("observer-idle",), known_object_ids=("lamp",),
+                                sources=(("role_institution", "idle-c"),))
+        scfg_idle = dc_replace(scfg0, profiles=tuple(list(scfg0.profiles) + [prof_c]),
+                               goal_templates_by_subject=tuple(list(scfg0.goal_templates_by_subject) + [("c", ())]))
+        seats_idle = ("a", "c", "b")
+        dec_idle = ("a", "c", "b") if include_in_decision else ("a", "b")
+        rcfg_idle = RunnerConfig(session_config=scfg_idle, seats=seats_idle, decision_subjects=dec_idle)
+        ri = WorldRunner.start(mgr2, str(br2.history_id), config=rcfg_idle, schedule=sched2)
+        ri.run_until(4, budget=1000)
+        assert sfx.business_actual(br2, ri.session) == base_actual, \
+            f"字段 idle_subject_invariance 增加空闲主体不得改变他人消息/尝试/交接/最终保管人：{sfx.business_actual(br2, ri.session)} vs {base_actual}"
+        biz_idle = _biz_trace_from_audit(ri.audit_log(), br2, ri.session)
+        ab_turns_base = [t for t in base_biz["turns"] if t[0] in ("a", "b")]
+        ab_turns_idle = [t for t in biz_idle["turns"] if t[0] in ("a", "b")]
+        assert ab_turns_idle == ab_turns_base, \
+            f"字段 idle_subject_invariance 增加空闲席不得改变 a/b 的实际回合序列：{ab_turns_idle} vs {ab_turns_base}"
+
+
+def check_c01_idle_span_cost():
+    from simulation.scheduling.report import measure_peak_memory
+    rows = []
+    for far in (10, 1000000):
+        m, b, rcfg = sfx.build_local_wake_env(2, prefix=f"far{str(far)[0]}_")
+        from simulation.scheduling import ExternalInput
+        sched = (ExternalInput.time_signal(f"far-signal-{far}", far, tuple(rcfg.seats[:1])),)
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+        rep = r.run_until(far, budget=500)
+        wall_only = rep.researcher["cost"]["wall_seconds"]
+        # 内存跟踪独立另跑一次（不混入正常耗时测量）
+        m2, b2, rcfg2 = sfx.build_local_wake_env(2, prefix=f"mem{str(far)[0]}_")
+        sched2 = (ExternalInput.time_signal(f"far-signal-mem-{far}", far, tuple(rcfg2.seats[:1])),)
+        _, peak_bytes = measure_peak_memory(lambda: (WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2), None)[0].run_until(far, budget=500))
+        adv_targets = [e["to"] for e in r.audit_log() if e["kind"] == "advance_clock"]
+        row = {
+            "span_to": far, "now": rep.now, "advance_clock_calls": rep.counts["advance_clock_calls"],
+            "long_jump_count": sum(1 for x in adv_targets if x > 5 and x == far),
+            "deliver_due_calls": rep.counts["deliver_due_calls"],
+            "review_calls_total": rep.counts["review_calls"],
+            "due_items_after": rep.pending_count,
+            "observation_scans": rep.counts["observation_scans"],
+            "wall_seconds": round(wall_only, 6), "peak_bytes_memrun": peak_bytes,
+        }
+        assert rep.now == far and row["long_jump_count"] == 1 and adv_targets == [far], \
+            f"字段 C01_single_jump 单个未来时点只应一次空档推进直达该时点：adv={adv_targets}"
+        rows.append(row)
+    assert rows[0]["advance_clock_calls"] == rows[1]["advance_clock_calls"], \
+        f"字段 C01_span_invariance 跨度从 10 改到 1,000,000 推进次数必须不变：{rows}"
+    PR10_COST_RESULTS["idle_span"] = rows
+
+
+def check_c02_local_wake_scaling():
+    from simulation.scheduling import ExternalInput
+    from simulation.scheduling.report import measure_peak_memory
+    rows = []
+    for n in (4, 32, 128):
+        m, b, rcfg = sfx.build_local_wake_env(n, prefix="lw")
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=())
+        rep_init = r.run_until(1, budget=n * 40)
+        init_turns = sum(1 for e in r.audit_log() if e.get("kind") == "turn")
+        assert init_turns == n, f"字段 C02_initial_takeover N={n} 初次接管每人至多一次初审，应 N={n} 实际 {init_turns}"
+        target = rcfg.seats[n // 2]
+        r.enqueue(ExternalInput.message(f"local-only-{n}", 2, target, "external-sender",
+                                        (("need_signal", "obj", "go", False, 2),), deliver_at=2, source="exp"))
+        turns_before = sum(1 for e in r.audit_log() if e.get("kind") == "turn")
+        rev_spy = []
+        orig_rev = r.session.review
+        def rev_w(sid, _orig=orig_rev, **kw):
+            rev_spy.append(sid)
+            return _orig(sid, **kw)
+        r.session.review = rev_w
+        rep_st = r.run_until(2, budget=100)
+        turns_after = sum(1 for e in r.audit_log() if e.get("kind") == "turn")
+        r.session.review = orig_rev
+        steady_turns = turns_after - turns_before
+        assert steady_turns == 1 and rev_spy == [target], \
+            f"字段 review_count N={n} 稳态单封定向信只应重审 1 名收件人 {target}：turns={steady_turns} rev={rev_spy}"
+        rows.append({
+            "n_subjects": n, "initial_turns": init_turns, "steady_review_turns": steady_turns,
+            "steady_scanned_subjects": rep_st.counts["observation_scans"],
+            "steady_review_calls": rep_st.counts["review_calls"],
+            "wall_seconds_total": round(rep_init.researcher["cost"]["wall_seconds"] + rep_st.researcher["cost"]["wall_seconds"], 6),
+            "queue_peak": r.metrics["queue_peak"],
+        })
+    PR10_COST_RESULTS["local_wake"] = rows
+
+
+def check_c03_merged_wake_scaling():
+    from simulation.scheduling import ExternalInput
+    rows = []
+    for k in (1, 8, 32):
+        m, b, rcfg = sfx.build_local_wake_env(1, prefix="mg")
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=())
+        r.run_until(1, budget=50)
+        target = rcfg.seats[0]
+        for j in range(k):
+            r.enqueue(ExternalInput.message(f"merge-{k}-{j}", 2, target, "external-sender",
+                                            (("merge_note", f"item-{j}", "ok", False, 2),),
+                                            deliver_at=2, source="exp", source_seq=j))
+        t_before = sum(1 for e in r.audit_log() if e.get("kind") == "turn")
+        rep = r.run_until(2, budget=200)
+        turns = [e for e in r.audit_log() if e.get("kind") == "turn"][t_before:]
+        assert len(turns) == 1, f"字段 review_count 同刻 k={k} 封信同批到达后收件人只应重审一次：{len(turns)}"
+        refs_len = len(turns[0]["wake_basis"]["refs"])
+        # 直接统计该收件人在时钟 2 新投递成功的消息数（不含 T1 初始：T1 无投递）
+        delivered_at_2 = [d for d in b.cognition.deliveries() if d.status == "delivered" and d.delivered_at == 2 and d.receiver == target]
+        assert len(delivered_at_2) == k and refs_len == k, \
+            f"字段 C03_merge_counts k={k} 投递数与合并观察依据数都应为 k：delivered={len(delivered_at_2)} refs={refs_len}"
+        rows.append({
+            "k_messages": k, "delivered_count": len(delivered_at_2), "steady_review_turns": len(turns),
+            "merged_wake_ref_count": refs_len, "deliver_due_calls_in_steady_call": rep.counts["deliver_due_calls"],
+            "wall_seconds_steady": round(rep.researcher["cost"]["wall_seconds"], 6),
+            "queue_peak": r.metrics["queue_peak"],
+        })
+    PR10_COST_RESULTS["merged_wake"] = rows
+
+
+def check_c04_segmented_cost_modes():
+    doc = _load_pr10_json()
+    out = {}
+    for case_id in ("S01", "S02"):
+        spec = next(c for c in doc["cases"] if c["id"] == case_id)
+        env = {**doc["defaults"], **spec["overrides"]}
+        rows = []
+        for mode in ("one_shot", "unit_step", "alt_013", "per_time"):
+            # 时间测量不带 tracemalloc
+            mgr, br, rcfg, sched = sfx.build_lamp_setup(env, history_id=f"hist-c04-{case_id}-{mode}")
+            r = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=sched)
+            wall_runs = []
+
+            def drive_once():
+                if mode == "one_shot":
+                    r.run_until(4, budget=10000)
+                elif mode == "unit_step":
+                    for _ in range(500):
+                        rep = r.step()
+                        if rep.stop_reason == "quiescent" and rep.work_used == 0:
+                            break
+                elif mode == "alt_013":
+                    bs = (0, 1, 3)
+                    for i in range(1000):
+                        rep = r.run_until(4, budget=bs[i % 3])
+                        if rep.now == 4 and rep.stop_reason in ("horizon_reached", "quiescent") and rep.work_used == 0:
+                            break
+                else:
+                    for t in (1, 2, 3, 4):
+                        r.run_until(t, budget=2000)
+                return True
+
+            import time as _time
+            t0 = _time.perf_counter()
+            drive_once()
+            wall_no_trace = _time.perf_counter() - t0
+
+            # 独立跑一次记录内存峰值
+            from simulation.scheduling.report import measure_peak_memory
+            mgr2, br2, rcfg2, sched2 = sfx.build_lamp_setup(env, history_id=f"hist-c04-mem-{case_id}-{mode}")
+            r2 = WorldRunner.start(mgr2, str(br2.history_id), config=rcfg2, schedule=sched2)
+            def drive_mem():
+                if mode == "one_shot":
+                    r2.run_until(4, budget=10000)
+                elif mode == "unit_step":
+                    for _ in range(500):
+                        rep = r2.step()
+                        if rep.stop_reason == "quiescent" and rep.work_used == 0:
+                            break
+                elif mode == "alt_013":
+                    bs = (0, 1, 3)
+                    for i in range(1000):
+                        rep = r2.run_until(4, budget=bs[i % 3])
+                        if rep.now == 4 and rep.stop_reason in ("horizon_reached", "quiescent") and rep.work_used == 0:
+                            break
+                else:
+                    for t in (1, 2, 3, 4):
+                        r2.run_until(t, budget=2000)
+            _, peak_b = measure_peak_memory(drive_mem)
+            m = r.metrics
+            rows.append({
+                "mode": mode, "business_trace_hash": digest(_biz_trace_from_audit(r.audit_log(), br, r.session)),
+                "reviews": m["reviews"], "previews": m["previews"], "commits": m["commits"],
+                "deliver_due_calls": m["deliver_due_calls"], "advance_clock_calls": m["advance_clock_calls"],
+                "queue_peak": m["queue_peak"], "wall_seconds_no_tracemalloc": round(wall_no_trace, 6),
+                "peak_bytes_separate_memrun": peak_b,
+            })
+        hashes = {x["business_trace_hash"] for x in rows}
+        assert len(hashes) == 1, f"字段 C04_cost_modes_biz_equal {case_id} 四模式业务摘要哈希必须相同：{hashes}"
+        assert len({x["reviews"] for x in rows}) == 1 and len({x["commits"] for x in rows}) == 1, \
+            f"字段 C04_extra_calls {case_id} 四模式真实 review/commit 总次数应一致（额外调用来自分段入口本身不计业务重审）"
+        out[case_id] = rows
+    PR10_COST_RESULTS["segmented_modes"] = out
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -1578,6 +1846,11 @@ CHECKS = [
     ('S23 T1 稳定保存分叉改期与恢复连续一致', check_s23_t1_stable_fork_reschedule_and_restore_continuity),
     ('S24 配套包四类语义篡改与身份重复拒绝', check_s24_bundle_semantic_tamper_and_identity_rejections),
     ('S25 冻结归档旧引用拒写与半轮缺包保护', check_s25_freeze_archive_old_ref_reject_and_half_save_guards),
+    ('S27 反硬编码真实调用追踪与空闲主体隔离', check_s27_no_case_dispatch_real_calls_traced_and_idle_subject),
+    ('C01 空闲跨度单次推进与内存分测小实验', check_c01_idle_span_cost),
+    ('C02 局部唤醒初审与稳态单人重审小实验', check_c02_local_wake_scaling),
+    ('C03 多信同批合并一次重审小实验', check_c03_merged_wake_scaling),
+    ('C04 分段续跑成本与队列峰值对照小实验', check_c04_segmented_cost_modes),
 ]
 
 
