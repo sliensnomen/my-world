@@ -243,3 +243,173 @@ def build_archive_inquiry_env(*, subject_p="ren", subject_q="yun", topic_id="jad
         "t_q_due": t_q_due, "t_p_due": t_p_due, "t_start": t_start, "template_prefix": template_prefix,
     }
     return mgr, br, rcfg, meta
+
+
+def build_rotation_env(*, subjects=("s1", "s2", "s3"), seats=None, shuffle_cfg=False,
+                       times=(1, 2, 3), deliver_later=999):
+    """多主体在多个时点同批被外部新信号唤醒，各执行一个计划消息发送；模板发送后回到等待门（不自激）。"""
+    from simulation.motivation import GoalTemplate, MethodInfo, MotivationStrategy, SubjectProfile
+    from simulation.planning import SessionConfig
+
+    subjects = tuple(subjects)
+    seats = tuple(seats) if seats is not None else subjects
+    mgr, br, _ = fx.make_lamp_world(history_id=f"hist-rot-{digest([list(subjects), list(seats)])[:12]}")
+    # 移除 lamp 世界自带的 a/b 目标影响：使用独立 profiles/goal_templates 仅含 subjects（lamp 世界卡片仍含 a/b 实体作发送者）
+    w = Window(times[0], max(times) + 5, duration=0, deadline_basis="departure")
+    n_stages = len(times)
+    gt_list = []
+    # 为简洁统一让所有 send 方法共享同一个 action_type 与 binding（模板图与 method_id 各不相同）
+    methods = []
+    kms = []
+    for idx, sid in enumerate(subjects):
+        mid = f"{sid}_m1"
+        m_obj = MethodInfo(mid, "rotation_ping", w, duration=1, required_role="r", label=mid,
+                           permission_authority="self",
+                           params=(("receiver", subjects[(idx + 1) % len(subjects)]), ("item", "lamp"),
+                                   ("request_code", "$param:request_code"), ("deliver_at", deliver_later)))
+        methods.append(m_obj)
+        kms.append(KnownMethod("rotation_ping", mid, w,
+                               params_template=tuple((pn, "literal", (pv,)) for pn, pv in m_obj.params)))
+    binding = EffectBinding(
+        action_type="rotation_ping", kind="message",
+        param_keys=("receiver", "item", "request_code", "deliver_at"), receiver_param="receiver",
+        claims=(("notify_ping", "$param:item", "$param:request_code", False),),
+        update_mode="accept", deliver_offset=1)
+
+    reg = TemplateRegistry(methods=tuple(methods), bindings=(binding,))
+    for idx, sid in enumerate(subjects):
+        gt = GoalTemplate(f"gt-{sid}", 1, "achieve", "notify_state", "done", f"prio-{idx}", "role_institution",
+                          trigger_beliefs=(("duty_ping", "job", "go"),), deadline_from="explicit",
+                          explicit_deadline=max(times) + 10, method_ids=(f"{sid}_m1",))
+        gt_list.append((sid, gt))
+        nodes = []
+        for k in range(n_stages):
+            send_id = f"n_send_{k + 1}"
+            next_id = f"n_await_{k + 2}" if k + 1 < n_stages else "n_end"
+            nodes.append(Node(send_id, "send", next=next_id, method_id=f"{sid}_m1", action_type="rotation_ping"))
+            if k + 1 < n_stages:
+                g_wake = Guard(f"g-wake-{sid}-{k + 2}", "belief_is",
+                               (("axis", "tick_stage"), ("subject", str(times[k + 1])), ("value", "yes")))
+                nodes.append(Node(next_id, "await", next=f"n_send_{k + 2}", wake_guards=(g_wake,), timeout_at=None))
+        nodes.append(Node("n_end", "end", end_reason="rotation_chain_done"))
+        tpl = PlanTemplate(template_id=f"pt-{sid}", version=1, owner_role="r", goal_template_id=gt.template_id,
+                           entry="n_send_1", nodes=tuple(nodes))
+        reg.register(tpl)
+
+    profs = tuple(SubjectProfile(sid, roles=("r",), known_object_ids=("lamp",), sources=(("role_institution", sid),))
+                  for sid in subjects)
+    profiles_t = profs
+    gts_t = tuple((sid, (gt,)) for sid, gt in gt_list)
+    rep_t = tuple((sid, f"pt-{sid}", 1, "init", "rot-lib") for sid in subjects)
+    if shuffle_cfg:
+        profiles_t = tuple(reversed(profiles_t))
+        gts_t = tuple(reversed(gts_t))
+        rep_t = tuple(reversed(rep_t))
+        methods = list(reversed(methods))
+        kms = list(reversed(kms))
+    scfg = SessionConfig(
+        profiles=profiles_t, goal_templates_by_subject=gts_t, methods=tuple(methods), known_methods=tuple(kms),
+        strategy=MotivationStrategy(failure_policy="keep_goal", inertia_on_tie=True),
+        plan_registry=reg, bindings=(binding,), repertoire=rep_t, time_capacity=1)
+    # 初始任务信念注入每个主体本人视图，T1 初次接管即可采纳目标
+    for sid in subjects:
+        br.grant_initial(sid, [BeliefClaim("duty_ping", "job", "go", False, times[0])], at_time=times[0])
+    from simulation.scheduling import ExternalInput, RunnerConfig
+    schedule = []
+    for t_idx in range(1, len(times)):
+        tt = times[t_idx]
+        for s_idx, sid in enumerate(subjects):
+            schedule.append(ExternalInput.message(
+                f"tick-{tt}-{sid}", tt, sid, "env-clock",
+                (("tick_stage", str(tt), "yes", False, tt),), source="tick", source_seq=s_idx, deliver_at=tt))
+    rcfg = RunnerConfig(session_config=scfg, seats=seats, decision_subjects=seats)
+    return mgr, br, rcfg, tuple(schedule)
+
+
+def build_same_time_letter_env():
+    """u1 在 T1 发送 deliver_at=1（同刻到期）的信给 u2；u2 也在 T1 有初次接管回合。用于验证同刻新发信下一轮③才投递。"""
+    from simulation.motivation import GoalTemplate, MethodInfo, MotivationStrategy, SubjectProfile
+    from simulation.planning import SessionConfig
+
+    m, b, _ = fx.make_lamp_world(history_id="hist-same-time-letter")
+    w = Window(1, 1, duration=0, deadline_basis="departure")
+    # u2 使用 lamp 世界已有角色之外的独立配置：为 u1/u2 构造轻量主体卡片? 直接用已有 b 作为接收者（重命名语义清晰）
+    # 为避免不存在实体卡片疑虑，直接用 lamp 世界的 a 作发送者、b 作接收者，但 b 不采用 lamp 原目标模板（空模板组）
+    prof_u1 = SubjectProfile("a", roles=("r",), known_object_ids=("lamp", "b"), sources=(("role_institution", "s"),))
+    prof_u2 = SubjectProfile("b", roles=("r",), known_object_ids=("lamp", "a"), sources=(("role_institution", "s"),))
+    m1_b = MethodInfo("a_ping", "same_tick_ping", w, duration=1, required_role="r", label="a_ping",
+                      permission_authority="self",
+                      params=(("receiver", "b"), ("item", "lamp"),
+                              ("request_code", "$param:request_code"), ("deliver_at", 1)))
+    gt1_b = GoalTemplate("gt-a-ping", 1, "achieve", "notify_state", "done", "prio-a-ping", "role_institution",
+                         trigger_beliefs=(("duty_ping", "job", "go"),), deadline_from="explicit", explicit_deadline=4,
+                         method_ids=("a_ping",))
+    b1_b = EffectBinding(action_type="same_tick_ping", kind="message",
+                         param_keys=("receiver", "item", "request_code", "deliver_at"), receiver_param="receiver",
+                         claims=(("notify_ping", "$param:item", "$param:request_code", False),), update_mode="accept")
+    tpl1_b = PlanTemplate(template_id="pt-a-ping", version=1, owner_role="r", goal_template_id=gt1_b.template_id,
+                          entry="n_send", nodes=(Node("n_send", "send", next="n_end", method_id="a_ping", action_type="same_tick_ping"),
+                                                 Node("n_end", "end", end_reason="ping_sent")))
+    reg2 = TemplateRegistry(methods=(m1_b,), bindings=(b1_b,))
+    reg2.register(tpl1_b)
+    b.grant_initial("a", [BeliefClaim("duty_ping", "job", "go", False, 1)], at_time=1)
+    scfg = SessionConfig(
+        profiles=(prof_u1, prof_u2), goal_templates_by_subject=(("a", (gt1_b,)), ("b", ())),
+        methods=(m1_b,), known_methods=(KnownMethod("same_tick_ping", "a_ping", w,
+                     params_template=tuple((k, "literal", (v,)) for k, v in m1_b.params)),),
+        strategy=MotivationStrategy(failure_policy="keep_goal", inertia_on_tie=True),
+        plan_registry=reg2, bindings=(b1_b,), repertoire=(("a", "pt-a-ping", 1, "init", "lib"),),
+        time_capacity=1)
+    from simulation.scheduling import RunnerConfig
+    rcfg = RunnerConfig(session_config=scfg, seats=("a", "b"), decision_subjects=("a", "b"))
+    return m, b, rcfg
+
+
+def build_contention_env():
+    """同一保管人 b 先后两个独立目标争用同一物品 lamp：T2 转给 a，T3 另一目标再尝试转给 c。"""
+    w = Window(2, 4, duration=0, deadline_basis="departure")
+    m, b, _ = fx.make_lamp_world(history_id="hist-contention-b")
+    m_ba = MethodInfo("b_hand_a", "custody_transfer", w, duration=1, required_role="holder", label="b_hand_a",
+                      permission_authority="self", params=(("receiver", "a"), ("item", "lamp"), ("location", "office")))
+    m_bc = MethodInfo("b_hand_c", "custody_transfer", w, duration=1, required_role="holder", label="b_hand_c",
+                      permission_authority="self", params=(("receiver", "c"), ("item", "lamp"), ("location", "office")))
+    gt_ba = GoalTemplate("gt-b-a", 1, "achieve", "custodian", "a", "prio-b-a", "role_institution",
+                         trigger_beliefs=(("go_signal_a", "lamp", "go"),), deadline_from="explicit",
+                         explicit_deadline=4, method_ids=("b_hand_a",))
+    gt_bc = GoalTemplate("gt-b-c", 1, "achieve", "custodian", "c", "prio-b-c", "role_institution",
+                         trigger_beliefs=(("go_signal_c", "lamp", "go"),), deadline_from="explicit",
+                         explicit_deadline=4, method_ids=("b_hand_c",))
+    b_cust = EffectBinding(action_type="custody_transfer", kind="event",
+                           param_keys=("receiver", "item", "location"), receiver_param="receiver",
+                           item_param="item", location_param="location")
+    tpl_ba = PlanTemplate(template_id="pt-ba", version=1, owner_role="holder", goal_template_id="gt-b-a", entry="n1",
+                          nodes=(Node("n1", "attempt", next="n_end1", method_id="b_hand_a", action_type="custody_transfer"),
+                                 Node("n_end1", "end", end_reason="done_ba")))
+    tpl_bc = PlanTemplate(template_id="pt-bc", version=1, owner_role="holder", goal_template_id="gt-b-c", entry="n2",
+                          nodes=(Node("n2", "attempt", next="n_end2", method_id="b_hand_c", action_type="custody_transfer"),
+                                 Node("n_end2", "end", end_reason="done_bc")))
+    reg = TemplateRegistry(methods=(m_ba, m_bc), bindings=(b_cust,))
+    reg.register(tpl_ba)
+    reg.register(tpl_bc)
+    from simulation.motivation import Responsibility
+    from simulation.planning import SessionConfig
+    prof_b = SubjectProfile("b", roles=("holder",), known_object_ids=("lamp", "a", "c", "office"),
+                            responsibilities=(Responsibility("resp-l", "灯职责", "lamp", 4),),
+                            sources=(("role_institution", "b"),))
+    scfg = SessionConfig(
+        profiles=(prof_b,), goal_templates_by_subject=(("b", (gt_ba, gt_bc)),), methods=(m_ba, m_bc),
+        known_methods=tuple(KnownMethod("custody_transfer", mm.method_id, w,
+                                        params_template=tuple((k, "literal", (v,)) for k, v in mm.params))
+                            for mm in (m_ba, m_bc)),
+        strategy=MotivationStrategy(failure_policy="keep_goal", inertia_on_tie=True),
+        plan_registry=reg, bindings=(b_cust,), repertoire=(("b", "pt-ba", 1, "init", "lib"),
+                                                           ("b", "pt-bc", 1, "init", "lib")), time_capacity=1)
+    from simulation.scheduling import ExternalInput, RunnerConfig
+    rcfg = RunnerConfig(session_config=scfg, seats=("b",))
+    sched = (
+        ExternalInput.message("go-a", 2, "b", "a", (("go_signal_a", "lamp", "go", False, 2),),
+                              deliver_at=2, source="test"),
+        ExternalInput.message("go-c", 3, "b", "a", (("go_signal_c", "lamp", "go", False, 3),),
+                              deliver_at=3, source="test"),
+    )
+    return m, b, rcfg, sched

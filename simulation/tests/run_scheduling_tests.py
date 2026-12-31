@@ -5,8 +5,12 @@ Q01 起为模型与纯队列单测，S01 起对应 PR10 独立验收表；支持
 """
 from __future__ import annotations
 
+import json
+import math
+import operator
 import os
 import sys
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -355,6 +359,939 @@ def check_s09_non_custody_archive_scheduler_wakeup():
         assert len(msg_rcpts) == 2, f"字段 S09_two_messages 应恰有两封计划信件（询问+回信）：{len(msg_rcpts)}"
 
 
+# ---- 阶段 3：时间/可见性/同刻/席位/竞争/预算/异常恢复 ----------------------------------------
+
+def _plain_local(v):
+    from collections.abc import Mapping
+    if isinstance(v, Mapping):
+        return {k: _plain_local(val) for k, val in v.items()}
+    if isinstance(v, (tuple, list)):
+        return [_plain_local(x) for x in v]
+    return v
+
+
+def _biz_trace_from_audit(audit_entries, branch, session):
+    turns = []
+    for e in audit_entries:
+        if e.get("kind") == "turn":
+            turns.append((
+                e["subject_id"], e["clock_now"], e["perceived_time"], e["round_no"],
+                e["selection_type"], e["wait_reason"], e["end_reason"], e["guard_status"],
+                tuple(tuple(x) for x in (e["action_params"] or ())),
+                e["commit_outcome"], e["commit_executed"], e["receipt_result"], e["receipt_kind"],
+            ))
+    ordered_turn_subjects = [t[0] for t in turns]
+    msg_rcpts = [(r.action["action_type"], r.action["actor"], tuple(sorted(r.action["params"])),
+                  r.result, r.clock_now) for r in session.plan_book.receipts if r.effect_kind == "message"]
+    ev_records = [(rec.proposal.event_type, rec.proposal.actor, rec.proposal.participant("receiver"),
+                   tuple(rec.proposal.objects), rec.proposal.location, rec.proposal.at)
+                  for rec in branch.runtime.execution_records()]
+    ev_rcpts = [(r.result, r.clock_now) for r in session.plan_book.receipts if r.effect_kind == "event"]
+    goals = {}
+    for sid, led in sorted(session.goal_book.ledgers.items()):
+        goals[sid] = tuple((e.state, e.subjective_satisfied.value, e.progress_status.value,
+                            e.pursuing, e.end_reason) for e in led.entries)
+    from simulation.execution import EffectiveWorld
+    cust = EffectiveWorld(branch.runtime).effective("custodian", "lamp").value
+    return {
+        "ordered_turns": ordered_turn_subjects,
+        "turns": turns,
+        "msg_rcpts": msg_rcpts,
+        "ev_records": ev_records,
+        "ev_rcpts": ev_rcpts,
+        "goals": goals,
+        "custodian": cust,
+    }
+
+
+def _first_actor_by_round_from_audit(audit_entries):
+    by_round = {}
+    order_keys = []
+    for e in audit_entries:
+        if e.get("kind") != "turn":
+            continue
+        k = (e["clock_now"], e.get("round_no"))
+        if k not in by_round:
+            by_round[k] = []
+            order_keys.append(k)
+        by_round[k].append(e["subject_id"])
+    keys_sorted = sorted(by_round)
+    return [by_round[k][0] for k in keys_sorted], [by_round[k] for k in keys_sorted]
+
+
+def check_s10_delivery_timing_learned_time_and_first_review():
+    # 1) 提前（早到期先投递）：deliver_at=2 的信在 T2 投递，远早于 T4 信号
+    m, b, _ = fx.make_lamp_world(history_id="hist-s10-early")
+    b.send_message(message_id="m-early", sender="b", receiver="a",
+                   claims=(BeliefClaim("timing_note", "lamp", "early_v", False, 2),),
+                   deliver_at=2, sent_time=1, update_mode="accept")
+    b.advance_clock(1)  # 保持在 T1 锚定
+    from simulation.scheduling import ExternalInput
+    rcfg = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("a", "b"))
+    sched = (ExternalInput.time_signal("sig-t4-early", 4, ("a",)),)
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    view_at_first_review = []
+    orig_review = r.session.review
+    def review_wrap(sid, **kw):
+        if sid == "a" and b.runtime.clock().now >= 2 and not view_at_first_review:
+            view_at_first_review.append(b.cognition.view_for("a"))
+        return orig_review(sid, **kw)
+    r.session.review = review_wrap
+    rep = r.run_until(4, budget=300)
+    ds = [d for d in b.cognition.deliveries() if d.message_id == "m-early"]
+    assert ds and ds[0].delivered_at == 2 and ds[0].deliver_at == 2, f"字段 learned_time 早到期消息投递时间异常：{ds}"
+    o_early = [o for o in b.cognition.view_for("a").observations
+               if any(c[0] == "timing_note" for c in o.content[0][1])]
+    # o.content 为 tuple pairs；用直接 beliefs/obs 摘要核对 learned_time
+    obs_rows = [(o.obs_id, o.learned_time, o.content) for o in b.cognition.view_for("a").observations]
+    early_obs = [t for t in obs_rows if "early_v" in json.dumps(t[2], ensure_ascii=False)]
+    assert early_obs and all(t[1] == 2 for t in early_obs), \
+        f"字段 learned_time 提前/早到期投递的实际 learned_time 应为 2：{early_obs}"
+    assert view_at_first_review and "early_v" in json.dumps(view_at_first_review[0].to_dict(), ensure_ascii=False), \
+        "字段 first_review_visible_set 首次审议前视图必须已包含本次已投递材料"
+
+    # 2) 截止同刻与迟到：世界在 T3，预先存在 deliver_at=2（迟到）与 deliver_at=3（截止同刻）两条 pending
+    m2, b2, _ = fx.make_lamp_world(history_id="hist-s10-due-late")
+    b2.send_message(message_id="m-late", sender="b", receiver="a",
+                    claims=(BeliefClaim("timing_note", "lamp", "late_v", False, 1),),
+                    deliver_at=2, sent_time=1, update_mode="accept")
+    b2.send_message(message_id="m-same", sender="b", receiver="a",
+                    claims=(BeliefClaim("timing_note", "lamp", "same_v", False, 1),),
+                    deliver_at=3, sent_time=1, update_mode="accept")
+    b2.advance_clock(3)
+    rcfg2 = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("a", "b"))
+    sched2 = (ExternalInput.time_signal("sig-t5-late", 5, ("a",)),)
+    r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    seq_events = []
+    orig_deliver2 = b2.deliver_due
+    orig_rev2 = r2.session.review
+    rev_views_2 = []
+    def del_wrap2(*a2, **k2):
+        ret = orig_deliver2(*a2, **k2)
+        seq_events.append(("deliver", b2.runtime.clock().now, ret))
+        return ret
+    def rev_wrap2(sid, **kw):
+        if sid == "a" and not rev_views_2:
+            rev_views_2.append(b2.cognition.view_for("a"))
+        seq_events.append(("review_a", b2.runtime.clock().now))
+        return orig_rev2(sid, **kw)
+    b2.deliver_due = del_wrap2
+    r2.session.review = rev_wrap2
+    rep2 = r2.run_until(5, budget=300)
+    dmap = {d.message_id: d for d in b2.cognition.deliveries() if d.message_id in ("m-late", "m-same")}
+    assert dmap["m-late"].deliver_at == 2 and dmap["m-late"].delivered_at == 3, \
+        f"字段 learned_time 迟到消息 deliver_at=2 实际 learned/delivered 应为 3：{dmap['m-late']}"
+    assert dmap["m-same"].deliver_at == 3 and dmap["m-same"].delivered_at == 3, \
+        f"字段 learned_time 截止同刻消息 deliver_at=3 实际 learned/delivered 应为 3：{dmap['m-same']}"
+    obs2 = [(o.learned_time, o.content) for o in b2.cognition.view_for("a").observations]
+    lt = [t[0] for t in obs2 if "late_v" in json.dumps(t[1], ensure_ascii=False)]
+    st = [t[0] for t in obs2 if "same_v" in json.dumps(t[1], ensure_ascii=False)]
+    assert lt == [3] and st == [3], f"字段 learned_time 两条消息观察 learned_time 应为 [3]/[3]：{lt}/{st}"
+    assert rev_views_2 and "late_v" in json.dumps(rev_views_2[0].to_dict(), ensure_ascii=False) and \
+        "same_v" in json.dumps(rev_views_2[0].to_dict(), ensure_ascii=False), \
+        "字段 first_review_visible_set 迟到与同刻材料合并投递后首次审议前必须同时可见"
+    idx_d = next(i for i, e in enumerate(seq_events) if e[0] == "deliver" and e[1] == 3 and e[2] >= 2)
+    idx_r = next(i for i, e in enumerate(seq_events) if e[0] == "review_a")
+    assert idx_d < idx_r, f"字段 first_review_visible_set 必须整批投递完成后才首次审议：{seq_events[:5]}"
+
+
+def check_s11_conflicting_batch_one_review_and_both():
+    from simulation.scheduling import ExternalInput
+    m, b, _ = fx.make_lamp_world(history_id="hist-s11-conflict")
+    rcfg = RunnerConfig(session_config=fx.build_session_config("cooperate"), seats=("a", "b"))
+    sched = (
+        ExternalInput.message("conf-1", 2, "a", "b", (("custodian", "lamp", "a", False, 2),),
+                              update_mode="keep_conflict", deliver_at=2, source_seq=1),
+        ExternalInput.message("conf-2", 2, "a", "b", (("custodian", "lamp", "b", False, 2),),
+                              update_mode="keep_conflict", deliver_at=2, source_seq=2),
+    )
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    reviews_a_t2 = []
+    orig_rev = r.session.review
+    def rev_w(sid, **kw):
+        if sid == "a" and b.runtime.clock().now == 2:
+            v = b.cognition.view_for("a")
+            msg_obs = len([o for o in v.observations if o.observation_type == "directed_message"])
+            reviews_a_t2.append((v.belief_status("custodian", "lamp", "a").value,
+                                 v.belief_status("custodian", "lamp", "b").value, msg_obs))
+        return orig_rev(sid, **kw)
+    r.session.review = rev_w
+    r.run_until(2, budget=200)
+    assert len(reviews_a_t2) == 1, f"字段 review_count 同批两封冲突信对同一收件人只应审议一次：{reviews_a_t2}"
+    st_a, st_b, msg_obs = reviews_a_t2[0]
+    assert st_a == "Both" and st_b == "Both" and msg_obs >= 2, \
+        f"字段 first_review_visible_set 首次审议前必须已见两封信且为 Both：{(st_a, st_b, msg_obs)}"
+    assert b.cognition.view_for("a").belief_status("custodian", "lamp", "a").value == "Both"
+
+
+def check_s12_same_time_new_letter_next_round_and_insertion_order():
+    m, b, rcfg = sfx.build_same_time_letter_env()
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg)
+    seq = []
+    orig_del = b.deliver_due
+    orig_rev = r.session.review
+    orig_commit = r.session.commit_step
+    ping_id_holder = {}
+
+    def del_spy(*a, **kw):
+        before_st = {d.delivery_id: d.status for d in b.cognition.deliveries()}
+        ret = orig_del(*a, **kw)
+        after_ds = b.cognition.deliveries()
+        just_delivered_ids = [d.delivery_id for d in after_ds
+                              if before_st.get(d.delivery_id) == "pending" and d.status == "delivered"]
+        pid = ping_id_holder.get("mid")
+        has_ping = any(d.delivery_id in just_delivered_ids and d.message_id == pid for d in after_ds)
+        seq.append(("deliver", b.runtime.clock().now, has_ping))
+        return ret
+
+    def rev_spy(sid, **kw):
+        seq.append(("review", sid, b.runtime.clock().now, len(b.cognition.view_for("b").observations)))
+        return orig_rev(sid, **kw)
+
+    def commit_spy(ticket, **kw):
+        seq.append(("commit", ticket.subject_id, b.runtime.clock().now))
+        out = orig_commit(ticket, **kw)
+        if ticket.subject_id == "a" and not ping_id_holder:
+            ping_id_holder["mid"] = out.receipt.message_id
+        return out
+
+    b.deliver_due = del_spy
+    r.session.review = rev_spy
+    r.session.commit_step = commit_spy
+    r.run_until(2, budget=300)
+    ping_msg = [m for m in b.cognition.messages() if m.sender == "a"][0]
+    d_ping = [d for d in b.cognition.deliveries() if d.message_id == ping_msg.message_id][0]
+    assert d_ping.deliver_at == 1 and d_ping.delivered_at == 1, \
+        f"字段 actual_delivery_time 同刻信件应在 T1 后续投递轮投递（learned=1）而非推迟世界时钟：{d_ping}"
+    a_commit_idx = next(i for i, e in enumerate(seq) if e[0] == "commit" and e[1] == "a")
+    ping_deliver_idx = next(i for i, e in enumerate(seq) if e[0] == "deliver" and e[2] is True)
+    rev_b_indices = [i for i, e in enumerate(seq) if e[0] == "review" and e[1] == "b"]
+    assert a_commit_idx < ping_deliver_idx and rev_b_indices and rev_b_indices[0] < ping_deliver_idx < max(rev_b_indices), \
+        f"字段 ordered_turns 顺序须为『a 同刻发信→b 首轮未见该信→下一轮③投递→b 复审』：{seq}"
+    # b 首轮视图的观察数少于含 ping 观察的最终数（首轮未见新信）
+    b_first_rev_idx = rev_b_indices[0]
+    assert seq[b_first_rev_idx][3] < len(b.cognition.view_for("b").observations), \
+        f"字段 first_review_visible_set b 首轮审议前不应看到同刻轮内刚发未投的信：{seq}"
+
+    # 容器插入顺序不变性：初始 schedule 加入多条同刻输入并打乱传入顺序，显式 source_seq 不变
+    from simulation.scheduling import ExternalInput
+    traces = []
+    for order_seed in (0, 1, 2):
+        m2, b2, rcfg2 = sfx.build_same_time_letter_env()
+        base_items = [
+            ExternalInput.message(f"ord-msg-{k}", 3, "a", "b", (("plain_x", "lamp", f"v{k}", False, 3),),
+                                  deliver_at=3, source_seq=10 + k)
+            for k in range(3)
+        ] + [ExternalInput.time_signal(f"ord-sig-{k}", 4, ("a",), source_seq=20 + k) for k in range(2)]
+        perm = list(base_items)
+        perm = perm[order_seed:] + perm[:order_seed]
+        if order_seed == 2:
+            perm = list(reversed(perm))
+        sched = tuple(perm)
+        r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched)
+        r2.run_until(4, budget=500)
+        tr = _biz_trace_from_audit(r2.audit_log(), b2, r2.session)
+        traces.append(tr)
+    assert traces[0]["ordered_turns"] == traces[1]["ordered_turns"] == traces[2]["ordered_turns"], \
+        f"字段 ordered_turns 打乱 schedule 容器插入顺序不得改变 ordered_turns"
+    assert traces[0] == traces[1] == traces[2], "字段 ordered_turns 不同容器插入顺序的业务轨迹必须完全相同"
+
+
+def check_s13_no_visible_time_signal_no_t3_attempt():
+    doc = _load_pr10_json()
+    env = {**doc["defaults"]}
+    env["public_time_signals"] = [s for s in env["public_time_signals"] if s["at"] != 3]
+    mgr, br, rcfg, sched = sfx.build_lamp_setup(env, history_id="hist-s13-nosig")
+    runner = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=sched)
+    rep = runner.run_until(3, budget=300)
+    act = sfx.business_actual(br, runner.session)
+    perceived_a = br.cognition.view_for("a").perceived_time
+    assert act["attempts"] == ["B>A:Committed"] and "A>C" not in "".join(act["attempts"]), \
+        f"字段 action_before_visible_time 无 T3 报时不得偷用世界时间发起 A>C 尝试：{act['attempts']}"
+    assert perceived_a == 2 and rep.now == 3 and act["final_custodian"] == "A", \
+        f"字段 action_before_visible_time 无 T3 报时时甲 perceived_time 应保持 2（实际 {perceived_a}，时钟 {rep.now}）"
+
+    # 独立对照：恢复 T3 报时即产生 A>C
+    mgr2, br2, rcfg2, sched2 = sfx.build_lamp_setup(doc["defaults"], history_id="hist-s13-withsig")
+    r2 = WorldRunner.start(mgr2, str(br2.history_id), config=rcfg2, schedule=sched2)
+    r2.run_until(3, budget=300)
+    act2 = sfx.business_actual(br2, r2.session)
+    assert act2["attempts"] == ["B>A:Committed", "A>C:Committed"] and act2["final_custodian"] == "C", \
+        f"字段 action_before_visible_time 对照有 T3 报时必须成功交接：{act2}"
+
+
+def check_s14_hidden_presence_pair_identical_basis_diff_result():
+    doc = _load_pr10_json()
+    results = {}
+    for tag, place in (("present", "office"), ("absent", "storehouse")):
+        env = {**doc["defaults"], "c_place": place}
+        mgr, br, rcfg, sched = sfx.build_lamp_setup(env, history_id=f"hist-s14-{tag}")
+        r = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=sched)
+        captured = {}
+        seq = []
+        orig_commit = r.session.commit_step
+        orig_rev = r.session.review
+        orig_del = br.deliver_due
+
+        def rev_s(sid, **kw):
+            out = orig_rev(sid, **kw)
+            seq.append(("review", sid))
+            return out
+
+        def del_s(*a, **kw):
+            ret = orig_del(*a, **kw)
+            seq.append(("deliver", ret))
+            return ret
+
+        def commit_s(ticket, **kw):
+            st = json.loads(ticket.step_json)
+            if ticket.subject_id == "a" and st["selection_type"] == "attempt":
+                captured["subject_json"] = r.session.build_subject_plan_input("a").to_json()
+                captured["action_step_json"] = ticket.step_json
+            out = orig_commit(ticket, **kw)
+            if ticket.subject_id == "a" and st["selection_type"] == "attempt":
+                seq.append(("attempt_commit_a", out.receipt.result if out.receipt else None))
+            return out
+
+        r.session.commit_step = commit_s
+        r.session.review = rev_s
+        br.deliver_due = del_s
+        rep = r.run_until(4, budget=500)
+        a_attempt_turns = [t for t in rep.researcher["turns"] if t["subject_id"] == "a" and t["selection_type"] == "attempt"]
+        assert a_attempt_turns, f"{tag} 应产生一次 A 的 attempt"
+        captured["wake_basis"] = a_attempt_turns[0]["wake_basis"]
+        captured["actual"] = sfx.business_actual(br, r.session)
+        # 尝试提交之后、下一次实际成功投递之前，不得因后台结果被额外唤醒
+        idx_c = next(i for i, e in enumerate(seq) if e[0] == "attempt_commit_a")
+        next_del_idx = next((i for i in range(idx_c + 1, len(seq))
+                             if seq[i][0] == "deliver" and seq[i][1] > 0), len(seq))
+        reviews_between = [seq[i] for i in range(idx_c + 1, next_del_idx) if seq[i] == ("review", "a")]
+        captured["extra_reviews_before_next_delivery"] = reviews_between
+        results[tag] = captured
+
+    a, b = results["present"], results["absent"]
+    assert a["subject_json"] == b["subject_json"], "字段 S14_subject_json 隐藏丙位置不得改变甲尝试前主体 JSON"
+    assert a["action_step_json"] == b["action_step_json"], "字段 S14_action 隐藏丙位置不得改变甲尝试动作"
+    assert a["wake_basis"] == b["wake_basis"], f"字段 wake_basis 两次尝试前唤醒依据必须一致：{a['wake_basis']} vs {b['wake_basis']}"
+    assert a["actual"]["final_custodian"] == "C" and a["actual"]["commits"] == ["B>A", "A>C"], a["actual"]
+    assert b["actual"]["final_custodian"] == "A" and b["actual"]["commits"] == ["B>A"] and \
+        b["actual"]["attempts"][-1] == "A>C:Rejected", b["actual"]
+    assert b["extra_reviews_before_next_delivery"] == [], \
+        f"字段 wake_basis 无可见反馈时不得因后台 Rejected 结果额外唤醒：{b['extra_reviews_before_next_delivery']}"
+
+
+def check_s15_single_item_contention_and_two_participant_rotation():
+    m, b, rcfg, sched = sfx.build_contention_env()
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    r.run_until(4, budget=300)
+    ev_receipts = [x for x in r.session.plan_book.receipts if x.effect_kind == "event"]
+    recs = list(b.runtime.execution_records())
+    from simulation.execution import EffectiveWorld
+    cust = EffectiveWorld(b.runtime).effective("custodian", "lamp").value
+    assert len(recs) == 1 and len([x for x in ev_receipts if x.result == "Committed"]) == 1, \
+        f"字段 S15_max_one_commit 唯一物品最多一次有效转出：records={len(recs)} receipts={[x.result for x in ev_receipts]}"
+    assert cust == "a" and [(x.proposal.actor, x.proposal.participant("receiver")) for x in recs] == [("b", "a")], \
+        f"字段 S15_winner_custodian 最终保管人应与唯一成交转出一致：{cust}"
+    assert any(x.result == "Rejected" for x in ev_receipts), \
+        f"字段 S15_second_revalidated 第二次争用必须由 PR03 真实重验拒绝：{[x.result for x in ev_receipts]}"
+    # 不能用两次成功回滚模拟：正式执行账本只含那一笔真实交接，无补偿/回滚条目
+    assert all(x.proposal.event_type == "custody_transfer" for x in recs)
+
+    # 两名真正参与者的轮转：不同席位先后次序在轮次间轮转
+    m2, b2, rcfg2, sched2 = sfx.build_rotation_env(subjects=("a", "b"), seats=("a", "b"))
+    r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    rep2 = r2.run_until(3, budget=300)
+    firsts, rounds = _first_actor_by_round_from_audit(r2.audit_log())
+    assert firsts[:3] == ["a", "b", "a"] and all(len(rd) == 2 for rd in rounds[:3]), \
+        f"字段 first_actor_by_round 两真实参与者应按席位轮转参与多轮：{firsts} {rounds}"
+
+
+def check_s16_seat_rotation_reverse_rename_shuffle_and_no_loop():
+    m, b, rcfg, sched = sfx.build_rotation_env()
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    rep = r.run_until(3, budget=500)
+    firsts, rounds = _first_actor_by_round_from_audit(r.audit_log())
+    assert firsts == ["s1", "s2", "s3"], f"字段 first_actor_by_round 默认席位首轮与连续轮次起点应为 s1,s2,s3：{firsts}"
+    assert rounds == [["s1", "s2", "s3"], ["s2", "s3", "s1"], ["s3", "s1", "s2"]], \
+        f"字段 first_actor_by_round 连续轮次轮转顺序错误：{rounds}"
+
+    # 无新材料重复调用不循环
+    rev_cnt_after = sum(1 for e in r.audit_log() if e.get("kind") == "turn")
+    msg_cnt_after = len(b.cognition.messages())
+    r.run_until(3, budget=50)
+    r.run_until(3, budget=0)
+    assert sum(1 for e in r.audit_log() if e.get("kind") == "turn") == rev_cnt_after and \
+        len(b.cognition.messages()) == msg_cnt_after, "字段 review_count 无新材料重复调用不得循环产生新回合/消息"
+
+    # 反转显式席位首轮顺序对应改变
+    m2, b2, rcfg2, sched2 = sfx.build_rotation_env(seats=("s3", "s2", "s1"))
+    r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    r2.run_until(3, budget=500)
+    firsts2, _ = _first_actor_by_round_from_audit(r2.audit_log())
+    assert firsts2 == ["s3", "s2", "s1"] and firsts2[0] != firsts[0], \
+        f"字段 first_actor_by_round 反转显式席位后首轮顺序须对应改变：{firsts2}"
+
+    # 改名映射（映射后字典序与原顺序不同）+ 换 SessionConfig 注册顺序：业务轨迹映射回原名后完全一致
+    name_map = {"s1": "zeta", "s2": "alpha", "s3": "mid"}
+    inv_map = {v: k for k, v in name_map.items()}
+    renamed_subs = tuple(name_map[s] for s in ("s1", "s2", "s3"))
+    m3, b3, rcfg3, sched3 = sfx.build_rotation_env(subjects=renamed_subs, seats=renamed_subs, shuffle_cfg=True)
+    # schedule 由 builder 生成但 subject 顺序是 renamed 顺序；为使输入来源序号与原名场景一致，按显式 source_seq 排序即可
+    from simulation.scheduling import agenda
+    r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg3, schedule=tuple(sched3))
+    r3.run_until(3, budget=500)
+    firsts3, rounds3 = _first_actor_by_round_from_audit(r3.audit_log())
+    mapped_back_firsts = [inv_map.get(x, x) for x in firsts3]
+    assert mapped_back_firsts == firsts, \
+        f"字段 first_actor_by_round 改名映射后按席位顺序的相对轮转须保持不变：{mapped_back_firsts} vs {firsts}"
+    mapped_back_rounds = [[inv_map.get(x, x) for x in rd] for rd in rounds3]
+    assert mapped_back_rounds == rounds, f"字段 first_actor_by_round 改名映射完整轮次不变：{mapped_back_rounds}"
+
+
+def check_s17_zero_budget_no_side_effects_and_finished_idempotent():
+    m, b, _ = fx.make_lamp_world(history_id="hist-s17-zero")
+    rcfg = RunnerConfig(session_config=fx.build_session_config("cooperate"), seats=("a", "b"))
+    from simulation.scheduling import ExternalInput
+    sched = (ExternalInput.time_signal("sig3", 3, ("a",)), ExternalInput.time_signal("sig4", 4, ("a", "b")))
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    spies = _install_session_spies(r.session, b)
+    snap0 = (b.runtime.clock().now, r.session.plan_book.digest(), r.session.plan_book.book_version,
+             len(r.audit_log()), tuple(r.consumed_input_ids))
+    rep0 = r.run_until(4, budget=0)
+    clock_delta = b.runtime.clock().now - snap0[0]
+    assert rep0.stop_reason == "budget_exhausted" and rep0.work_used == 0 and clock_delta == 0, \
+        f"字段 clock_delta budget=0 时钟增量必须为 0：delta={clock_delta} reason={rep0.stop_reason}"
+    assert all(len(v) == 0 for v in spies.values()), f"字段 S17_zero_calls 预算 0 所有业务调用计数必须为 0：{spies}"
+    assert (b.runtime.clock().now, r.session.plan_book.digest(), r.session.plan_book.book_version,
+            len(r.audit_log()), tuple(r.consumed_input_ids)) == snap0, "字段 S17_cursor_unchanged budget=0 游标/账本/审计前缀不得改变"
+    assert "review_budget" not in repr(spies)
+
+    r.run_until(4, budget=500)
+    msg_n = len(b.cognition.messages())
+    ev_n = b.runtime.execution_count()
+    rcpt_n = len(r.session.plan_book.receipts)
+    pb_d = r.session.plan_book.digest()
+    for _ in range(3):
+        r.run_until(4, budget=50)
+    assert (len(b.cognition.messages()), b.runtime.execution_count(), len(r.session.plan_book.receipts),
+            r.session.plan_book.digest()) == (msg_n, ev_n, rcpt_n, pb_d), \
+        "字段 S17_finished_repeat 已完结世界重复调用不得增加消息、正式事件或计划回执"
+
+
+def _run_lamp_biz_env(env, mode):
+    mgr, br, rcfg, sched = sfx.build_lamp_setup(env, history_id=f"hist-s18-{mode}")
+    r = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=sched)
+    if mode == "one_shot":
+        r.run_until(4, budget=10000)
+    elif mode == "unit_step":
+        for _ in range(4000):
+            rep = r.step()
+            if rep.stop_reason == "quiescent" and rep.work_used == 0:
+                break
+        else:
+            raise AssertionError("unit_step 4000 步内未达静止终点")
+    elif mode == "alt_013":
+        budgets = [0, 1, 3]
+        for i in range(6000):
+            rep = r.run_until(4, budget=budgets[i % 3])
+            if rep.now == 4 and rep.stop_reason in ("horizon_reached", "quiescent") and rep.work_used == 0:
+                break
+        else:
+            raise AssertionError(f"交替 0/1/3 6000 次未达终点：last={rep.stop_reason} now={rep.now} used={rep.work_used}")
+    elif mode == "per_time":
+        for t in (1, 2, 3, 4):
+            r.run_until(t, budget=2000)
+    else:
+        raise AssertionError(mode)
+    # 终态确认无残余可写业务
+    before = (len(br.cognition.messages()), br.runtime.execution_count(), len(r.session.plan_book.receipts))
+    r.run_until(4, budget=100)
+    after = (len(br.cognition.messages()), br.runtime.execution_count(), len(r.session.plan_book.receipts))
+    assert before == after, f"{mode} 结束后仍有额外业务发生：{before} -> {after}"
+    return _biz_trace_from_audit(r.audit_log(), br, r.session), r
+
+
+def check_s18_four_budget_modes_and_explicit_pause_points():
+    doc = _load_pr10_json()
+    for case_id in ("S01", "S02"):
+        spec = next(c for c in doc["cases"] if c["id"] == case_id)
+        env = {**doc["defaults"], **spec["overrides"]}
+        base_trace, _ = _run_lamp_biz_env(env, "one_shot")
+        traces = {"one_shot": base_trace}
+        for mode in ("unit_step", "alt_013", "per_time"):
+            tr, _ = _run_lamp_biz_env(env, mode)
+            traces[mode] = tr
+            assert tr["ordered_turns"] == base_trace["ordered_turns"], \
+                f"字段 ordered_turns {case_id} 模式 {mode} 的 ordered_turns 与一次跑完不同"
+            assert tr == base_trace, f"字段 S18_biz_trace {case_id} 模式 {mode} 业务轨迹与一次跑完不一致"
+
+        # 用单个探针世界逐单位 step() 精确记录三类暂停点所在的单位序号 k
+        mp, bp, rcfgp, schedp = sfx.build_lamp_setup(env)
+        rp = WorldRunner.start(mp, str(bp.history_id), config=rcfgp, schedule=schedp)
+        d_times_p, rv_times_p = [], []
+        orig_dp, orig_rvp = bp.deliver_due, rp.session.review
+        def dsp(*a, **kw):
+            d_times_p.append(bp.runtime.clock().now)
+            return orig_dp(*a, **kw)
+        def rvp(sid, **kw):
+            rv_times_p.append((sid, bp.runtime.clock().now))
+            return orig_rvp(sid, **kw)
+        bp.deliver_due = dsp
+        rp.session.review = rvp
+        pause_budgets = {"advance_before_delivery": None, "delivered_before_review": None, "between_two_people": None}
+        for k in range(1, 200):
+            rp.step()
+            now = bp.runtime.clock().now
+            if pause_budgets["advance_before_delivery"] is None and now == 2 and 2 not in d_times_p:
+                pause_budgets["advance_before_delivery"] = k
+            if pause_budgets["delivered_before_review"] is None and now == 2 and 2 in d_times_p and not any(t == 2 for _, t in rv_times_p):
+                pause_budgets["delivered_before_review"] = k
+            if (pause_budgets["between_two_people"] is None and rp._round_participants
+                    and 0 < rp._round_turn_pos < len(rp._round_participants)):
+                pause_budgets["between_two_people"] = k
+            if all(v is not None for v in pause_budgets.values()):
+                break
+        assert all(v is not None for v in pause_budgets.values()), \
+            f"字段 S18_pause_coverage 单探针 200 单位内未找齐三个指定暂停点：{pause_budgets}"
+
+        for pname, k in pause_budgets.items():
+            mgr, br, rcfg, sched = sfx.build_lamp_setup(env)
+            r = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=sched)
+            pre = r.run_until(4, budget=k)
+            assert pre.stop_reason == "budget_exhausted", f"{case_id} {pname} budget={k} 应停在预算耗尽：{pre.stop_reason}"
+            # 复核确实命中对应暂停位置
+            if pname == "advance_before_delivery":
+                assert br.runtime.clock().now == 2 and not any(
+                    e["kind"] == "deliver_due" and e.get("clock_now") == 2 for e in r.audit_log())
+            elif pname == "between_two_people":
+                assert r._round_participants and 0 < r._round_turn_pos < len(r._round_participants)
+            r.run_until(4, budget=10000)
+            trp = _biz_trace_from_audit(r.audit_log(), br, r.session)
+            assert trp["ordered_turns"] == base_trace["ordered_turns"], \
+                f"字段 ordered_turns {case_id} 暂停点 {pname}（budget={k}）续跑后 ordered_turns 偏离"
+            assert trp == base_trace, f"字段 S18_biz_trace {case_id} 暂停点 {pname} 续跑业务轨迹偏离"
+
+
+def check_s19_same_time_loop_limit_and_quiescent_unresolved():
+    m, b, rcfg0, sched0 = sfx.build_rotation_env()
+    rcfg_small = RunnerConfig(session_config=rcfg0.session_config, seats=rcfg0.seats, max_same_time_rounds=3)
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg_small, schedule=sched0)
+    phantom = {"n": 0}
+    orig_harvest = r._harvest_observations
+
+    def fault_harvest(at_time):
+        n = orig_harvest(at_time)
+        phantom["n"] += 1
+        # 故障注入：每轮整理队列后凭空追加一条同刻唤醒理由，制造同刻循环
+        from simulation.scheduling.model import WakeReason
+        r._add_wake_reason(WakeReason(reason_id=f"phantom-{phantom['n']}", kind="observation",
+                                      subject_id="s1", at=at_time, refs=(f"phantom@{phantom['n']}",)))
+        return n
+
+    r._harvest_observations = fault_harvest
+    rep1 = r.run_until(5, budget=500)
+    assert rep1.stop_reason == "same_time_limit" and rep1.now == 1, \
+        f"字段 same_time_limit 同刻循环故障应触发 same_time_limit 且不自动加时钟：{rep1.stop_reason} now={rep1.now}"
+    turns_at_hit = sum(1 for e in r.audit_log() if e.get("kind") == "turn")
+    clock_at_hit = b.runtime.clock().now
+    for _ in range(6):
+        rep_k = r.run_until(5, budget=1)
+        assert rep_k.stop_reason == "same_time_limit", f"字段 same_time_limit 小预算分次不得绕过同刻上限：{rep_k.stop_reason}"
+    assert sum(1 for e in r.audit_log() if e.get("kind") == "turn") == turns_at_hit and \
+        b.runtime.clock().now == clock_at_hit, "字段 same_time_limit 触发上限后小预算调用不得继续偷跑回合或推进时间"
+
+    # 无到期项时返回静止，等待目标仍未解决（cooperate 无 T3 报时，T2 后甲持灯未交丙且未来无投递/输入）
+    m2, br2, _ = fx.make_lamp_world(history_id="hist-s19-quiescent")
+    rcfg2 = RunnerConfig(session_config=fx.build_session_config("cooperate"), seats=("a", "b"))
+    r2 = WorldRunner.start(m2, str(br2.history_id), config=rcfg2, schedule=())
+    rep_q = r2.run_until(10, budget=200)
+    assert rep_q.stop_reason == "quiescent" and rep_q.now == 2 and rep_q.next_due is None, \
+        f"字段 S19_quiescent 完全无未来工作时须停在原时刻返回 quiescent：{rep_q.stop_reason} now={rep_q.now}"
+    led_a = r2.session.goal_book.ledger_for("a")
+    assert any(e.state == "adopted" and e.pursuing for e in led_a.entries), \
+        "字段 S19_unresolved_wait quiescent 时甲尚未完成的目标应保持 adopted/追求中（未解决等待）"
+
+
+def check_s20_partial_delivery_failure_blocks_then_recovers():
+    m, b, _ = fx.make_lamp_world(history_id="hist-s20-partial-del")
+    # 预置两封都给 b 的信均 deliver_at=2；b 为唯一决策者且 silent 不发计划信，T2 批内恰这两封
+    b.send_message(message_id="pd-1", sender="a", receiver="b",
+                   claims=(BeliefClaim("pd_axis", "x", "v1", False, 1),), deliver_at=2, sent_time=1)
+    b.send_message(message_id="pd-2", sender="a", receiver="b",
+                   claims=(BeliefClaim("pd_axis", "x", "v2", False, 1),), deliver_at=2, sent_time=1)
+    from simulation.scheduling import ExternalInput
+    rcfg = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("b",), decision_subjects=("b",))
+    sched = (ExternalInput.time_signal("sig4-pd", 4, ("a",)),)
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    deliver_log = []
+    orig_deliver = b.deliver_due
+
+    def del_wrap(*a, **kw):
+        ret = orig_deliver(*a, **kw)
+        deliver_log.append((b.runtime.clock().now, ret))
+        return ret
+
+    b.deliver_due = del_wrap
+    did_fail = [d.delivery_id for d in b.cognition.deliveries() if d.message_id == "pd-2"][0]
+    cog = b.cognition
+    orig_do = cog._deliver_one
+    state = {"failed_once": False}
+
+    def flaky_do(did, now):
+        if did == did_fail and not state["failed_once"]:
+            state["failed_once"] = True
+            raise RuntimeError("injected partial delivery failure")
+        return orig_do(did, now)
+
+    cog._deliver_one = flaky_do
+    first_review_after_resume = []
+    review_clock_log = []
+
+    def review_spy(sid, **kw):
+        review_clock_log.append((sid, b.runtime.clock().now))
+        if sid == "b" and b.runtime.clock().now >= 2 and not first_review_after_resume:
+            first_review_after_resume.append(b.cognition.view_for("b").to_dict())
+        return orig_review(sid, **kw)
+
+    orig_review = r.session.review
+    r.session.review = review_spy
+
+    rep1 = r.run_until(4, budget=200)
+    assert rep1.stop_reason == "delivery_blocked", \
+        f"字段 delivery_blocked 部分投递失败且 PR04 未外抛时必须返回 delivery_blocked：{rep1.stop_reason}"
+    assert rep1.now == 2 and b.runtime.clock().now == 2, \
+        f"字段 delivery_blocked 投递受阻时禁止推进世界时钟：now={rep1.now}"
+    assert not [t for s_id, t in review_clock_log if s_id == "b" and t == 2], \
+        f"字段 first_review_visible_set 投递未齐前禁止提前审议半批：{review_clock_log}"
+    ok_d_before = next(d for d in b.cognition.deliveries() if d.message_id == "pd-1")
+    ok_snap_before = (ok_d_before.status, ok_d_before.delivered_at, ok_d_before.obs_seq)
+
+    # 去掉外部故障后显式继续：只重试仍到期的 pending，已成功项不重复送达，首次审议已见全批两封
+    cog._deliver_one = orig_do
+    r.run_until(4, budget=500)
+    t2_rets = [ret for (clk, ret) in deliver_log if clk == 2]
+    assert t2_rets == [1, 1], \
+        f"字段 delivery_blocked 恢复两次在 T2 的投递各成功 1 条（首次半批 1、补投剩余 1），实际 {t2_rets}"
+    ok_d_after = next(d for d in b.cognition.deliveries() if d.message_id == "pd-1")
+    assert (ok_d_after.status, ok_d_after.delivered_at, ok_d_after.obs_seq) == ok_snap_before, \
+        f"字段 delivery_blocked 已成功投递的 pd-1 不得被重复投递（obs_seq 应保持）：{ok_snap_before} vs {(ok_d_after.status, ok_d_after.delivered_at, ok_d_after.obs_seq)}"
+    d_fail = next(d for d in b.cognition.deliveries() if d.message_id == "pd-2")
+    assert d_fail.status == "delivered" and d_fail.delivered_at == 2, f"字段 actual_delivery_time pd-2 补投时间：{d_fail.delivered_at}"
+    assert len(b.cognition.delivery_errors()) == 1, f"字段 delivery_blocked 错误计数不应新增：{b.cognition.delivery_errors()}"
+    assert first_review_after_resume and all(
+        v in json.dumps(first_review_after_resume[0], ensure_ascii=False) for v in ("v1", "v2")), \
+        f"字段 first_review_visible_set 恢复后首次审议前必须同时看到两封信：{bool(first_review_after_resume)}"
+
+
+def check_s21_three_fault_reconcile_paths_counts():
+    from simulation.planning import PendingReconciliationError
+    from simulation.cognition import BeliefClaim
+
+    def run_with_fault(kind):
+        m, b, _ = fx.make_lamp_world(history_id=f"hist-s21-{kind}")
+        rcfg = RunnerConfig(session_config=fx.build_session_config("cooperate"), seats=("a", "b"))
+        from simulation.scheduling import ExternalInput
+        sched = (ExternalInput.time_signal("s3", 3, ("a",)), ExternalInput.time_signal("s4", 4, ("a", "b")))
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+        state = {"fired": False}
+
+        if kind == "send_after_enqueue_raise":
+            orig_send = b.send_message
+            def send_hook(**kw):
+                out = orig_send(**kw)
+                if not state["fired"] and kw.get("message_id", "").startswith("pm-"):
+                    state["fired"] = True
+                    raise RuntimeError("injected after send_message enqueue")
+                return out
+            b.send_message = send_hook
+        elif kind == "sync_after_execute_before_observe":
+            orig_sync = b.sync_cognition
+            orig_exec = b.execute_event
+            def exec_hook(proposal, **kw):
+                out = orig_exec(proposal, **kw)
+                # commit_step 内部随后会调 branch.sync_cognition()
+                return out
+            b.execute_event = exec_hook
+            def sync_hook(*a, **kw):
+                # 只在交接写世界后首次 sync 抛错一次
+                if not state["fired"] and b.runtime.execution_count() >= 1:
+                    state["fired"] = True
+                    raise RuntimeError("injected after event commit before cognition sync")
+                return orig_sync(*a, **kw)
+            b.sync_cognition = sync_hook
+        elif kind == "before_write_event":
+            orig_exec2 = b.execute_event
+            def exec_fail_before(proposal, **kw):
+                if not state["fired"] and proposal.event_type == "custody_transfer":
+                    state["fired"] = True
+                    raise RuntimeError("injected before event write")
+                return orig_exec2(proposal, **kw)
+            b.execute_event = exec_fail_before
+
+        r.session.review  # bound check
+        orig_rec = r.session.reconcile
+        rec_calls = {"n": 0}
+        def rec_spy(*a, **kw):
+            rec_calls["n"] += 1
+            return orig_rec(*a, **kw)
+        r.session.reconcile = rec_spy
+
+        rep1 = r.run_until(4, budget=500)
+        assert rep1.stop_reason == "reconciliation_required" and r.session.has_pending_reconciliation, \
+            f"{kind} 注入异常应返回 reconciliation_required 且保留 PR09 锁：{rep1.stop_reason}"
+        # 锁定期间 budget=0 仍须报告锁且不调用业务
+        rep_z = r.run_until(4, budget=0)
+        assert rep_z.stop_reason == "budget_exhausted" and rep_z.counts["pending_reconciliation"] == 1
+        # 恢复对账与继续
+        r.session.reconcile = rec_spy  # reconcile 内部调用 session 原方法，无嵌套
+        rep2 = r.run_until(4, budget=2000)
+        assert not r.session.has_pending_reconciliation and rec_calls["n"] >= 1, \
+            f"{kind} 对账后锁应解除且调用过原 session.reconcile：calls={rec_calls['n']}"
+        actual = sfx.business_actual(b, r.session)
+        exp = next(c["expected"] for c in _load_pr10_json()["cases"] if c["id"] == "S01")
+        assert actual == exp, f"{kind} 对账恢复后最终业务结果应与正常 S01 完全一致：{actual} vs {exp}"
+
+        # 回执与正式记录唯一性核对
+        receipts = list(r.session.plan_book.receipts)
+        assert len({x.command_id for x in receipts}) == len(receipts), f"{kind} 同一命令出现多张落定回执"
+        msg_envelopes_plan = [m for m in b.cognition.messages() if m.message_id.startswith("pm-")]
+        assert len(msg_envelopes_plan) == 1, \
+            f"字段 message_count 发信对账后计划消息信封必须恰好 1 封（不得重发）：{len(msg_envelopes_plan)}"
+        exec_recs = list(b.runtime.execution_records())
+        assert len(exec_recs) == 2 and len({x.event_id.value for x in exec_recs}) == 2, \
+            f"{kind} 两笔交接各写一次正式事件（不得重复执行）：{len(exec_recs)}"
+        # 新观察次数核对：B>A 交接对 a 的个人观察只同步一次
+        a_participant_obs_t2 = [o for o in b.cognition.view_for("a").observations
+                                if o.observation_type == "participant" and o.learned_time == 2]
+        assert len(a_participant_obs_t2) == 1, \
+            f"字段 S21_obs_count 乙在 T2 交接对甲产生的个人观察须恰好 1 次：{len(a_participant_obs_t2)}"
+        return rec_calls["n"]
+
+    for k in ("send_after_enqueue_raise", "sync_after_execute_before_observe", "before_write_event"):
+        run_with_fault(k)
+
+
+def check_s22_true_conflict_lock_and_invalidated_release():
+    from simulation.planning import PendingReconciliationError
+    from simulation.cognition import BeliefClaim
+
+    # 1) 真实信封冲突：同 message_id 异 deliver_at 保留待核对，反复 reconcile 不解锁不改外部不推进时钟
+    m, b, _ = fx.make_lamp_world(history_id="hist-s22-conflict")
+    rcfg = RunnerConfig(session_config=fx.build_session_config("cooperate"), seats=("a", "b"))
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=())
+    orig_send = b.send_message
+    def send_mut(**kw):
+        kw2 = dict(kw)
+        if kw.get("message_id", "").startswith("pm-"):
+            kw2["deliver_at"] = 4
+            out = orig_send(**kw2)
+            b.send_message = orig_send
+            raise RuntimeError("injected after mutated deliver_at send")
+        return orig_send(**kw)
+    b.send_message = send_mut
+    r1 = r.run_until(4, budget=100)
+    assert r1.stop_reason == "reconciliation_required" and r.session.has_pending_reconciliation
+    receipts_before = len(r.session.plan_book.receipts)
+    ext_due_before = b.cognition.deliveries()[0].deliver_at
+    for _ in range(3):
+        rk = r.run_until(4, budget=5)
+        assert rk.stop_reason == "reconciliation_required" and r.session.has_pending_reconciliation
+    assert b.runtime.clock().now == 1 and len(r.session.plan_book.receipts) == receipts_before and \
+        b.cognition.deliveries()[0].deliver_at == ext_due_before == 4, \
+        "字段 S22_lock_integrity 冲突待核对期间不得推进时钟、补假回执或改写外部信封"
+
+    # 2) 确认未发生且条件失效走 invalidated 释放（故障夹具 + 真实 PR04 否定证据，不改时钟）
+    from simulation.scheduling import ExternalInput
+    m3, b3, _ = fx.make_lamp_world(history_id="hist-s22-invalidate-clean")
+    rcfg2 = RunnerConfig(session_config=fx.build_session_config("cooperate"), seats=("a", "b"))
+    sched2 = (ExternalInput.time_signal("s3-inv", 3, ("a",)),)
+    r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg2, schedule=sched2)
+
+    # 单探针世界逐单位 step() 定位『T2 已投递、时钟 T2、尚无正式事件、未进入待核对』的单位序号
+    mp, bp, rcfgp, schedp = sfx.build_lamp_setup(
+        {"c_place": "office", "visibility": "participants", "b_policy": "cooperate",
+         "seats": ["A", "B"], "public_time_signals": [{"at": 3, "to": ["A"]}], "external_inputs": []})
+    rp = WorldRunner.start(mp, str(bp.history_id), config=rcfgp, schedule=schedp)
+    found_budget = None
+    for k in range(1, 60):
+        rp.step()
+        if bp.runtime.clock().now == 2 and any(e["kind"] == "deliver_due" and e["delivered_count"] >= 1 for e in rp.audit_log()) and \
+                bp.runtime.execution_count() == 0 and not rp.has_pending_reconciliation:
+            found_budget = k
+            break
+    assert found_budget is not None, "单探针应能找到『T2 已投递但尚未交接』的精确预算位置"
+    r3.run_until(2, budget=found_budget)
+    assert b3.runtime.clock().now == 2 and b3.runtime.execution_count() == 0 and not r3.has_pending_reconciliation
+
+    orig_exec3 = b3.execute_event
+    st3 = {"fired": False}
+    failed_cid = []
+
+    def exec_fail3(proposal, **kw):
+        if proposal.event_type == "custody_transfer" and not st3["fired"]:
+            st3["fired"] = True
+            raise RuntimeError("injected before hand_to_A write")
+        return orig_exec3(proposal, **kw)
+
+    orig_commit3 = r3.session.commit_step
+
+    def commit_capture(ticket, **kw):
+        failed_cid.append(ticket.command_id)
+        return orig_commit3(ticket, **kw)
+
+    r3.session.commit_step = commit_capture
+    b3.execute_event = exec_fail3
+    rep_p = r3.run_until(4, budget=50)
+    assert rep_p.stop_reason == "reconciliation_required" and b3.runtime.execution_count() == 0 and r3.has_pending_reconciliation
+    assert failed_cid and failed_cid[-1]
+
+    # 外部投递真实否定证据（negate=True，时钟仍为 T2）
+    orig_del_b3 = b3.deliver_due
+    fx.deliver_external_message(b3, sender="a", receiver="b",
+                                claims=(BeliefClaim(fx.REQ_AXIS, "lamp", fx.REQ_OPEN_VAL, True, 2),),
+                                deliver_at=2, update_mode="accept", tag="s22-cancel-neg")
+    orig_del_b3()
+    assert r3.session.current_public_intention("b") is None
+
+    # 逐单位 step() 直到 PR09 待核对锁解除：该步只执行了一次 reconcile，invalidated 只释放不执行外部事件
+    for _ in range(10):
+        if not r3.has_pending_reconciliation:
+            break
+        st_one = r3.step()
+    rec_summaries = [e["result_summary"] for e in r3.audit_log() if e["kind"] == "reconcile"]
+    assert not r3.has_pending_reconciliation and any(s.get("invalidated") == 1 for s in rec_summaries), \
+        f"字段 S22_invalidated 确认未写且意向失效必须经 invalidated 释放：{rec_summaries}"
+    assert b3.runtime.execution_count() == 0 and b3.runtime.clock().now == 2 and \
+        all(rcpt.command_id != failed_cid[-1] for rcpt in r3.session.plan_book.receipts), \
+        f"字段 S22_no_stale_event invalidated 释放不得补执行旧交接或写其成功回执：exec={b3.runtime.execution_count()}"
+    # 释放后运行器可继续跑完而不被旧锁卡死
+    r3.run_until(4, budget=200)
+    assert not r3.has_pending_reconciliation
+
+
+def check_s26_dynamic_delivery_reschedule_and_far_jump_metrics():
+    from simulation.scheduling import ExternalInput
+    # 1) 停下查看后继续：执行间 enqueue 新增未来投递可被发现；改期使旧时间项不再投递
+    m, b, _ = fx.make_lamp_world(history_id="hist-s26-dyn")
+    b.send_message(message_id="old-m", sender="a", receiver="b",
+                   claims=(BeliefClaim("resched_note", "lamp", "hello_rs", False, 1),),
+                   deliver_at=2, sent_time=1, update_mode="accept")
+    rcfg = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("a", "b"))
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=())
+    r1 = r.run_until(1, budget=100)
+    assert r1.now == 1
+    ok1 = r.enqueue(ExternalInput.message("new-dyn-input", 3, "a", "b",
+                                         (("dyn_axis", "lamp", "dyn_v", False, 3),), deliver_at=3, source="author"))
+    ok2 = r.enqueue(ExternalInput.message("new-dyn-input", 3, "a", "b",
+                                         (("dyn_axis", "lamp", "dyn_v", False, 3),), deliver_at=3, source="author"))
+    assert ok1 is True and ok2 is False, f"字段 S26_idempotent_enqueue 相同外部输入重复登记须幂等：{ok1} {ok2}"
+    did_old = [d.delivery_id for d in b.cognition.deliveries() if d.message_id == "old-m"][0]
+    r.enqueue(ExternalInput.reschedule("rs-old-to-4", 2, did_old, 4))
+    r2 = r.run_until(2, budget=200)
+    d_old = next(d for d in b.cognition.deliveries() if d.message_id == "old-m")
+    assert d_old.deliver_at == 4 and d_old.status == "pending" and d_old.delivered_at is None, \
+        f"字段 actual_delivery_time 改期到 T4 后旧时间 T2 不得投递该项：{d_old.deliver_at} {d_old.status} {d_old.delivered_at}"
+    assert not [o for o in b.cognition.view_for("b").observations if "hello_rs" in json.dumps(o.content, ensure_ascii=False)], \
+        "字段 actual_delivery_time 旧时间 T2 不得让接收者观察到已改期的信件"
+    r3 = r.run_until(3, budget=200)
+    assert r3.now == 3 and b.cognition.view_for("a").belief_status("dyn_axis", "lamp", "dyn_v").value == "True", \
+        f"字段 S26_new_delivery_discovered 运行间新增的未来投递必须被发现并在 T3 送达甲"
+    r4 = r.run_until(4, budget=200)
+    d_old_after = next(d for d in b.cognition.deliveries() if d.message_id == "old-m")
+    assert d_old_after.delivered_at == 4 and d_old_after.deliver_at == 4, \
+        f"字段 actual_delivery_time 改期项应在新时间 T4 投递（learned/delivered=4）：{d_old_after.delivered_at}"
+
+    # 2) 空闲远跨度：只有一个未来信号时点，跨度 10 与 1,000,000 推进次数同阶且只有一次跨越空档的推进
+    jump_targets = []
+    for far in (10, 1000000):
+        mm, bb, _ = fx.make_lamp_world(history_id=f"hist-s26-far-{far}")
+        rc = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("a", "b"))
+        sc = (ExternalInput.time_signal(f"far-sig-{far}", far, ("a",)),)
+        rr = WorldRunner.start(mm, str(bb.history_id), config=rc, schedule=sc)
+        adv_to = []
+        orig_adv = bb.advance_clock
+        def adv_spy(to, *a, _orig=orig_adv, **kw):
+            adv_to.append((bb.runtime.clock().now, to))
+            return _orig(to, *a, **kw)
+        bb.advance_clock = adv_spy
+        rep_f = rr.run_until(far, budget=500)
+        assert rep_f.now == far
+        # 记录非小步推进（跨越超过 1 时刻的长跳）
+        long_jumps = [t for t in adv_to if t[1] - t[0] > 5]
+        jump_targets.append((len(adv_to), long_jumps, rep_f.counts["advance_clock_calls"]))
+    assert jump_targets[0][0] == jump_targets[1][0] and len(jump_targets[0][1]) == 1 and len(jump_targets[1][1]) == 1, \
+        f"字段 S26_far_jump 只有一个未来时点时空档长短不应改变推进次数（都只有一次长跳）：{jump_targets}"
+
+
+def check_s28_invalid_times_budgets_conflicts_and_report_leak():
+    from simulation.scheduling import ExternalInput
+    m, b, _ = fx.make_lamp_world(history_id="hist-s28-invalid")
+    rcfg = RunnerConfig(session_config=fx.build_session_config("cooperate"), seats=("a", "b"))
+    sched = (ExternalInput.time_signal("sig-s28", 3, ("a",)),)
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+
+    def snap():
+        return (b.runtime.clock().now, r.session.plan_book.digest(), r.session.plan_book.book_version,
+                tuple(l.content_digest() for l in r.session.goal_book.ledgers.values()),
+                r._seat_cursor, tuple(sorted(x.reason_id for x in r._wake_pool)),
+                len(r.audit_log()), tuple(sorted(r._inputs)))
+
+    for bad_until in (float("nan"), float("inf"), float("-inf"), True, None, 0):
+        s0 = snap()
+        _expect_exc(SchedulingInputError, lambda u=bad_until: r.run_until(u, budget=5), "S28_bad_until")
+        assert snap() == s0, f"字段 clock_delta 非法 until 拒绝前后状态必须完全一致：{bad_until}"
+    for bad_budget in (-1, True, 1.5, None, float("nan")):
+        s0 = snap()
+        _expect_exc(SchedulingInputError, lambda bb=bad_budget: r.run_until(3, budget=bb), "S28_bad_budget")
+        assert snap() == s0, f"字段 clock_delta 非法 budget 拒绝前后状态必须完全一致：{bad_budget}"
+
+    # 预算 0 拒绝任何业务且不消耗单位
+    s0 = snap()
+    rz = r.run_until(3, budget=0)
+    assert rz.stop_reason == "budget_exhausted" and snap() == s0, f"字段 clock_delta budget=0 不得改变状态/时钟"
+
+    # 外部输入：唯一 ID 异内容、冲突改期、过去时间、已封闭时点拒绝且状态不变
+    valid_in = ExternalInput.message("inp-u1", 3, "a", "b", (("k1", "lamp", "v1", False, 3),), deliver_at=3)
+    assert r.enqueue(valid_in) is True
+    assert r.enqueue(ExternalInput.from_dict(valid_in.to_dict())) is False, "同内容重复 input_id 须幂等返回 False"
+    s0 = snap()
+    _expect_exc(SchedulingInputError, lambda: r.enqueue(ExternalInput.message(
+        "inp-u1", 3, "a", "b", (("k1", "lamp", "v_CHANGED", False, 3),), deliver_at=3)), "S28_input_id_conflict")
+    assert snap() == s0, "字段 S28_input_conflict_state 同 ID 异内容拒绝前后状态须一致"
+    _expect_exc(SchedulingInputError, lambda: r.enqueue(ExternalInput.message(
+        "inp-past", 0, "a", "b", (("k1", "lamp", "v1", False, 0),), deliver_at=0)), "S28_past_input")
+
+    # 跑到 T1 封闭后：对已封闭 T1 时点 enqueue(at=1) 必须拒绝且不改状态
+    r.run_until(1, budget=200)
+    assert b.runtime.clock().now == 1
+    s1 = snap()
+    _expect_exc(SchedulingInputError, lambda: r.enqueue(ExternalInput.message(
+        "inp-closed-t1", 1, "a", "b", (("k1", "lamp", "v1", False, 1),), deliver_at=1)), "S28_closed_batch_input")
+    assert snap() == s1, "字段 S28_closed_batch_state 向已封闭批次追写拒绝后状态须不变"
+    # 相同目标冲突改期拒绝
+    did = b.cognition.deliveries(status="pending")[0].delivery_id
+    r.enqueue(ExternalInput.reschedule("rs-c1", 2, did, 3))
+    s2 = snap()
+    _expect_exc(SchedulingInputError, lambda: r.enqueue(ExternalInput.reschedule("rs-c2", 2, did, 4)),
+                "S28_reschedule_conflict")
+    assert snap() == s2, "字段 S28_reschedule_conflict_state 冲突改期拒绝后状态须不变"
+
+    # 重复接管拒绝
+    _expect_exc(SchedulingStateError, lambda: WorldRunner.start(
+        m, str(b.history_id), config=rcfg, schedule=()), "S28_duplicate_takeover")
+
+    # 报告不泄露隐藏信息：c_place=storehouse 与 Rejected 后台结果不出现在主体侧说明
+    doc = _load_pr10_json()
+    env5 = {**doc["defaults"], "c_place": "storehouse"}
+    m5, b5, rcfg5, sched5 = sfx.build_lamp_setup(env5, history_id="hist-s28-leak")
+    r5 = WorldRunner.start(m5, str(b5.history_id), config=rcfg5, schedule=sched5)
+    rep5 = r5.run_until(4, budget=500)
+    subj_txt = json.dumps(_plain_local(rep5.subjects), ensure_ascii=False)
+    assert "storehouse" not in subj_txt and "Rejected" not in subj_txt and "a" in rep5.subjects, \
+        f"字段 S28_report_leak 主体侧报告泄露隐藏位置或后台结果：{subj_txt}"
+    assert len(rep5.researcher["turns"]) > 0 and rep5.subjects["a"] != rep5.researcher
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -374,6 +1311,21 @@ CHECKS = [
     ('S07 错误收据误导后尝试被拒', check_s07_wrong_receipt_once_run),
     ('S08 冲突证据致冲突待审不抢跑', check_s08_conflict_evidence_once_run),
     ('S09 非库房档案询问换主体物件模板时间唤醒', check_s09_non_custody_archive_scheduler_wakeup),
+    ('S10 提前同刻迟到投递 learned_time 与首次审议', check_s10_delivery_timing_learned_time_and_first_review),
+    ('S11 同批冲突信一次审议与真实 Both', check_s11_conflicting_batch_one_review_and_both),
+    ('S12 同刻新发信下一轮投递与插入顺序无关', check_s12_same_time_new_letter_next_round_and_insertion_order),
+    ('S13 无 T3 报时不得偷用世界时间', check_s13_no_visible_time_signal_no_t3_attempt),
+    ('S14 隐藏丙在场缺席成对同依据不同结果', check_s14_hidden_presence_pair_identical_basis_diff_result),
+    ('S15 唯一物品争用一次有效转出与两人轮转', check_s15_single_item_contention_and_two_participant_rotation),
+    ('S16 席位首轮反转连续轮转改名换序不变', check_s16_seat_rotation_reverse_rename_shuffle_and_no_loop),
+    ('S17 零预算零副作用与完结重复幂等', check_s17_zero_budget_no_side_effects_and_finished_idempotent),
+    ('S18 四种预算模式与三暂停点业务轨迹一致', check_s18_four_budget_modes_and_explicit_pause_points),
+    ('S19 同刻循环上限防绕过与静止未解决', check_s19_same_time_loop_limit_and_quiescent_unresolved),
+    ('S20 同批部分投递失败拦截与恢复不重送', check_s20_partial_delivery_failure_blocks_then_recovers),
+    ('S21 三类提交异常对账计数与单次落定', check_s21_three_fault_reconcile_paths_counts),
+    ('S22 真冲突保留锁与失效路径释放', check_s22_true_conflict_lock_and_invalidated_release),
+    ('S26 动态投递发现改期生效与远跳计量', check_s26_dynamic_delivery_reschedule_and_far_jump_metrics),
+    ('S28 非法时间预算输入冲突拒绝与报告不泄密', check_s28_invalid_times_budgets_conflicts_and_report_leak),
 ]
 
 

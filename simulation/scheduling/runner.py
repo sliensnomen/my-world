@@ -140,6 +140,11 @@ class WorldRunner:
         m["_observations_harvested"] = self._observations_harvested_total
         return m
 
+    def audit_log(self) -> tuple:
+        """只读研究者审计轨迹快照（纯查询，不修改任何状态）。"""
+        import copy
+        return tuple(copy.deepcopy(e) for e in self._audit_log)
+
     @property
     def has_pending_reconciliation(self) -> bool:
         return bool(self._in_reconcile or self._bridge.has_pending_reconciliation())
@@ -322,7 +327,7 @@ class WorldRunner:
                     work_used += 1
                     self._bridge.advance_clock(choice.advance_to)
                     self._update_bound()
-                    self._audit("advance_clock", to=choice.advance_to)
+                    self._audit("advance_clock", to=choice.advance_to, clock_now=self._bridge.clock_now())
                     continue
                 if choice.reason == "at_until_closed":
                     if self._last_closed_time is None or now > self._last_closed_time:
@@ -343,7 +348,7 @@ class WorldRunner:
                     inp = remaining[0]
                     self._apply_external_input(inp)
                     self._consumed_inputs[inp.input_id] = self._bridge.clock_now()
-                    self._audit("input", input_id=inp.input_id, input_kind=inp.kind, declared_at=inp.at)
+                    self._audit("input", clock_now=self._bridge.clock_now(), input_id=inp.input_id, input_kind=inp.kind, declared_at=inp.at)
                     continue
                 self._phase = "delivery"
                 continue
@@ -357,7 +362,7 @@ class WorldRunner:
                     work_used += 1
                     batch = self._bridge.deliver_due_batch()
                     self._update_bound()
-                    self._audit("deliver_due", delivered_ids=list(batch.delivered_ids),
+                    self._audit("deliver_due", clock_now=self._bridge.clock_now(), delivered_ids=list(batch.delivered_ids),
                                 residual_due_ids=list(batch.residual_due_ids),
                                 delivered_count=batch.delivered_count, batch_size=batch.batch_size)
                     if batch.residual_due_ids:
@@ -389,6 +394,7 @@ class WorldRunner:
                     continue
                 if work_used >= budget:
                     return finish("budget_exhausted")
+                work_used += 1
                 self._run_one_turn(self._round_participants[self._round_turn_pos])
                 if self._in_reconcile:
                     return finish("reconciliation_required")
@@ -468,7 +474,7 @@ class WorldRunner:
         # 正常落定：消费本轮开始时就绪的该主体理由（回合中新生成的理由留到下轮）
         self._consume_reason_ids(sid, reason_ids)
         self._audit(
-            "turn", subject_id=sid, clock_now=self._bridge.clock_now(), perceived_time=perceived_before,
+            "turn", subject_id=sid, clock_now=self._bridge.clock_now(), round_no=self._round_no, perceived_time=perceived_before,
             wake_basis={"kinds": list(kinds), "refs": list(refs)},
             selection_type=sp.step.selection_type if sp is not None else None,
             wait_reason=sp.step.wait_reason if sp is not None else None,

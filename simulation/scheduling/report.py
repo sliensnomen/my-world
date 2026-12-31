@@ -77,6 +77,7 @@ def build_run_report(*, stop_reason, now, next_due, phase, pending_count, work_u
         "plan_message_receipts": sum(1 for r in session.plan_book.receipts if r.effect_kind == "message"),
         "plan_event_receipts": sum(1 for r in session.plan_book.receipts if r.effect_kind == "event"),
         "observations_harvested_cum": cum_metrics.get("_observations_harvested", 0),
+        "pending_reconciliation": 1 if session.has_pending_reconciliation else 0,
     }
     counts["messages_sent_total"] = sum(1 for r in session.plan_book.receipts if r.effect_kind == "message")
 
@@ -94,6 +95,7 @@ def build_run_report(*, stop_reason, now, next_due, phase, pending_count, work_u
         "reconcile_results": [_plain(e.get("result_summary", {})) for e in reconcile_slice],
         "work_used": work_used,
         "work_limit": work_limit,
+        "pending_reconciliation": bool(session.has_pending_reconciliation),
         "cost": {"wall_seconds": wall_seconds},
     }
     audit_refs = tuple(f"a{entry['seq']}" for entry in audit_slice)
