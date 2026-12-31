@@ -2347,9 +2347,12 @@ def check_p41_r8_fork_point_state_not_parent_future():
     assert len(child_early.cognition.messages()) == 0, "提前分出的子支不应看到父支后来才发的请求信封"
 
     # 子支首次启用规划：普通 start 必须成功，且子支自身规划与父支互不污染
-    s_child = PlanSession.start(m, str(child_early.history_id), config=fx.build_session_config("cooperate"))
-    s_child.review("a")
-    s_child.commit_step(s_child.preview_step("a").ticket)
+    try:
+        s_child = PlanSession.start(m, str(child_early.history_id), config=fx.build_session_config("cooperate"))
+        s_child.review("a")
+        s_child.commit_step(s_child.preview_step("a").ticket)
+    except Exception as e:
+        raise AssertionError(f"字段 r8_early_fork_allowed 提前分叉子支须能普通 start 并独立规划：{type(e).__name__}: {e}") from e
     assert len(child_early.cognition.messages()) == 1 and len(b.cognition.messages()) == 1
     assert s_child.plan_book.to_dict() != s_parent.plan_book.to_dict() or \
         s_child.history_id != s_parent.history_id
@@ -2398,7 +2401,10 @@ def check_p42_r9_reconcile_window_closed_release_vs_true_conflict():
     b.advance_clock(2)
     assert b.runtime.clock().now == 2
 
-    r_first = s.reconcile()
+    try:
+        r_first = s.reconcile()
+    except Exception as e:
+        raise AssertionError(f"字段 reconcile_window_closed_invalidate 确认未发信封且窗口已关闭须失效解锁：{type(e).__name__}: {e}") from e
     assert r_first["invalidated"] == 1 and r_first["reconciled"] == 0 and r_first["pending"] == 0, \
         f"字段 reconcile_window_closed_invalidate 确认未发信封且窗口已关闭须失效解锁：{r_first}"
     r_second = s.reconcile()
@@ -2411,15 +2417,19 @@ def check_p42_r9_reconcile_window_closed_release_vs_true_conflict():
     fx.deliver_external_message(b, sender="a", receiver="b",
                                 claims=(BeliefClaim(fx.REQ_AXIS, "lamp", fx.REQ_OPEN_VAL, False, 2),),
                                 deliver_at=2, sent_time=2, tag="r9-after-unlock-req")
-    b.deliver_due()
-    rv_b = s.review("b")
-    assert rv_b.preview.completion == "complete"
-    sp_b_after = s.preview_step("b")
-    assert sp_b_after.ticket is not None
-    out_b = s.commit_step(sp_b_after.ticket)
-    assert out_b.executed and b.runtime.execution_count() == 1
-    bundle_after = s.save_plan_checkpoint()
-    assert bundle_after.plan_checkpoint_id
+    try:
+        b.deliver_due()
+        rv_b = s.review("b")
+        sp_b_after = s.preview_step("b")
+        assert rv_b.preview.completion == "complete" and sp_b_after.ticket is not None
+        out_b = s.commit_step(sp_b_after.ticket)
+        assert out_b.executed and b.runtime.execution_count() == 1
+        bundle_after = s.save_plan_checkpoint()
+        assert bundle_after.plan_checkpoint_id
+    except AssertionError:
+        raise
+    except Exception as e:
+        raise AssertionError(f"字段 r9_session_unlocked_resume 解锁后重新审议提交与配套保存须恢复：{type(e).__name__}: {e}") from e
 
     # 2) 事件未写入且时钟前进导致窗口关闭：同样失效释放、不重复执行、不留待核对
     m2, b2, _ = fx.make_lamp_world()
