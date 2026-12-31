@@ -64,6 +64,8 @@ class RunnerCheckpointBundle:
     last_closed_time: object
     obs_cursors: dict
     pending_wake_reasons: tuple
+    schedule_snapshot: dict
+    schedule_state_digest: str
     audit_seq: int
     audit_prefix_digest: str
 
@@ -74,6 +76,7 @@ class RunnerCheckpointBundle:
         object.__setattr__(self, "pending_wake_reasons",
                           tuple(copy.deepcopy(dict(x)) for x in self.pending_wake_reasons))
         object.__setattr__(self, "input_consumption_log", tuple(tuple(x) for x in self.input_consumption_log))
+        object.__setattr__(self, "schedule_snapshot", copy.deepcopy(dict(self.schedule_snapshot)))
 
     def _digest_payload(self) -> dict:
         d = self.to_dict()
@@ -109,6 +112,8 @@ class RunnerCheckpointBundle:
             "seat_cursor": self.seat_cursor, "last_closed_time": self.last_closed_time,
             "obs_cursors": dict(self.obs_cursors),
             "pending_wake_reasons": [copy.deepcopy(dict(x)) for x in self.pending_wake_reasons],
+            "schedule_snapshot": copy.deepcopy(self.schedule_snapshot),
+            "schedule_state_digest": self.schedule_state_digest,
             "audit_seq": self.audit_seq, "audit_prefix_digest": self.audit_prefix_digest,
         }
 
@@ -180,6 +185,8 @@ def save_runner_checkpoint(runner) -> RunnerCheckpointBundle:
         seat_cursor=runner._seat_cursor, last_closed_time=runner._last_closed_time,
         obs_cursors=dict(runner._obs_cursors),
         pending_wake_reasons=tuple(w.to_dict() for w in runner._wake_pool),
+        schedule_snapshot=runner._business_schedule_snapshot(),
+        schedule_state_digest=runner.schedule_state_digest(),
         audit_seq=runner._audit_seq,
         audit_prefix_digest=digest([[e["seq"], e["kind"]] for e in runner._audit_log]),
     )
@@ -297,6 +304,8 @@ def _verify_semantics_before_write(manager, branch, bundle) -> None:
         if cur_obs != cnt:
             raise SchedulingCheckpointError(
                 f"字段 obs_cursor_prefix 分支主体 {sid} 当前观察数 {cur_obs} 与检查点游标 {cnt} 不符（错前缀）")
+    if not isinstance(bundle.schedule_snapshot, dict) or digest(bundle.schedule_snapshot) != bundle.schedule_state_digest:
+        raise SchedulingCheckpointError("字段 schedule_state_digest 内层业务日程前缀摘要与快照内容不符")
     try:
         agenda.rotate_seats(tuple(seats), bundle.seat_cursor)
     except SchedulingInputError as e:
@@ -315,11 +324,25 @@ def _verify_semantics_before_write(manager, branch, bundle) -> None:
     if registered.compute_digest() != bundle.compute_digest() or registered.to_dict() != bundle.to_dict():
         raise SchedulingCheckpointError("字段 runner_bundle_unregistered 同 ID 已登记包内容与传入包不一致")
 
-    # 重复接管同一已恢复包：目标分支当前已由该包恢复的活跃驱动在运行，不得重复接管
+    # R1 业务日程前缀核验：目标分支当前仍有未取代的驱动时，其业务日程前缀必须与包一致
+    # 仅针对目标分支自己的当前驱动；新分叉子支没有驱动，因此不会拿父支事后修订禁止从旧包开新子支。
     h = _runner_holder(manager).get(str(branch.history_id))
     cur_r = h.get("runner") if h is not None else None
-    if cur_r is not None and not cur_r._superseded and getattr(cur_r, "_restored_from_cp_id", None) == bundle.runner_checkpoint_id:
-        raise SchedulingCheckpointError("字段 runner_duplicate_restore 目标分支已由同一配套包恢复并活跃，拒绝重复接管")
+    if cur_r is not None and not cur_r._superseded:
+        cur_digest = cur_r.schedule_state_digest()
+        if cur_digest != bundle.schedule_state_digest:
+            raise SchedulingCheckpointError(
+                f"字段 schedule_prefix_diverged 目标分支业务日程前缀在保存后已变化（旧包摘要 {bundle.schedule_state_digest[:12]}，"
+                f"当前 {cur_digest[:12]}；新增输入、消费推进或阶段/席位/唤醒/观察游标变化均拒绝覆盖），"
+                "如需追溯改写请走显式分叉")
+
+    # R2 同代重复接管守卫：只有当前登记驱动仍绑定在目标分支现行有效运行实例上才构成同代重复装入；
+    # 冻结/归档再 resume 已换 runtime 代次，旧驱动绑定的 runtime_id 与当前不同，不属于同代重复接管。
+    cur_rt = str(branch.runtime.runtime_id)
+    if (cur_r is not None and not cur_r._superseded and branch.lifecycle == "active" and not branch.read_only
+            and getattr(cur_r, "_bound_runtime_id", None) == cur_rt
+            and getattr(cur_r, "_restored_from_cp_id", None) == bundle.runner_checkpoint_id):
+        raise SchedulingCheckpointError("字段 runner_duplicate_restore 目标分支当前有效运行代次已由同一配套包恢复并活跃，拒绝同代重复接管")
 
 
 def restore_runner(manager, branch, bundle: RunnerCheckpointBundle):

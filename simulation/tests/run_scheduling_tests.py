@@ -1809,6 +1809,123 @@ def check_c04_segmented_cost_modes():
     PR10_COST_RESULTS["segmented_modes"] = out
 
 
+# ---- 第一轮架构审计修复回归（R01–R05 对应评审 R1–R5） ------------------------------------------
+
+def check_r01_restore_rejects_advanced_schedule_prefix_and_fork_control():
+    from simulation.scheduling import SchedulingCheckpointError
+    doc = _load_pr10_json()
+    env = dict(doc["defaults"])
+    m, b, rcfg, sched = sfx.build_lamp_setup(env, history_id="hist-r01-adv-parent")
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+    r.run_until(1, budget=200)
+    cp = r.save_runner_checkpoint()
+    did = next(d.delivery_id for d in b.cognition.deliveries(status="pending") if d.receiver == "b")
+    change_inp = ExternalInput.reschedule("change-r1", 2, did, 4, source="author")
+    assert r.enqueue(change_inp) is True
+
+    prefix_digest_with_change = r.schedule_state_digest()
+    assert r.enqueue(ExternalInput.from_dict(change_inp.to_dict())) is False
+    assert r.schedule_state_digest() == prefix_digest_with_change, \
+        "字段 schedule_prefix_idempotent 同内容幂等重复登记不得改变业务日程摘要"
+
+    gen_before = r.session.generation
+    plan_d_before = r.session.plan_book.digest()
+    led_d_before = [l.content_digest() for l in r.session.goal_book.ledgers.values()]
+    exec_before = list(b.runtime.execution_records())
+    inputs_before = {k: v.to_dict() for k, v in r._inputs.items()}
+    consumed_before = tuple(r.consumed_input_ids)
+
+    e = _expect_exc(SchedulingCheckpointError, lambda: restore_runner(m, b, cp), "R1_stale_package_over_live_schedule")
+    assert "schedule_prefix" in str(e), f"字段 schedule_prefix_diverged 应给出业务日程前缀拒绝标签：{e}"
+
+    assert r.session.generation == gen_before and not r._superseded, \
+        f"字段 schedule_prefix_reject_state 拒绝恢复不得使原会话失效：gen {gen_before}->{r.session.generation}"
+    assert {k: v.to_dict() for k, v in r._inputs.items()} == inputs_before and \
+        tuple(r.consumed_input_ids) == consumed_before and r.session.plan_book.digest() == plan_d_before and \
+        [l.content_digest() for l in r.session.goal_book.ledgers.values()] == led_d_before and \
+        list(b.runtime.execution_records()) == exec_before and b.runtime.clock().now == 1, \
+        "字段 schedule_prefix_reject_state 拒绝恢复不得改变输入/消费位置/计划账本/执行账本"
+
+    child = m.fork(str(b.history_id), at_checkpoint_id=cp.world_checkpoint_id, history_id="hist-r01-fork-from-p")
+    rc = restore_runner(m, child, cp)
+    assert "change-r1" not in [i.input_id for i in rc._inputs.values()] and \
+        "change-r1" not in rc.consumed_input_ids, f"字段 schedule_fork_clean_inputs 新子支不应继承父支事后登记的改期：{list(rc._inputs)}"
+
+    r.run_until(4, budget=2000)
+    rc.run_until(4, budget=2000)
+    assert sfx.business_actual(b, r.session)["final_custodian"] == "B" and "change-r1" in r.consumed_input_ids, \
+        f"字段 schedule_parent_keeps_change 父支原驱动应保留改期并停在乙：{sfx.business_actual(b, r.session)}"
+    assert sfx.business_actual(child, rc.session) == _json_expected_for("S01"), \
+        f"字段 schedule_child_original_route 新子支按 P 原日程应正常交到丙：{sfx.business_actual(child, rc.session)}"
+
+    # 正对照：同内容幂等重复登记与查询/计时指标不改变前缀，原地同前缀恢复仍成功
+    m2, b2, rcfg2, sched2 = sfx.build_lamp_setup(env, history_id="hist-r01-clean-ctrl")
+    r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    r2.run_until(1, budget=200)
+    cp2 = r2.save_runner_checkpoint()
+    for item in sched2:
+        r2.enqueue(item)
+    r2.metrics
+    r2.audit_log()
+    r2_rest = restore_runner(m2, b2, cp2)
+    r2_rest.run_until(4, budget=2000)
+    assert sfx.business_actual(b2, r2_rest.session) == _json_expected_for("S01"), \
+        "字段 schedule_clean_in_place_restore 幂等重复与查询后原地恢复须保持原轨迹"
+
+
+def check_r02_cross_runtime_cycle_and_same_generation_duplicate_guard():
+    from simulation.scheduling import SchedulingCheckpointError
+    doc = _load_pr10_json()
+    env = dict(doc["defaults"])
+
+    for label, ops in (
+        ("freeze_twice", ("freeze", "freeze")),
+        ("archive_twice", ("archive", "archive")),
+        ("mixed_fa", ("freeze", "archive")),
+        ("mixed_af", ("archive", "freeze")),
+    ):
+        m, b, rcfg, sched = sfx.build_lamp_setup(env, history_id=f"hist-r02-{label}")
+        h = str(b.history_id)
+        r_old = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+        r_old.run_until(1, budget=200)
+        cp = r_old.save_runner_checkpoint()
+        cur_r = r_old
+        prev_gen = r_old.session.generation
+        for step_op in ops:
+            if step_op == "freeze":
+                m.freeze(h, reason=f"r02-{label}")
+            else:
+                m.archive(h, reason=f"r02-{label}")
+            _expect_exc(SchedulingError, lambda: cur_r.run_until(4, budget=20), f"R02_old_ref_while_{step_op}")
+            m.resume(h, reason="r02-resume")
+            _expect_exc(SchedulingError, lambda: cur_r.run_until(4, budget=20), f"R02_old_ref_after_{step_op}_resume")
+            prev_r = cur_r
+            cur_r = restore_runner(m, b, cp)
+            assert cur_r is not prev_r and cur_r.session.generation > prev_gen and prev_r._superseded, \
+                f"字段 r02_generation_advanced {label} 跨代恢复须安装新代次并取代旧驱动"
+            prev_gen = cur_r.session.generation
+            _expect_exc(SchedulingError, lambda pr=prev_r: pr.run_until(4, budget=20), f"R02_prev_driver_dead_{label}")
+            assert b.runtime.clock().now == 1
+        cur_r.run_until(4, budget=2000)
+        assert sfx.business_actual(b, cur_r.session)["final_custodian"] == "C", f"{label} 跨代两轮恢复后续跑应到丙"
+
+    m2, b2, rcfg2, sched2 = sfx.build_lamp_setup(env, history_id="hist-r02-same-gen-dup")
+    r_orig = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    r_orig.run_until(1, budget=200)
+    cp2 = r_orig.save_runner_checkpoint()
+    r_first = restore_runner(m2, b2, cp2)
+    gen_after_first = r_first.session.generation
+    pb_before = r_first.session.plan_book.digest()
+    e = _expect_exc(SchedulingCheckpointError, lambda: restore_runner(m2, b2, cp2), "R02_same_gen_duplicate_rejected")
+    assert "duplicate" in str(e), f"字段 runner_duplicate_restore 同代重复装入应有明确标签：{e}"
+    assert not r_first._superseded and r_first.session.generation == gen_after_first and \
+        r_first.session.plan_book.digest() == pb_before and r_orig._superseded, \
+        "字段 runner_duplicate_restore 同代重复拒绝不得顶替当前有效驱动或复活旧驱动"
+    _expect_exc(SchedulingError, lambda: r_orig.run_until(4, budget=50), "R02_old_driver_cannot_revive")
+    r_first.run_until(4, budget=2000)
+    assert sfx.business_actual(b2, r_first.session) == _json_expected_for("S01"), "当前有效驱动应继续正常工作"
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -1851,6 +1968,8 @@ CHECKS = [
     ('C02 局部唤醒初审与稳态单人重审小实验', check_c02_local_wake_scaling),
     ('C03 多信同批合并一次重审小实验', check_c03_merged_wake_scaling),
     ('C04 分段续跑成本与队列峰值对照小实验', check_c04_segmented_cost_modes),
+    ('R01 业务日程前缀保护旧包恢复与新子支分叉正对照', check_r01_restore_rejects_advanced_schedule_prefix_and_fork_control),
+    ('R02 跨运行代次重复恢复放行与同代重复拒绝', check_r02_cross_runtime_cycle_and_same_generation_duplicate_guard),
 ]
 
 

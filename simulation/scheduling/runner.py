@@ -148,6 +148,29 @@ class WorldRunner:
         from .checkpoint import save_runner_checkpoint as _save
         return _save(self)
 
+    def _business_schedule_snapshot(self) -> dict:
+        """业务日程前缀不可变快照：覆盖注册输入、消费位置、阶段/轮次、席位、未消费唤醒与观察游标。"""
+        return {
+            "registered_inputs": sorted([i.to_dict() for i in self._inputs.values()], key=lambda d: d["input_id"]),
+            "consumed_log": [[iid, cclk] for iid, cclk in self._consumed_inputs.items()],
+            "phase": self._phase,
+            "batch_time": self._batch_time,
+            "last_closed_time": self._last_closed_time,
+            "round_no": self._round_no,
+            "same_time_rounds": self._same_time_rounds,
+            "round_participants": list(self._round_participants),
+            "round_turn_pos": self._round_turn_pos,
+            "seat_cursor": self._seat_cursor,
+            "delivery_done_key": (list(self._delivery_done_key) if self._delivery_done_key is not None else None),
+            "delivery_blocked": bool(self._delivery_blocked),
+            "wake_pool": [w.to_dict() for w in sorted(self._wake_pool, key=lambda x: x.reason_id)],
+            "obs_cursors": {k: self._obs_cursors[k] for k in sorted(self._obs_cursors)},
+        }
+
+    def schedule_state_digest(self) -> str:
+        """当前业务日程前缀内容摘要（新增输入会改变，幂等重复与计时/查询指标不改变）。"""
+        return digest(self._business_schedule_snapshot())
+
     def audit_log(self) -> tuple:
         """只读研究者审计轨迹快照（纯查询，不修改任何状态）。"""
         import copy
