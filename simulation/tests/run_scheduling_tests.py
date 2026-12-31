@@ -28,7 +28,8 @@ from simulation.scheduling.errors import (  # noqa: E402
 from simulation.scheduling.model import (  # noqa: E402
     ExternalInput, RunReport, RunnerConfig, WakeReason,
 )
-from simulation.scheduling import agenda, WorldRunner  # noqa: E402
+from simulation.scheduling import agenda, WorldRunner, restore_runner  # noqa: E402
+from simulation.scheduling import SchedulingCheckpointError  # noqa: E402
 import scheduling_fixture as sfx  # noqa: E402
 
 
@@ -1292,6 +1293,254 @@ def check_s28_invalid_times_budgets_conflicts_and_report_leak():
     assert len(rep5.researcher["turns"]) > 0 and rep5.subjects["a"] != rep5.researcher
 
 
+# ---- 阶段 4：配套检查点、分叉、冻结归档与恢复 -----------------------------------------------
+
+def _json_expected_for(case_id):
+    return next(c["expected"] for c in _load_pr10_json()["cases"] if c["id"] == case_id)
+
+
+def check_s23_t1_stable_fork_reschedule_and_restore_continuity():
+    doc = _load_pr10_json()
+    env = {**doc["defaults"]}
+    # 额外加两条外部输入：一条 T1 已消费（收信），一条 T3 未来消费（未消费）——验证恢复后 consumed_input_ids 精确保留
+    from simulation.scheduling import ExternalInput
+    extra_early = ExternalInput.message("pre-t1-note", 1, "b", "a",
+                                        (("plain_seed", "obj", "ok", False, 1),), deliver_at=1, source="seed")
+    extra_late = ExternalInput.message("future-t3-note", 3, "b", "a",
+                                       (("plain_later", "obj", "later", False, 3),), deliver_at=3, source="seed")
+
+    # 基线连续一次跑完（含同样两条额外外部输入）
+    m0, b0, rcfg0, sched0 = sfx.build_lamp_setup(env, history_id="hist-s23-baseline")
+    r_base = WorldRunner.start(m0, str(b0.history_id), config=rcfg0, schedule=tuple(sched0) + (extra_early, extra_late))
+    r_base.run_until(4, budget=2000)
+    base_trace = _biz_trace_from_audit(r_base.audit_log(), b0, r_base.session)
+    base_actual = sfx.business_actual(b0, r_base.session)
+    assert base_actual["final_custodian"] == "C", base_actual
+
+    # 测试支 1：同支 T1 稳定边界保存+恢复后继续 == 连续运行；且恢复后 _applied 已清空须重审才走
+    m1, b1, rcfg1, sched1 = sfx.build_lamp_setup(env, history_id="hist-s23-samebranch")
+    r1 = WorldRunner.start(m1, str(b1.history_id), config=rcfg1, schedule=tuple(sched1) + (extra_early, extra_late))
+    r1.run_until(1, budget=500)
+    assert b1.runtime.clock().now == 1
+    consumed_at_save = tuple(r1.consumed_input_ids)
+    assert "pre-t1-note" in consumed_at_save and "future-t3-note" not in consumed_at_save
+    bundle = r1.save_runner_checkpoint()
+    assert bundle.clock_now == 1 and bundle.consumed_input_ids == consumed_at_save
+    r1_rest = restore_runner(m1, b1, bundle)
+    assert r1_rest is not r1 and tuple(r1_rest.consumed_input_ids) == consumed_at_save, \
+        f"字段 consumed_input_ids 恢复后必须完整保留已消费外部输入：{r1_rest.consumed_input_ids} vs {consumed_at_save}"
+    # 旧引用立即失效（恢复更换会话后原引用仍失效）
+    _expect_exc(SchedulingError, lambda: r1.run_until(2, budget=10), "S23_old_runner_ref_invalid_after_restore")
+    r1_rest.run_until(4, budget=2000)
+    tr1 = _biz_trace_from_audit([e for e in r1_rest.audit_log()], b1, r1_rest.session)
+    # 比较业务结果与完整业务要素（审计游标从保存点续起，不含保存前回合日志）
+    assert sfx.business_actual(b1, r1_rest.session) == base_actual, \
+        f"字段 S23_restore_continuity 同支恢复终局须与连续运行一致：{sfx.business_actual(b1, r1_rest.session)} vs {base_actual}"
+    assert r1_rest.consumed_input_ids == r_base.consumed_input_ids, \
+        f"字段 consumed_input_ids 恢复续跑后最终消费集合须与连续运行完全一致：{r1_rest.consumed_input_ids} vs {r_base.consumed_input_ids}"
+    # 未来那条外部输入在续跑中只被消费一次（不因旧输入丢失而重发）
+    assert sum(1 for x in r1_rest.consumed_input_ids if x == "future-t3-note") == 1
+
+    # 测试支 2：T1 保存并精确分叉出子支1与子支2；子支1改期请求投递到 T4 错过窗口，父支与子支2不变
+    m2, b2, rcfg2, sched2 = sfx.build_lamp_setup(env, history_id="hist-s23-fork-parent")
+    r_parent = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    r_parent.run_until(1, budget=500)
+    bnd = r_parent.save_runner_checkpoint()
+    parent_msgs_before = len(b2.cognition.messages())
+    parent_led_before = r_parent.session.goal_book.ledger_for("a").content_digest()
+
+    child1 = m2.fork(str(b2.history_id), at_checkpoint_id=bnd.world_checkpoint_id, history_id="hist-s23-child-early")
+    child2 = m2.fork(str(b2.history_id), at_checkpoint_id=bnd.world_checkpoint_id, history_id="hist-s23-child-sib")
+    rc1 = restore_runner(m2, child1, bnd)
+    rc2 = restore_runner(m2, child2, bnd)
+    assert bnd.world_checkpoint_id in {child1.fork_checkpoint_id, child2.fork_checkpoint_id}
+
+    # 在子支1登记 T2 改期输入：将继承到的请求待投递项从 T2 改到 T4（只读找唯一 pending 请求投递）
+    pend_req_dids = sorted(d.delivery_id for d in child1.cognition.deliveries(status="pending")
+                           if d.receiver == "b")
+    assert len(pend_req_dids) == 1, f"子支1 应继承恰 1 条待投递请求：{pend_req_dids}"
+    rc1.enqueue(ExternalInput.reschedule("child-reschedule", 2, pend_req_dids[0], 4, source="child-author"))
+    rc1.run_until(4, budget=2000)
+    act_child1 = sfx.business_actual(child1, rc1.session)
+    assert act_child1["attempts"] == [] and act_child1["final_custodian"] == "B", \
+        f"字段 S23_child_missed_window 子支改期到 T4 后应错过交接窗口：{act_child1}"
+    assert all(d.delivered_at == 4 for d in child1.cognition.deliveries()
+               if d.delivery_id == pend_req_dids[0]), "子支改期项应在 T4 才投递（actual_delivery_time）"
+
+    # 父支与兄弟子支各自继续（父支用原驱动，兄弟子支用其恢复驱动）→ 均不受子支1影响，得到 S01 正常终局
+    r_parent.run_until(4, budget=2000)
+    rc2.run_until(4, budget=2000)
+    act_p = sfx.business_actual(b2, r_parent.session)
+    act_sib = sfx.business_actual(child2, rc2.session)
+    exp_s01 = _json_expected_for("S01")
+    assert act_p == exp_s01 and act_sib == exp_s01, f"字段 S23_parent_sibling_unaffected 父支/兄弟支应保持原轨迹：{act_p} / {act_sib}"
+    # 三者的目标书/计划书互不共享写污染：父支与兄弟支业务计划书完全一致，子支1与它们独立
+    def norm_plan_book(sess):
+        return (
+            [(i.owner_id, i.goal_id, i.template_id, i.template_version, i.node_id, i.status, i.end_reason,
+              i.progress_version, i.step_seq, i.request_code, i.supersedes)
+             for i in sess.plan_book.instances],
+            [(r.effect_kind, r.node_id, r.result, r.clock_now,
+              r.action.get("action_type") if r.action else None) for r in sess.plan_book.receipts],
+        )
+    assert norm_plan_book(r_parent.session) == norm_plan_book(rc2.session), \
+        "字段 S23_sibling_plan_diverged 子支1改期不得污染兄弟支规范化业务计划书"
+    # 跨支规范化业务结果与基线连续运行一致（跨分支去除 command_id 等运行实例哈希）
+    assert sfx.business_actual(b2, r_parent.session) == base_actual and \
+        sfx.business_actual(child2, rc2.session) == base_actual
+
+
+def check_s24_bundle_semantic_tamper_and_identity_rejections():
+    from simulation.scheduling import checkpoint as cp_mod
+
+    def make_saved_at_t(label_suffix):
+        m, b, rcfg, sched = sfx.build_lamp_setup(
+            {"c_place": "office", "visibility": "participants", "b_policy": "cooperate",
+             "seats": ["A", "B"], "public_time_signals": [{"at": 3, "to": ["A"]},
+                                                          {"at": 4, "to": ["A", "B"]}],
+             "external_inputs": [{"kind": "wrong_receipt", "at": 2, "sender": "B", "to": "A",
+                                  "mode": "accept", "custodian_claims": ["A"]}]},
+            history_id=f"hist-s24-{label_suffix}")
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+        return m, b, r
+
+
+    m_a, b_a, r_a = make_saved_at_t("base-a")
+    r_a.run_until(2, budget=500)
+    # 若 T2 非稳定边界则跑到 T3 后检查稳定；先找 T1/T2 稳定点：直接用 T1 包测语义
+    m1, b1, r1 = make_saved_at_t("b1-t1")
+    r1.run_until(1, budget=200)
+    bnd1 = r1.save_runner_checkpoint()
+    # 晚期稳定包：run_until(3) 会把 T3 时点工作完整跑完并封闭（select_time、时钟 3），T2 外部输入已消费
+    m2, b2, r2 = make_saved_at_t("t3-stab")
+    r2.run_until(3, budget=2000)
+    assert r2._phase == "select_time" and b2.runtime.clock().now == 3 and not r2.has_pending_reconciliation
+    bnd2 = r2.save_runner_checkpoint()
+    assert bnd2.consumed_input_ids and bnd2.clock_now == 3
+
+    def expect_semantic(label, fn, tag):
+        e = _expect_exc(SchedulingCheckpointError, fn, label)
+        assert tag in str(e), f"字段 S24_semantic_tag_{label} 必须到达指定语义校验 [{tag}]，实际错误：{e}"
+
+    # 1) 配套错换：把 bnd1 的 plan_bundle 换成晚期 bnd2 的 plan_bundle（重算外层摘要）
+    bad_swap = bnd1.recomputed_with_changes(
+        plan_bundle=bnd2.plan_bundle, plan_bundle_id=bnd2.plan_bundle_id, plan_book_digest=bnd2.plan_book_digest)
+    expect_semantic("swap_pair", lambda: restore_runner(m1, b1, bad_swap), "plan_pair_binding")
+
+    # 2) 早期世界搭晚期日程：晚期 runner 消费/时刻字段 + 早期世界检查点与其配套 plan_bundle
+    early_wcp = bnd1.world_checkpoint_id
+    late_with_early_w = bnd2.recomputed_with_changes(
+        world_checkpoint_id=bnd1.world_checkpoint_id, world_checkpoint_digest=bnd1.world_checkpoint_digest)
+    expect_semantic("early_world_late_sched", lambda: restore_runner(m1, b1, late_with_early_w), "plan_pair_binding")
+
+    late_pair_with_early_cp = bnd2.recomputed_with_changes(
+        world_checkpoint_id=bnd1.world_checkpoint_id, world_checkpoint_digest=bnd1.world_checkpoint_digest,
+        plan_bundle=bnd1.plan_bundle, plan_bundle_id=bnd1.plan_bundle_id, plan_book_digest=bnd1.plan_book_digest,
+        plan_receipt_count=bnd1.plan_receipt_count)
+    # 此时 world/plan 内部互相一致，但早期检查点世界时刻 != 晚期包 clock_now（或已消费时刻超出）
+    expect_semantic("early_world_pair_late_clock", lambda: restore_runner(m1, b1, late_pair_with_early_cp),
+                    "checkpoint_clock_binding")
+
+    # 3) 重复消费：consumed_input_ids 中同一输入 ID 出现两次
+    dup_consumed = bnd2.recomputed_with_changes(consumed_input_ids=bnd2.consumed_input_ids + (bnd2.consumed_input_ids[0],))
+    expect_semantic("dup_consumed_ids", lambda: restore_runner(m2, b2, dup_consumed), "consumed_input_ids")
+    # 消费记录声称消费了从未登记的 input_id
+    unknown_consumed = bnd2.recomputed_with_changes(
+        consumed_input_ids=bnd2.consumed_input_ids + ("never-registered-input",))
+    expect_semantic("unknown_consumed", lambda: restore_runner(m2, b2, unknown_consumed), "consumed_input_ids")
+
+    # 4) 篡改配置后只重算外层摘要（不更新内部 runner_config_inner_digest）
+    tampered_cfg = {**dict(bnd1.runner_pure_config), "seats": list(reversed(bnd1.runner_pure_config["seats"]))}
+    cfg_tamper = bnd1.recomputed_with_changes(runner_pure_config=tampered_cfg)
+    expect_semantic("cfg_tamper_outer_only", lambda: restore_runner(m1, b1, cfg_tamper), "runner_config_digest")
+
+    # 其他格式/未来包/前缀/未登记包：全部在任何业务写入前拒绝
+    state_before = (b1.runtime.clock().now, r1.session.plan_book.digest(), len(b1.cognition.messages()))
+    forged_unregistered = bnd1.recomputed_with_changes(source_history_id=bnd1.source_history_id,
+                                                       audit_seq=bnd1.audit_seq + 5)
+    # audit_seq 属合法字段修改，若外层自洽重算且未登记，须被登记/身份校验拒绝（且不改分支）
+    _expect_exc(SchedulingCheckpointError, lambda: restore_runner(m1, b1, forged_unregistered), "unregistered_forged_bundle")
+    assert (b1.runtime.clock().now, r1.session.plan_book.digest(), len(b1.cognition.messages())) == state_before
+
+    # 未来包/错分支时点：把晚期 bnd2 恢复到仍在 T1 的 b1（且 b1 活跃会话状态与 bnd2 不符）
+    _expect_exc(SchedulingCheckpointError, lambda: restore_runner(m1, b1, bnd2), "future_or_mismatched_bundle")
+    assert (b1.runtime.clock().now, r1.session.plan_book.digest()) == (state_before[0], state_before[1])
+
+    # 重复接管：同一恢复后仍活跃的包再次 restore 同一分支须拒绝且原活跃驱动继续可用
+    m3, b3, rcfg3, sched3 = sfx.build_lamp_setup(doc_env := _load_pr10_json()["defaults"], history_id="hist-s24-dup-restore")
+    r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg3, schedule=sched3)
+    r3.run_until(1, budget=200)
+    bnd3 = r3.save_runner_checkpoint()
+    r3a = restore_runner(m3, b3, bnd3)
+    assert r3._superseded, "恢复替换会话后旧 runner 必须标记为已取代"
+    _expect_exc(SchedulingCheckpointError, lambda: restore_runner(m3, b3, bnd3), "duplicate_restore_takeover")
+    # 合法新会话 r3a 未被失败重复接管破坏
+    r3a.run_until(4, budget=500)
+    assert sfx.business_actual(b3, r3a.session) == _json_expected_for("S01")
+
+
+def check_s25_freeze_archive_old_ref_reject_and_half_save_guards():
+    doc = _load_pr10_json()
+    exp_s01 = _json_expected_for("S01")
+
+    for op in ("freeze", "archive"):
+        m, b, rcfg, sched = sfx.build_lamp_setup(doc["defaults"], history_id=f"hist-s25-{op}")
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+        r.run_until(1, budget=200)
+        bnd = r.save_runner_checkpoint()
+        if op == "freeze":
+            m.freeze(str(b.history_id), reason="test")
+        else:
+            m.archive(str(b.history_id), reason="test")
+        assert b.lifecycle == ("frozen" if op == "freeze" else "archived")
+        pb_before = r.session.plan_book.digest()
+
+        for label, fn in (
+            ("run_until", lambda: r.run_until(4, budget=50)),
+            ("step", lambda: r.step()),
+            ("enqueue", lambda: r.enqueue(ExternalInput.time_signal("post-frz", 5, ("a",)))),
+            ("save", lambda: r.save_runner_checkpoint()),
+        ):
+            _expect_exc(SchedulingError, fn, f"S25_{op}_old_ref_{label}")
+        assert r.session.plan_book.digest() == pb_before, f"{op} 后旧引用拒写不得改动计划书"
+
+        # 合法 resume 后，旧驱动仍不可继续写；经配套 restore_runner 恢复可继续且原引用仍失效
+        m.resume(str(b.history_id), reason="resume")
+        _expect_exc(SchedulingError, lambda: r.run_until(4, budget=50), f"S25_{op}_old_ref_after_resume")
+        r_new = restore_runner(m, b, bnd)
+        r_new.run_until(4, budget=1000)
+        assert sfx.business_actual(b, r_new.session) == exp_s01, f"{op} 恢复继续终局须与 S01 一致"
+        _expect_exc(SchedulingError, lambda: r.run_until(4, budget=50), f"S25_{op}_superseded_old_ref")
+
+    # 半轮保存拒绝（预算停在非稳定阶段）
+    m2, b2, rcfg2, sched2 = sfx.build_lamp_setup(doc["defaults"], history_id="hist-s25-half")
+    r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    half_budget = None
+    for k in range(1, 30):
+        mp, bp, _ = fx.make_lamp_world(history_id=f"hist-s25-half-p-{k}")
+        rp = WorldRunner.start(mp, str(bp.history_id), config=rcfg2, schedule=sched2)
+        rp.run_until(4, budget=k)
+        if rp._phase != "select_time":
+            half_budget = k
+            break
+    assert half_budget is not None
+    r2.run_until(4, budget=half_budget)
+    pb2 = r2.session.plan_book.digest()
+    _expect_exc(SchedulingError, lambda: r2.save_runner_checkpoint(), "S25_mid_round_save_rejected")
+    assert r2.session.plan_book.digest() == pb2, "半轮保存拒绝不得改动状态"
+
+    # 缺包空启动拒绝：子支携带规划检查点/请求前缀时普通 WorldRunner.start 不得绕过
+    m3, b3, rcfg3, sched3 = sfx.build_lamp_setup(doc["defaults"], history_id="hist-s25-noprefix")
+    r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg3, schedule=sched3)
+    r3.run_until(1, budget=200)
+    bnd3 = r3.save_runner_checkpoint()
+    child = m3.fork(str(b3.history_id), at_checkpoint_id=bnd3.world_checkpoint_id)
+    child_msgs_before = len(child.cognition.messages())
+    e = _expect_exc(SchedulingError, lambda: WorldRunner.start(
+        m3, str(child.history_id), config=rcfg3, schedule=()), "S25_plain_start_inherited_rejected")
+    assert len(child.cognition.messages()) == child_msgs_before, "被拒绝的空启动不得改动子支消息"
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -1326,6 +1575,9 @@ CHECKS = [
     ('S22 真冲突保留锁与失效路径释放', check_s22_true_conflict_lock_and_invalidated_release),
     ('S26 动态投递发现改期生效与远跳计量', check_s26_dynamic_delivery_reschedule_and_far_jump_metrics),
     ('S28 非法时间预算输入冲突拒绝与报告不泄密', check_s28_invalid_times_budgets_conflicts_and_report_leak),
+    ('S23 T1 稳定保存分叉改期与恢复连续一致', check_s23_t1_stable_fork_reschedule_and_restore_continuity),
+    ('S24 配套包四类语义篡改与身份重复拒绝', check_s24_bundle_semantic_tamper_and_identity_rejections),
+    ('S25 冻结归档旧引用拒写与半轮缺包保护', check_s25_freeze_archive_old_ref_reject_and_half_save_guards),
 ]
 
 

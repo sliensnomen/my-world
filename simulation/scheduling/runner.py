@@ -63,6 +63,7 @@ class WorldRunner:
 
         self._audit_log: list[dict] = []
         self._audit_seq = 0
+        self._restored_from_cp_id = None
         self._bound_runtime_id = bridge.runtime_id()
         self._bound_clock = bridge.clock_now()
         self._bound_exec_prefix = bridge.execution_prefix_digest()
@@ -139,6 +140,11 @@ class WorldRunner:
         m = self._bridge.metrics_snapshot()
         m["_observations_harvested"] = self._observations_harvested_total
         return m
+
+    def save_runner_checkpoint(self):
+        """在稳定边界保存 PR09 原配套包 + 调度前缀配套检查点（返回 RunnerCheckpointBundle）。"""
+        from .checkpoint import save_runner_checkpoint as _save
+        return _save(self)
 
     def audit_log(self) -> tuple:
         """只读研究者审计轨迹快照（纯查询，不修改任何状态）。"""

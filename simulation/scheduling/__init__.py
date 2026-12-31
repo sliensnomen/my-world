@@ -6,9 +6,11 @@ from .errors import (
 )
 from .model import ExternalInput, RunReport, RunnerConfig, WakeReason
 from .runner import WorldRunner
+from .checkpoint import RunnerCheckpointBundle, restore_runner, save_runner_checkpoint
 
 __all__ = [
     "ExternalInput", "RunReport", "RunnerConfig", "WakeReason",
     "SchedulingError", "SchedulingInputError", "SchedulingStateError",
     "SchedulingCheckpointError", "SchedulingInternalError", "WorldRunner",
+    "RunnerCheckpointBundle", "save_runner_checkpoint", "restore_runner",
 ]
