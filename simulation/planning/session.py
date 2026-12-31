@@ -243,15 +243,54 @@ def _plan_checkpoint_origins(manager, *, create=False) -> dict:
 
 
 def _record_plan_branch_lineage(manager, branch, source_kind: str) -> None:
-    _plan_lineage_map(manager, create=True)[str(branch.history_id)] = {
+    lin = _plan_lineage_map(manager, create=True)
+    bid = str(branch.history_id)
+    prev = lin.get(bid) or {}
+    ceiling = prev.get("ceiling_before_first_plan")
+    if ceiling is None:
+        ceiling = branch.checkpoint_position_ceiling
+    lin[bid] = {
         "parent_history_id": (str(branch.parent_history_id) if branch.parent_history_id is not None else None),
         "fork_checkpoint_id": branch.fork_checkpoint_id,
         "recorded_by": source_kind,
+        "ceiling_before_first_plan": ceiling,
     }
 
 
+def _cp_carries_plan_prefix(manager, cp_id, lin: dict, cp_origins: dict, visited: frozenset) -> bool:
+    if not cp_id:
+        return False
+    if cp_id in cp_origins:
+        return True
+    try:
+        cp = manager.checkpoint(cp_id)
+    except Exception:
+        return False
+    point = cp.fork_point
+    src_hid = str(point.source_history_id)
+    rec = lin.get(src_hid)
+    if rec is not None and point.checkpoint_position > rec.get("ceiling_before_first_plan", 0):
+        return True
+    try:
+        src_branch = manager.get(src_hid)
+    except Exception:
+        return False
+    return _branch_inherits_plan_prefix(manager, src_branch, lin, cp_origins, visited)
+
+
+def _branch_inherits_plan_prefix(manager, branch, lin: dict, cp_origins: dict, visited=frozenset()) -> bool:
+    bid = str(branch.history_id)
+    if bid in visited:
+        return False
+    next_visited = visited | {bid}
+    for cp_id in (branch.fork_checkpoint_id, branch.recovery_checkpoint_id):
+        if _cp_carries_plan_prefix(manager, cp_id, lin, cp_origins, next_visited):
+            return True
+    return False
+
+
 def _branch_plan_prefix_reason(manager, branch) -> str | None:
-    """只依据已登记的规划会话谱系与规划配套检查点来源判断，不用任意消息数或任意历史一刀切。"""
+    """按实际分叉检查点位置相对父支首次规划前水位的先后判断继承，不用祖先当前是否规划反推过去。"""
     cp_origins = _plan_checkpoint_origins(manager)
     lin = _plan_lineage_map(manager)
     bid = str(branch.history_id)
@@ -260,23 +299,8 @@ def _branch_plan_prefix_reason(manager, branch) -> str | None:
     for cp in (branch.fork_checkpoint_id, branch.recovery_checkpoint_id):
         if cp and cp in cp_origins:
             return f"checkpoint_plan_origin:{cp}"
-
-    visited = {bid}
-    cur = branch
-    while getattr(cur, "parent_history_id", None) is not None:
-        pid = str(cur.parent_history_id)
-        if pid in visited:
-            break
-        visited.add(pid)
-        try:
-            cur = manager.get(pid)
-        except Exception:
-            break
-        if str(cur.history_id) in lin:
-            return f"planned_ancestor:{cur.history_id}"
-        for cp in (cur.fork_checkpoint_id, cur.recovery_checkpoint_id):
-            if cp and cp in cp_origins:
-                return f"ancestor_checkpoint_plan_origin:{cur.history_id}:{cp}"
+    if _branch_inherits_plan_prefix(manager, branch, lin, cp_origins):
+        return "inherited_plan_checkpoint_prefix"
     return None
 
 
@@ -603,6 +627,13 @@ class PlanSession:
             return None
         if ar_act.key() != ni.get("action_key") or ar_act.actor != subject_id:
             return None
+        methods_now, _, _ = self._resolved_methods_and_menu(subject_id, view)
+        mi_now = next((m for m in methods_now if m.method_id == ni.get("method_id")), None)
+        if mi_now is None or ar_act.action_type != mi_now.action_type:
+            return None
+        if (canon(ar_act.params_dict()) != canon(dict(mi_now.params)) or
+                canon(ar_act.window.to_dict()) != canon(mi_now.window.to_dict())):
+            return None
         return public_intention_projection(ni)
 
     def current_public_intention(self, subject_id: str) -> dict | None:
@@ -725,8 +756,8 @@ class PlanSession:
                 effect = None
                 if step.selection_type in ("send", "attempt"):
                     node = tpl_for_plan.node(step.node_id)
-                    ar_rec = self._applied.get(subject_id)
-                    mi = next((m for m in (ar_rec.methods if ar_rec else ()) if m.method_id == node.method_id), None)
+                    methods_now = self._resolved_methods_and_menu(subject_id, meta["view"])[0]
+                    mi = next((m for m in methods_now if m.method_id == node.method_id), None)
                     if mi is None:
                         raise PlanningInputError(f"已应用审议的方法列表中找不到节点方法 {node.method_id!r}")
                     binding = self.config.binding_for(node.action_type)
@@ -1046,12 +1077,24 @@ class PlanSession:
 
             binding = self.config.binding_for(step_re.action["action_type"])
             node_method_id = ticket.method_id
-            mi = next((m for m in self._applied[ticket.subject_id].methods if m.method_id == node_method_id), None)
-            validate_binding(step_re.action, subject_id=ticket.subject_id, binding=binding,
-                             expected_params=(mi.params if mi else None),
-                             expected_window=(mi.window if mi else None))
+            view_now = self._branch.cognition.view_for(ticket.subject_id)
+            methods_now, _, _ = self._resolved_methods_and_menu(ticket.subject_id, view_now)
+            mi_cur = next((m for m in methods_now if m.method_id == node_method_id), None)
+            if mi_cur is None:
+                raise PlanningInputError(f"字段 plan_action_effect_consistency 当前计划参数下找不到方法 {node_method_id!r}")
+            ar_checked = validate_binding(step_re.action, subject_id=ticket.subject_id, binding=binding,
+                                          expected_params=mi_cur.params, expected_window=mi_cur.window)
+            plan_params_now = inst_base_for_version.params_dict()
+            act_params_now = ar_checked.params_dict()
+            if ("request_code" in binding.param_keys and "request_code" in plan_params_now and
+                    canon(act_params_now["request_code"]) != canon(plan_params_now["request_code"])):
+                raise PlanningInputError("字段 plan_action_effect_consistency 行动 request_code 与当前计划参数不一致")
             clock_now = self._branch.runtime.clock().now
-            if eff_re is not None and eff_re.digest() != ticket.effect_digest:
+            eff_fresh = build_effect(ar_checked, binding=binding, command_id=ticket.command_id, clock_now=clock_now,
+                                     expected_params=mi_cur.params, expected_window=mi_cur.window,
+                                     rule_version=(self._rule_version_for(step_re.action["action_type"])
+                                                   if step_re.selection_type == "attempt" else 1))
+            if eff_re is None or eff_re.digest() != ticket.effect_digest or eff_fresh.digest() != eff_re.digest():
                 raise PlanningStaleError("字段 stale_ticket 重建效果摘要与凭据不一致")
 
             ar_now = self._applied[ticket.subject_id]
@@ -1168,12 +1211,21 @@ class PlanSession:
         self._assert_session_current()
         self._assert_branch_active()
         branch = self._branch
-        if branch.runtime.clock().now != cmd.clock_now:
-            return "unconfirmed", f"世界时钟已变化（登记 {cmd.clock_now}，当前 {branch.runtime.clock().now}）"
-        if (branch.runtime.state_version != cmd.state_version_before or
-                branch.runtime.execution_count() != cmd.exec_count_before or
-                self._execution_prefix_digest() != cmd.execution_prefix_digest):
-            return "unconfirmed", "世界状态版本或正式执行前缀已变化，无法判明原命令是否受影响"
+        clock_changed = branch.runtime.clock().now != cmd.clock_now
+        prefix_changed = (branch.runtime.state_version != cmd.state_version_before or
+                          branch.runtime.execution_count() != cmd.exec_count_before or
+                          self._execution_prefix_digest() != cmd.execution_prefix_digest)
+        if clock_changed or prefix_changed:
+            try:
+                win_old = Window.from_dict(cmd.step.action["window"])
+            except Exception as e:
+                return "unconfirmed", f"原命令行动窗口无法解析，无法确认外部作用安全时点：{type(e).__name__}"
+            now_clock = branch.runtime.clock().now
+            if not win_old.allows_start(now_clock):
+                return "invalidated", (f"外部作用确认未发生且原行动窗口已关闭（当前时钟 {now_clock}，"
+                                       f"原窗口 {win_old.to_dict()}），旧命令失效退回重新审议")
+            return "invalidated", (f"外部作用确认未发生，但世界时钟或正式执行前缀已变化（登记时钟 {cmd.clock_now}，"
+                                   f"当前 {now_clock}），退回按当前时点重新审议生成新效果")
 
         if cmd.effect_kind not in ("message", "event"):
             return "retry", ""

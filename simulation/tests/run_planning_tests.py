@@ -906,7 +906,7 @@ def check_p20_reconcile_locks_and_stale_tickets():
     r2 = sess.reconcile()
     assert r2["reconciled"] == 0 and r2["changed"] is False and sess.plan_book.book_version == bv1
 
-    # 2) 未作用且前缀改变 -> 保留待核对不换 ID 重试
+    # 2) 未作用且时钟/窗口已变：外部确认未写且原窗口已关闭 -> 失效释放解锁，不换 ID 重发（R9 裁决更新）
     mgr2, br2, _ = fx.make_lamp_world()
     sess2 = PlanSession.start(mgr2, str(br2.history_id), config=fx.build_session_config("cooperate"))
     sess2.review("a")
@@ -928,10 +928,12 @@ def check_p20_reconcile_locks_and_stale_tickets():
     finally:
         br2.execute_event = orig_exec
     assert br2.runtime.execution_count() == 0 and sess2.has_pending_reconciliation
-    br2.advance_clock(3)  # 外部时钟在前缀未确认时前进
-    _expect_exc(PendingReconciliationError, lambda: sess2.reconcile(), "pending_reconciliation_prefix_changed")
-    assert br2.runtime.execution_count() == 0 and sess2.has_pending_reconciliation, \
-        "字段 external_effect_count 无法判明时不得换 ID 或重发作用"
+    br2.advance_clock(3)  # 外部时钟前进至 T5，B 的 hand_to_A 原窗口 [2,2] 已关闭且确认未写
+    r2_to = sess2.reconcile()
+    assert r2_to["invalidated"] == 1 and r2_to["reconciled"] == 0 and r2_to["pending"] == 0, \
+        f"字段 reconcile_window_closed_invalidate 确认未写且窗口已关闭须失效释放：{r2_to}"
+    assert br2.runtime.execution_count() == 0 and not sess2.has_pending_reconciliation, \
+        "字段 external_effect_count 过窗失效释放不得换 ID 或重发作用"
 
     # 3) 同号异内容、篡改摘要与旧视图票据拒绝
     mgr3, br3, _ = fx.make_lamp_world()
@@ -2267,6 +2269,211 @@ def check_p39_r6_joint_reply_protocol_and_split_letters():
         assert rr.oracle == exp, f"{cid} 原验收预期须保持通过"
 
 
+def check_p40_r7_alternative_param_change_invalidates_old_intention():
+    # R7：替换计划后凡行动绑定参数变化，旧 PR08 意向必须失效；重审后计划参数、行动参数与实际发出消息三者一致
+    for switch_after_first_review_only in (True, False):
+        m, b, _ = fx.make_lamp_world()
+        s = PlanSession.start(m, str(b.history_id), config=fx.build_session_config("cooperate"))
+        s.review("a")
+        gid = s.goal_book.ledger_for("a").entries[0].goal_id
+        tpl_a = fx.plan_templates()[0]
+        p1 = s.start_alternative_plan("a", goal_id=gid, template_id=tpl_a.template_id,
+                                      template_version=tpl_a.version, reason="r7_first_plan")
+        assert p1.request_code == "a-rq-1", f"字段 r7_first_request_code 首份计划请求号应为 a-rq-1：{p1.request_code}"
+
+        if not switch_after_first_review_only:
+            # 先验证 P1 本身可预览（不提交），再替换为 P2
+            sp1 = s.preview_step("a")
+            assert sp1.ticket is not None and sp1.step.action["params"] and \
+                dict(sp1.step.action["params"])["request_code"] == p1.request_code
+        else:
+            sp1 = s.preview_step("a")
+            assert sp1.ticket is not None and dict(sp1.step.action["params"])["request_code"] == "a-rq-1"
+            old_ticket = sp1.ticket
+
+        p2 = s.start_alternative_plan("a", goal_id=gid, template_id=tpl_a.template_id,
+                                      template_version=tpl_a.version, reason="r7_second_plan")
+        assert p2.request_code == "a-rq-2" and p2.request_code != p1.request_code
+
+        # 未重新审议：旧意向不得再被认作当前有效，预览不得给出携带 a-rq-1 的写票，提交也不得发出旧请求号
+        assert s.current_public_intention("a") is None, \
+            "字段 r7_old_intention_invalidated 计划参数变化后旧 PR08 意向必须立即失效"
+        sp_after = s.preview_step("a")
+        assert sp_after.ticket is None and sp_after.step.selection_type not in ("send", "attempt"), \
+            f"字段 r7_preview_no_stale_request 替换后未重审不得预览出旧参数写票：{sp_after.step.to_dict()}"
+        if switch_after_first_review_only:
+            _expect_exc(PlanningError, lambda: s.commit_step(old_ticket), "r7_stale_ticket_commit_rejected")
+        assert len(b.cognition.messages()) == 0, \
+            f"字段 r7_no_old_request_sent 未重审期间不得发出任何消息（不得发 a-rq-1）：{b.cognition.messages()}"
+
+        # 重新审议后：计划参数、预览/提交行动参数、真实发出消息载荷三者一致
+        s.review("a")
+        sp_new = s.preview_step("a")
+        assert sp_new.ticket is not None and sp_new.step.selection_type == "send", \
+            f"字段 r7_re_review_preview 重审后应恢复可写预览：{sp_new.step.to_dict()}"
+        act_rc = dict(sp_new.step.action["params"])["request_code"]
+        assert act_rc == p2.request_code, (
+            f"字段 r7_action_param_matches_plan 行动 request_code 必须等于新计划参数：{act_rc} vs {p2.request_code}")
+        out = s.commit_step(sp_new.ticket)
+        assert out.executed and out.receipt is not None
+        msgs = list(b.cognition.messages())
+        assert len(msgs) == 1, f"字段 r7_exactly_one_message 只应发出一封新请求信：{len(msgs)}"
+        code_claims = [c for c in msgs[0].claims if c.axis == fx.REQ_CODE_AXIS]
+        assert len(code_claims) == 1 and code_claims[0].value == p2.request_code and code_claims[0].value != p1.request_code, \
+            f"字段 r7_sent_claim_matches_new_plan 实际发出信封的 request_code 主张须为新计划号 {p2.request_code}：{code_claims}"
+        # 旧请求号定向拒信不串新计划（继续满足 R6 绑定）
+        b.advance_clock(2)
+        fx.deliver_external_message(b, sender="b", receiver="a",
+                                    claims=(BeliefClaim(fx.REPLY_AXIS, p1.request_code, fx.REFUSED_VAL, False, 2),
+                                            BeliefClaim("plan_reply_item", "lamp", fx.REFUSED_VAL, False, 2)),
+                                    deliver_at=2, sent_time=2)
+        b.deliver_due()
+        s.review("a")
+        assert s.preview_step("a").step.end_reason != "plan_route_counterpart_refused"
+
+
+def check_p41_r8_fork_point_state_not_parent_future():
+    # R8：分叉点之后才在父历史发生的规划，不能反推影响早已分出的子历史
+    m, b, _ = fx.make_lamp_world(history_id="hist-r8-unplanned-root")
+    early_cp = m.save_checkpoint(str(b.history_id), reason="before-any-planning")
+    child_early = m.fork(str(b.history_id), at_checkpoint_id=early_cp.checkpoint_id)
+
+    # 父历史随后才首次启用规划并发送请求、保存计划检查点
+    s_parent = PlanSession.start(m, str(b.history_id), config=fx.build_session_config("cooperate"))
+    s_parent.review("a")
+    s_parent.commit_step(s_parent.preview_step("a").ticket)
+    bnd_parent_late = s_parent.save_plan_checkpoint()
+    assert len(b.cognition.messages()) == 1
+    assert len(child_early.cognition.messages()) == 0, "提前分出的子支不应看到父支后来才发的请求信封"
+
+    # 子支首次启用规划：普通 start 必须成功，且子支自身规划与父支互不污染
+    s_child = PlanSession.start(m, str(child_early.history_id), config=fx.build_session_config("cooperate"))
+    s_child.review("a")
+    s_child.commit_step(s_child.preview_step("a").ticket)
+    assert len(child_early.cognition.messages()) == 1 and len(b.cognition.messages()) == 1
+    assert s_child.plan_book.to_dict() != s_parent.plan_book.to_dict() or \
+        s_child.history_id != s_parent.history_id
+
+    # 正反对照 1：父支普通 save_checkpoint（非配套计划包）但位置在父首次规划之后 -> 继承规划前缀，拒绝空 start
+    plain_late_cp = m.save_checkpoint(str(b.history_id), reason="plain-after-plan")
+    child_at_plain_late = m.fork(str(b.history_id), at_checkpoint_id=plain_late_cp.checkpoint_id)
+    _expect_exc(PlanningError, lambda: PlanSession.start(m, str(child_at_plain_late.history_id),
+                                                        config=fx.build_session_config("cooperate")),
+                "r8_post_plan_fork_rejects_plain_start")
+
+    # 正反对照 2：父启用规划之后才 fork 的子支继承了请求信封 -> 拒绝普通 start；其孙支同样拒绝
+    child_late = m.fork(str(b.history_id))
+    _expect_exc(PlanningError, lambda: PlanSession.start(m, str(child_late.history_id),
+                                                        config=fx.build_session_config("cooperate")),
+                "r8_late_fork_rejects_plain_start")
+    grand_late = m.fork(str(child_late.history_id))
+    _expect_exc(PlanningError, lambda: PlanSession.start(m, str(grand_late.history_id),
+                                                        config=fx.build_session_config("cooperate")),
+                "r8_late_fork_grandchild_rejects_plain_start")
+    _expect_exc(PlanningError, lambda: PlanSession.start(m, str(m.fork(str(b.history_id), at_checkpoint_id=bnd_parent_late.world_checkpoint_id).history_id),
+                                                        config=fx.build_session_config("cooperate")),
+                "r8_plan_bundle_checkpoint_fork_rejects_plain_start")
+
+
+
+def check_p42_r9_reconcile_window_closed_release_vs_true_conflict():
+    from simulation.planning import PendingReconciliationError
+    from simulation.execution import EventProposal
+
+    # 1) R9 原始场景：T1 准备发送请求，发送前异常（信封未产生）-> 时钟推进 T2（原 [1,1] 窗口已关闭）
+    #    reconcile 两次均须可完成并解除封锁；不写信、不写回执；之后可重新审议、提交新命令并保存配套检查点
+    m, b, _ = fx.make_lamp_world()
+    s = PlanSession.start(m, str(b.history_id), config=fx.build_session_config("cooperate"))
+    s.review("a")
+    t_req = s.preview_step("a").ticket
+    orig_send = b.send_message
+
+    def fail_before_send(**kw):
+        raise RuntimeError("r9-injected-before-envelope")
+    b.send_message = fail_before_send
+    _expect_exc(PendingReconciliationError, lambda: s.commit_step(t_req), "r9_send_before_exception")
+    b.send_message = orig_send
+    assert b.cognition.messages() == () and s.has_pending_reconciliation
+    _expect_exc(PendingReconciliationError, lambda: s.save_plan_checkpoint(), "r9_save_blocked_while_pending")
+    b.advance_clock(2)
+    assert b.runtime.clock().now == 2
+
+    r_first = s.reconcile()
+    assert r_first["invalidated"] == 1 and r_first["reconciled"] == 0 and r_first["pending"] == 0, \
+        f"字段 reconcile_window_closed_invalidate 确认未发信封且窗口已关闭须失效解锁：{r_first}"
+    r_second = s.reconcile()
+    assert r_second["reconciled"] == 0 and r_second["invalidated"] == 0 and r_second["pending"] == 0 and r_second["changed"] is False
+    assert b.cognition.messages() == () and s.has_pending_reconciliation is False
+    assert not [r for r in s.plan_book.receipts if r.effect_kind == "message"], \
+        "字段 r9_no_receipt_on_invalidate 失效释放不得伪造发送回执"
+
+    # 解除封锁后：可在 T2 给乙一条当前窗口内的新命令（乙 hand_to_A 窗口 [2,2]）走完整审议+提交+配套保存
+    fx.deliver_external_message(b, sender="a", receiver="b",
+                                claims=(BeliefClaim(fx.REQ_AXIS, "lamp", fx.REQ_OPEN_VAL, False, 2),),
+                                deliver_at=2, sent_time=2, tag="r9-after-unlock-req")
+    b.deliver_due()
+    rv_b = s.review("b")
+    assert rv_b.preview.completion == "complete"
+    sp_b_after = s.preview_step("b")
+    assert sp_b_after.ticket is not None
+    out_b = s.commit_step(sp_b_after.ticket)
+    assert out_b.executed and b.runtime.execution_count() == 1
+    bundle_after = s.save_plan_checkpoint()
+    assert bundle_after.plan_checkpoint_id
+
+    # 2) 事件未写入且时钟前进导致窗口关闭：同样失效释放、不重复执行、不留待核对
+    m2, b2, _ = fx.make_lamp_world()
+    s2 = PlanSession.start(m2, str(b2.history_id), config=fx.build_session_config("cooperate"))
+    s2.review("a")
+    s2.commit_step(s2.preview_step("a").ticket)
+    b2.advance_clock(2)
+    b2.deliver_due()
+    s2.review("b")
+    tb2 = s2.preview_step("b").ticket
+    orig_exec2 = b2.execute_event
+
+    def fail_before_event(*args, **kw):
+        raise RuntimeError("r9-before-event-write")
+    b2.execute_event = fail_before_event
+    _expect_exc(PendingReconciliationError, lambda: s2.commit_step(tb2), "r9_event_before_exception")
+    b2.execute_event = orig_exec2
+    assert b2.runtime.execution_count() == 0 and s2.has_pending_reconciliation
+    b2.advance_clock(3)  # T3，hand_to_A 窗口 [2,2] 已关闭
+    r_ev_to = s2.reconcile()
+    assert r_ev_to["invalidated"] == 1 and r_ev_to["pending"] == 0 and not s2.has_pending_reconciliation
+    assert b2.runtime.execution_count() == 0 and not [r for r in s2.plan_book.receipts if r.effect_kind == "event"]
+
+    # 3) 真正无法确认/外部占用冲突：同 event_id 已被异内容正式记录占用 -> 保留待核对、拒绝换内容补记
+    m3, b3, _ = fx.make_lamp_world()
+    s3 = PlanSession.start(m3, str(b3.history_id), config=fx.build_session_config("cooperate"))
+    s3.review("a")
+    s3.commit_step(s3.preview_step("a").ticket)
+    b3.advance_clock(2)
+    b3.deliver_due()
+    s3.review("b")
+    sp_b3 = s3.preview_step("b")
+
+    orig_exec3 = b3.execute_event
+
+    def fail_before_event3(*args, **kw):
+        raise RuntimeError("r9-event-conflict-inject")
+    b3.execute_event = fail_before_event3
+    _expect_exc(PendingReconciliationError, lambda: s3.commit_step(sp_b3.ticket), "r9_event_conflict_inject")
+    b3.execute_event = orig_exec3
+    # 用同 event_id、不同 origin（异提案摘要）经正式 PR03 写入占用
+    cmd_id3 = sp_b3.ticket.command_id
+    eid3 = f"pev-{digest(['pr09-event-id', cmd_id3])[:32]}"
+    foreign = EventProposal(event_id=eid3, event_type="custody_transfer", actor="b",
+                            participants=(("receiver", "a"),), objects=("lamp",), at=2, location="office", origin="author")
+    b3.execute_event(foreign, sync_cognition=False)
+    exec_cnt_occupied = b3.runtime.execution_count()
+    assert exec_cnt_occupied == 1
+    _expect_exc(PendingReconciliationError, lambda: s3.reconcile(), "pending_reconciliation_event_conflict_kept")
+    assert s3.has_pending_reconciliation and b3.runtime.execution_count() == exec_cnt_occupied and \
+        not [r for r in s3.plan_book.receipts if r.effect_kind == "event"], \
+        "字段 r9_true_conflict_keeps_lock 事件 ID 被异内容占用时须保留待核对且不补假回执"
+
+
 CHECKS = [
     ('P01 冻结值对象深冻结与外部引用隔离', check_p01_frozen_value_objects_deep_isolation),
     ('P02 模板编译正例与规模上限显式配置', check_p02_template_compile_positive_and_limits),
@@ -2307,6 +2514,9 @@ CHECKS = [
     ('P37 R4 对账补记重试失效与写后视图变化', check_p37_r4_reconcile_three_way_and_view_change_after_write),
     ('P38 R5 替代方案共享资格与单调公开序号', check_p38_r5_alternative_shared_eligibility_and_monotonic_seq),
     ('P39 R6 联合拒信协议极性时间窗与跨信拼接拒绝', check_p39_r6_joint_reply_protocol_and_split_letters),
+    ('P40 R7 替代计划参数变化使旧意向失效与三方一致', check_p40_r7_alternative_param_change_invalidates_old_intention),
+    ('P41 R8 分叉点状态决定规划继承不受父未来影响', check_p41_r8_fork_point_state_not_parent_future),
+    ('P42 R9 对账过窗失效释放与真冲突保留待核对', check_p42_r9_reconcile_window_closed_release_vs_true_conflict),
 ]
 
 
