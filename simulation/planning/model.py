@@ -18,7 +18,8 @@ GOAL_PUBLIC_FIELDS = ("state", "progress_status", "subjective_satisfied", "pursu
 _GUARD_SPEC = {
     "belief_is": (("axis", "subject", "value"), ("fact_time",)),
     "belief_status": (("axis", "subject", "value", "status"), ("fact_time",)),
-    "message_match": (("axis", "value"), ("subject", "negate", "claimed_sender", "min_sent_time")),
+    "message_match": (("axis", "value"), ("subject", "negate", "claimed_sender", "min_sent_time",
+                                          "extra_claims", "min_claim_fact_time", "max_claim_fact_time")),
     "time_compare": (("op", "threshold"), ()),
     "goal_field": (("field", "value"), ("goal_id",)),
 }
@@ -139,6 +140,26 @@ def validate_guard_params(kind: str, params_dict: dict) -> None:
             mst = params_dict["min_sent_time"]
             if not ((isinstance(mst, (int, float)) and not isinstance(mst, bool)) or (isinstance(mst, str) and mst.startswith("$param:"))):
                 raise PlanningInputError("message_match.min_sent_time 必须是数字或 $param: 记号")
+        for tf_key in ("min_claim_fact_time", "max_claim_fact_time"):
+            if tf_key in params_dict and params_dict[tf_key] is not None:
+                tv = params_dict[tf_key]
+                if not ((isinstance(tv, (int, float)) and not isinstance(tv, bool)) or
+                        (isinstance(tv, str) and ((tv.startswith("$param:") and len(tv) > 7) or tv == "$perceived_time"))):
+                    raise PlanningInputError(f"message_match.{tf_key} 必须是数字、$param: 或 $perceived_time 记号")
+        if "extra_claims" in params_dict:
+            ec = params_dict["extra_claims"]
+            if not isinstance(ec, (tuple, list)):
+                raise PlanningInputError("message_match.extra_claims 必须是四元组序列")
+            for item in ec:
+                if not isinstance(item, (tuple, list)) or len(item) != 4:
+                    raise PlanningInputError(f"extra_claims 项必须是 (axis, subject, value, negate)：{item!r}")
+                ax, sb, vl, ng = item
+                if not isinstance(ax, str) or not ax or (sb is not None and not isinstance(sb, str)):
+                    raise PlanningInputError(f"extra_claims axis/subject 形状非法：{item!r}")
+                if not isinstance(vl, (str, int, float)) or isinstance(vl, bool):
+                    raise PlanningInputError(f"extra_claims value 必须是标量或记号：{item!r}")
+                if not isinstance(ng, bool):
+                    raise PlanningInputError(f"extra_claims negate 必须是布尔值：{item!r}")
     elif kind == "time_compare":
         if params_dict["op"] not in (">=", "<=", ">", "<", "=="):
             raise PlanningInputError(f"time_compare.op 非法：{params_dict['op']!r}")
@@ -313,6 +334,8 @@ def _validate_param_sources(param_keys, param_sources) -> tuple:
             pass
         elif kind == "public_request_code" and len(src_t) == 1:
             pass
+        elif kind == "perceived_time" and len(src_t) == 1:
+            pass
         elif kind == "message_claim_value" and len(src_t) in (4, 5):
             if not isinstance(src_t[1], str) or not src_t[1] or not isinstance(src_t[3], str) or not src_t[3]:
                 raise PlanningInputError(f"message_claim_value 的轴名必须非空：{src_t!r}")
@@ -421,6 +444,8 @@ def resolve_template_param_source(src, *, view, owner_id: str, request_code: str
         return True, thaw(src[1])
     if kind == "public_request_code":
         return True, request_code
+    if kind == "perceived_time":
+        return True, view.perceived_time
     if kind == "message_claim_value":
         _, match_axis, match_val, extract_axis = src[:4]
         match_subj = src[4] if len(src) == 5 else None
@@ -567,6 +592,9 @@ class StepReceipt:
     clock_now: float | int | None
     external_sequence: int | None = None
     replayed: bool = False
+    attempt_id: str | None = None
+    committed_event_id: str | None = None
+    effect_digest: str = ""
 
     def __post_init__(self):
         for name in ("command_id", "request_digest", "subject_id", "plan_id", "node_id", "result"):
@@ -575,15 +603,34 @@ class StepReceipt:
             raise PlanningInputError(f"StepReceipt.effect_kind 非法：{self.effect_kind!r}")
         if self.effect_kind == "message":
             _nonempty(self.message_id, "message 回执 message_id")
-            if self.event_id is not None:
-                raise PlanningInputError("消息回执不得混填 event_id")
+            if self.event_id is not None or self.attempt_id is not None:
+                raise PlanningInputError("消息回执不得混填 event_id/attempt_id")
+            if self.committed_event_id is not None:
+                raise PlanningInputError("消息回执不得携带 committed_event_id")
         elif self.effect_kind == "event":
-            _nonempty(self.event_id, "event 回执 event_id")
+            _nonempty(self.event_id, "event 回执 event_id（提案目标事件 ID）")
             if self.message_id is not None:
                 raise PlanningInputError("事件回执不得混填 message_id")
+            if self.attempt_id is None:
+                object.__setattr__(self, "attempt_id", self.command_id)
+            _nonempty(self.attempt_id, "StepReceipt.attempt_id（尝试内部标识）")
+            _nonempty(self.effect_digest, "StepReceipt.effect_digest（尝试提案规范化效果摘要）")
+            if self.result not in ("Committed", "Rejected", "Unresolved", "Conflict"):
+                raise PlanningInputError(f"事件落定回执 result 必须是已确认的四种业务结果之一（Error 应留在待核对），得到 {self.result!r}")
+            if self.result == "Committed":
+                if self.committed_event_id is None:
+                    object.__setattr__(self, "committed_event_id", self.event_id)
+                if self.committed_event_id != self.event_id:
+                    raise PlanningInputError("字段 receipt_commit_ref Committed 的 committed_event_id 必须等于本次提案 event_id")
+                _int_min(self.external_sequence, "Committed external_sequence（正式记录序号）", 0)
+            else:
+                # 非 Committed 只保留尝试回执，绝不冒领正式提交记录或序号
+                if self.committed_event_id is not None or self.external_sequence is not None:
+                    raise PlanningInputError("字段 receipt_noncommit_ref 非 Committed 回执不得携带正式提交记录 ID 或序号")
         else:
-            if self.message_id is not None or self.event_id is not None:
-                raise PlanningInputError("纯进度回执不得携带外部消息或事件 ID")
+            if (self.message_id is not None or self.event_id is not None or
+                    self.attempt_id is not None or self.committed_event_id is not None):
+                raise PlanningInputError("纯进度回执不得携带外部消息/事件 ID 或尝试/提交引用")
         if not isinstance(self.replayed, bool):
             raise PlanningInputError("StepReceipt.replayed 必须是布尔值")
         _int_min(self.plan_version_before, "plan_version_before", 1)
@@ -600,6 +647,8 @@ class StepReceipt:
             "plan_version_before": self.plan_version_before, "plan_version_after": self.plan_version_after,
             "result": self.result, "clock_now": self.clock_now,
             "external_sequence": self.external_sequence, "replayed": self.replayed,
+            "attempt_id": self.attempt_id, "committed_event_id": self.committed_event_id,
+            "effect_digest": self.effect_digest,
         }
 
     @classmethod
@@ -635,6 +684,9 @@ class PlanBook:
         if len(set(active_keys)) != len(active_keys):
             raise PlanningInputError("PlanBook 违反同一主体同一目标只允许一份活跃计划的约束")
         rcpts = tuple(r if isinstance(r, StepReceipt) else StepReceipt.from_dict(r) for r in self.receipts)
+        r_cids = [r.command_id for r in rcpts]
+        if len(set(r_cids)) != len(r_cids):
+            raise PlanningInputError("PlanBook.receipts 含重复 command_id（同一命令只能有一张落定回执）")
         object.__setattr__(self, "instances", insts)
         object.__setattr__(self, "receipts", rcpts)
 

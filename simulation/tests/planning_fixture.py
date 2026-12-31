@@ -238,25 +238,38 @@ def effect_bindings():
 
 def plan_templates():
     g_hold_self = Guard("g-holding-self", "belief_is", (("axis", "custodian"), ("subject", "lamp"), ("value", "a")))
-    g_refused = Guard("g-refused-current-req", "message_match",
-                      (("axis", REPLY_AXIS), ("value", REFUSED_VAL), ("subject", "$param:request_code")))
+    # R6 库房协议声明：唤醒与选路共用同一条守卫——在【同一封已投递消息回执】内同时满足：
+    # 可见声称来源（$param:reply_counterparty）、当前公开请求号、物件附加命题、双方极性否定极性不匹配排除、有效事实时间窗
+    g_refusal_joint = Guard(
+        "g-refused-current-req", "message_match",
+        (
+            ("axis", REPLY_AXIS), ("value", REFUSED_VAL), ("subject", "$param:request_code"), ("negate", False),
+            ("claimed_sender", "$param:reply_counterparty"),
+            ("extra_claims", (("plan_reply_item", "$param:item_ref", REFUSED_VAL, False),)),
+            ("min_claim_fact_time", "$param:request_sent_time"), ("max_claim_fact_time", "$perceived_time"),
+        ),
+    )
     pt_a = PlanTemplate(
         template_id="pt-relay-custody", version=1, owner_role="requester",
         goal_template_id="gt-lamp-deliver-c", entry="n_send_request",
-        param_keys=("request_code",),
-        param_sources=(("request_code", ("public_request_code",)),),
+        param_keys=("request_code", "reply_counterparty", "item_ref", "request_sent_time"),
+        param_sources=(
+            ("request_code", ("public_request_code",)),
+            ("reply_counterparty", ("const", "b")),
+            ("item_ref", ("const", "lamp")),
+            ("request_sent_time", ("perceived_time",)),
+        ),
         nodes=(
             Node("n_send_request", "send", next="n_await_reply", method_id="request_lamp",
                  action_type="request_transfer"),
             Node("n_await_reply", "await", next="n_choose_reply",
                  wake_guards=(
-                     Guard("g-wake-refusal", "message_match",
-                           (("axis", REPLY_AXIS), ("value", REFUSED_VAL), ("subject", "$param:request_code"))),
+                     g_refusal_joint,
                      Guard("g-wake-holding", "belief_is",
                            (("axis", "custodian"), ("subject", "lamp"), ("value", "a"))),
                  ), timeout_at=3),
             Node("n_choose_reply", "choose",
-                 cases=((g_refused, "n_end_refused"), (g_hold_self, "n_attempt_deliver")),
+                 cases=((g_refusal_joint, "n_end_refused"), (g_hold_self, "n_attempt_deliver")),
                  else_target="n_end_timeout"),
             Node("n_attempt_deliver", "attempt", next="n_await_after_attempt", method_id="hand_to_C",
                  action_type="custody_transfer"),

@@ -1,6 +1,7 @@
 """PR09 有限条件计划与多主体协作（simulation/planning）。"""
 from .bindings import EffectBinding, build_effect, coerce_action_ref, validate_binding
-from .checkpoint import PlanCheckpointBundle, restore_plan_session, save_plan_checkpoint
+from .checkpoint import (PlanCheckpointBundle, restore_plan_session, save_plan_checkpoint,
+                        verify_plan_receipts_against_branch)
 from .errors import (PlanCheckpointError, PendingReconciliationError, PlanningCrossBranchError,
                      PlanningError, PlanningInputError, PlanningStaleError, SessionFrozenError,
                      StepBudgetExhaustedError, TemplateCompileError)
@@ -18,6 +19,7 @@ __all__ = [
     "SubjectPlanInput", "project_subject", "SubjectStep",
     "PlanSession", "SessionConfig", "ReviewResult", "choose_step", "StepPreview", "StepTicket",
     "StepCommitResult", "PlanCheckpointBundle", "save_plan_checkpoint", "restore_plan_session",
+    "verify_plan_receipts_against_branch",
     "PlanningError", "PlanningInputError", "TemplateCompileError", "PlanningStaleError",
     "PlanningCrossBranchError", "PendingReconciliationError", "SessionFrozenError",
     "StepBudgetExhaustedError", "PlanCheckpointError",

@@ -15,7 +15,7 @@ from .bindings import EffectBinding
 from .errors import (PendingReconciliationError, PlanCheckpointError, PlanningCrossBranchError,
                      SessionFrozenError, TemplateCompileError)
 from .model import PlanBook, PlanTemplate, canon, digest, freeze_strict, thaw
-from .session import PlanSession, SessionConfig
+from .session import PlanSession, SessionConfig, _plan_checkpoint_origins
 from .templates import TemplateRegistry
 
 BUNDLE_FORMAT = "canonlint-pr09-plan-checkpoint-v1"
@@ -197,6 +197,73 @@ class PlanCheckpointBundle:
             raise PlanCheckpointError(f"PlanCheckpointBundle 缺字段：{e}") from e
 
 
+def verify_plan_receipts_against_branch(receipts, branch, *, exec_records=None) -> dict:
+    """保存与恢复共用的回执前缀/引用检查：区分尝试 ID、业务结果与正式提交记录引用。
+
+    - 仅 `Committed` 回执必须对应执行前缀中同 event_id、同提案内容摘要、同 sequence 的正式记录；
+    - `Rejected`/`Unresolved`/`Conflict` 回执保留尝试回执与结果，不要求存在正式记录，且其提案 event_id 不得出现在已提交账本中；
+    - `message` 回执对应 PR04 消息信封存在；纯进度回执不带外部引用。
+    """
+    if not isinstance(branch, Branch):
+        raise PlanCheckpointError("字段 fork_plan_prefix 回执核对目标必须是 PR05 Branch")
+    recs = tuple(branch.runtime.execution_records()) if exec_records is None else tuple(exec_records)
+    exec_by_id = {r.event_id.value: r for r in recs}
+    all_exec_lookup_ids = {r.event_id.value for r in branch.runtime.execution_records()}
+    msg_ids = {m.message_id for m in branch.cognition.messages()}
+
+    r_list = tuple(receipts)
+    cids = [r.command_id for r in r_list]
+    if len(set(cids)) != len(cids):
+        raise PlanCheckpointError("字段 plan_checkpoint_receipt_prefix 回执中含重复 command_id")
+    ev_ids = [r.event_id for r in r_list if r.effect_kind == "event"]
+    if len(set(ev_ids)) != len(ev_ids):
+        raise PlanCheckpointError("字段 fork_plan_prefix 事件回执含重复提案 event_id")
+    m_ids = [r.message_id for r in r_list if r.effect_kind == "message"]
+    if len(set(m_ids)) != len(m_ids):
+        raise PlanCheckpointError("字段 fork_plan_prefix 消息回执含重复 message_id")
+
+    committed_count = 0
+    noncommit_count = 0
+    msg_count = 0
+    for r in r_list:
+        if r.effect_kind == "progress":
+            continue
+        if r.effect_kind == "message":
+            if r.message_id not in msg_ids:
+                raise PlanCheckpointError(f"字段 fork_plan_prefix 回执消息 {r.message_id} 不在检查点消息前缀中")
+            msg_count += 1
+            continue
+
+        # event 尝试回执
+        if r.result == "Committed":
+            if r.committed_event_id != r.event_id or r.external_sequence is None:
+                raise PlanCheckpointError(f"字段 receipt_commit_ref Committed 回执缺少正式记录引用：{r.event_id}")
+            rec = exec_by_id.get(r.event_id)
+            if rec is None or branch.runtime.execution_lookup(r.event_id) is None:
+                raise PlanCheckpointError(
+                    f"字段 receipt_commit_missing Committed 回执缺少对应正式提交记录或不在前缀内：event={r.event_id}")
+            if rec.sequence != r.external_sequence:
+                raise PlanCheckpointError(
+                    f"字段 receipt_commit_sequence 正式记录序号不符：回执 {r.external_sequence} 实际 {rec.sequence}")
+            recomputed_eff_digest = digest({"kind": "event", "proposal": rec.proposal.to_dict()})
+            if not r.effect_digest or r.effect_digest != recomputed_eff_digest:
+                raise PlanCheckpointError(
+                    f"字段 receipt_commit_content Committed 正式记录提案内容与回执 effect_digest 不符：{r.event_id}")
+            committed_count += 1
+        else:
+            if r.result not in ("Rejected", "Unresolved", "Conflict"):
+                raise PlanCheckpointError(f"字段 fork_plan_prefix 未知非提交回执结果 {r.result!r}")
+            if r.committed_event_id is not None or r.external_sequence is not None:
+                raise PlanCheckpointError(f"字段 receipt_noncommit_ref 非 Committed 回执冒领了正式提交引用：{r.event_id}")
+            if r.event_id in exec_by_id or r.event_id in all_exec_lookup_ids or branch.runtime.execution_lookup(r.event_id) is not None:
+                raise PlanCheckpointError(
+                    f"字段 receipt_noncommit_ref 非 Committed 尝试提案 event_id 却出现在已提交账本（冒领提交）：{r.event_id}")
+            noncommit_count += 1
+
+    return {"checked": len(r_list), "committed_verified": committed_count,
+            "noncommit_attempts_preserved": noncommit_count, "messages_verified": msg_count}
+
+
 def _manager_bundles(manager, *, create=False) -> dict:
     reg = getattr(manager, "_pr09_plan_bundles", None)
     if reg is None:
@@ -225,6 +292,7 @@ def save_plan_checkpoint(session, *, reason: str = "PR09 配套检查点") -> Pl
         if any(l.history_ref != session.history_id for l in ledgers):
             raise PlanCheckpointError("会话目标书中含绑定其他分支的账本，拒绝保存配套")
 
+        verify_plan_receipts_against_branch(plan_book.receipts, branch)
         pair = save_paired_checkpoint(manager, branch, ledgers, reason=reason)
         rt = branch.runtime
         exec_records = tuple(rt.execution_records())
@@ -258,6 +326,7 @@ def save_plan_checkpoint(session, *, reason: str = "PR09 配套检查点") -> Pl
         object.__setattr__(bundle, "bundle_digest", bundle.compute_digest())
         reg = _manager_bundles(manager, create=True)
         reg[bundle.plan_checkpoint_id] = bundle
+        _plan_checkpoint_origins(manager, create=True)[pair.world_checkpoint_id] = str(branch.history_id)
         return bundle
 
 
@@ -343,16 +412,8 @@ def restore_plan_session(manager, branch, bundle: PlanCheckpointBundle, *, confi
     if len(exec_ids_now) < bundle.execution_count or \
             exec_ids_now[:bundle.execution_count] != list(bundle.execution_event_ids):
         raise PlanCheckpointError("字段 fork_plan_prefix 分支正式执行前缀不包含检查点登记前缀")
-    exec_id_set_at_capture = set(bundle.execution_event_ids)
-    msg_ids_on_branch = {m.message_id for m in branch.cognition.messages()}
-
-    for r in plan_book.receipts:
-        if r.effect_kind == "event":
-            if r.event_id not in exec_id_set_at_capture or branch.runtime.execution_lookup(r.event_id) is None:
-                raise PlanCheckpointError(f"字段 fork_plan_prefix 回执事件 {r.event_id} 不在检查点执行前缀中")
-        elif r.effect_kind == "message":
-            if r.message_id not in msg_ids_on_branch:
-                raise PlanCheckpointError(f"字段 fork_plan_prefix 回执消息 {r.message_id} 不在检查点消息前缀中")
+    verify_plan_receipts_against_branch(plan_book.receipts, branch,
+                                        exec_records=runtime_records[:bundle.execution_count])
 
     plan_ids = {i.plan_id for i in plan_book.instances}
     for inst in plan_book.instances:
@@ -388,4 +449,4 @@ def restore_plan_session(manager, branch, bundle: PlanCheckpointBundle, *, confi
                                          bundle.plan_checkpoint_id)
 
 
-__all__ = ["PlanCheckpointBundle", "save_plan_checkpoint", "restore_plan_session", "config_semantic_digest"]
+__all__ = ["PlanCheckpointBundle", "save_plan_checkpoint", "restore_plan_session", "config_semantic_digest", "verify_plan_receipts_against_branch"]

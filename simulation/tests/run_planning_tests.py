@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "simulation" / "tests"))
 
 from simulation import Status  # noqa: E402
 from simulation.execution import EffectiveWorld  # noqa: E402
+from simulation.cognition import BeliefClaim  # noqa: E402
 from simulation.motivation import (MotivationBook, initial_ledger)  # noqa: E402
 from simulation.planning.model import canon, digest  # noqa: E402
 from simulation.motivation.ledger import GoalLedger  # noqa: E402
@@ -1029,8 +1030,10 @@ def check_p22_unresolved_result_no_fake_failure_and_goal_source():
     msg_receipts = [r for r in sess.plan_book.receipts if r.effect_kind == "message"]
     assert len(msg_receipts) == 1 and msg_receipts[0].action["action_type"] == "request_transfer", \
         "字段 refusal_preserved 未决结果禁止自动发拒信"
+    # R2 裁决：无新可见材料时后台 Unresolved 不得让公开游标停在不同于其他结果的位置；游标与四结果统一推进到等待门，后台 result 保留 Unresolved
     inst_b = next(i for i in sess.plan_book.instances if i.owner_id == "b")
-    assert inst_b.node_id == "n_b_attempt_help", "Unresolved 停止有关结算，游标不前进到下一步"
+    assert inst_b.node_id == "n_b_wait_after_hand" and inst_b.subject_progress == "attempt_pending_feedback", \
+        f"Unresolved 公开节点与进度须和 Committed/Rejected 一致：{inst_b.to_dict()}"
     sp_again = sess.preview_step("b")
     assert sp_again.ticket is None and sp_again.step.selection_type != "attempt"
 
@@ -1170,10 +1173,23 @@ def check_p25_b3_correlation_negation_sender_claim_and_binding():
     v_clean, _ = _eval_guard(g_val_clean, view=br_clean.cognition.view_for("a"),
                              goals=[], plan_params={"request_code": "rq-x"}, plan_goal_id="g1", subject_id="a")
     assert v_clean is Status.FALSE, f"字段 refusal_preserved accepted 取值必须判 False：{v_clean}"
+    g_subj_only = Guard("g-subj-only", "message_match",
+                        (("axis", "plan_reply"), ("value", "refused"), ("subject", "rq-subject-a")))
+    v_subj_other, _ = _eval_guard(g_subj_only, view=br_clean.cognition.view_for("a"),
+                                  goals=[], plan_params={}, plan_goal_id="g1", subject_id="a")
+    # 再投一条同轴同值但 subject 为 rq-subject-a 的另一封信，先确认仅其他 subject 时不匹配本 subject
+    fx.deliver_external_message(br_clean, sender="b", receiver="a",
+                                claims=(BeliefClaim("plan_reply", "rq-subject-other", "refused", False, 1),),
+                                deliver_at=1, sent_time=1, update_mode="accept", tag="other-subj-refusal")
+    br_clean.deliver_due()
+    v_subj_only, _ = _eval_guard(g_subj_only, view=br_clean.cognition.view_for("a"),
+                                 goals=[], plan_params={}, plan_goal_id="g1", subject_id="a")
+    assert v_subj_only is Status.FALSE, f"字段 request_correlation 不同请求号 subject 的拒信不得匹配当前请求号：{v_subj_only}"
 
     # 注入只有当前请求号的正式拒信（经正确 update_mode accept）才进入拒绝分支
     fx.deliver_external_message(br, sender="b", receiver="a",
-                                claims=(BeliefClaim("plan_reply", cur_req_code, "refused", False, 3),),
+                                claims=(BeliefClaim("plan_reply", cur_req_code, "refused", False, 3),
+                                        BeliefClaim("plan_reply_item", "lamp", "refused", False, 3)),
                                 deliver_at=3, sent_time=3, update_mode="accept", tag="real-refusal-now")
     br.deliver_due()
     sess.review("a")
@@ -1449,22 +1465,22 @@ def check_p29_c3_overwrite_ledger_swap_template_checkpoint_manager_rejections():
     mgr, br, _ = fx.make_lamp_world(history_id="hist-c3-main")
     sess = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config("cooperate"))
     sess.review("a")
-    sess.commit_step(sess.preview_step("a").ticket)
     bundle_early = save_plan_checkpoint(sess)
     b_early_json0 = canon(bundle_early.to_dict())
     plan_before = sess.plan_book.to_dict()
     exec_before = br.runtime.execution_count()
     msg_before = len(br.cognition.messages())
 
-    # 1) 仅改计划进度、世界不变 -> 用旧包覆盖活跃新会话拒绝且零副作用
+    # 1) 仅改计划进度（在 T1 当前意向有效时实例化计划入 PlanBook）、世界与消息保持相同 -> 旧包不得覆盖
     ga = next(e.goal_id for e in sess.goal_book.ledger_for("a").entries)
-    new_alt = sess.start_alternative_plan("a", goal_id=ga, reason="alternative_route_test")
-    assert new_alt.supersedes == plan_before["instances"][0]["plan_id"], "supersedes 链须指向被替代旧实例"
+    new_alt = sess.start_alternative_plan("a", goal_id=ga, template_id="pt-relay-custody", template_version=1,
+                                          reason="alternative_route_test")
+    assert new_alt.supersedes is None and new_alt.status == "active"
     assert br.runtime.execution_count() == exec_before and len(br.cognition.messages()) == msg_before
     plan_after_alt = canon(sess.plan_book.to_dict())
     e_over = _expect_exc(PlanCheckpointError, lambda: restore_plan_session(mgr, br, bundle_early),
                          "plan_checkpoint_overwrite")
-    assert "plan_checkpoint_stale_overwrite" in str(e_over) or "plan_checkpoint_" in str(e_over)
+    assert "plan_checkpoint_stale_overwrite" in str(e_over)
     assert canon(sess.plan_book.to_dict()) == plan_after_alt and br.runtime.execution_count() == exec_before
 
     # 2) 删除乙账本或交换两支账本（配对内容摘要自校验与配套核验拒绝）
@@ -1517,8 +1533,7 @@ def check_p29_c3_overwrite_ledger_swap_template_checkpoint_manager_rejections():
     # 直接用 mgr.fork 创建同管理器内另一支并推进后保存另一 bundle
     br_root2 = mgr.fork(str(br.history_id), at_checkpoint_id=bundle_early.world_checkpoint_id,
                         history_id="hist-c3-same-mgr-other")
-    br_root2.advance_clock(2)
-    s_other = PlanSession.start(mgr, str(br_root2.history_id), config=fx.build_session_config("cooperate"))
+    s_other = restore_plan_session(mgr, br_root2, bundle_early)
     s_other.review("a")
     bundle_other = save_plan_checkpoint(s_other)
     _expect_exc(PlanCheckpointError, lambda: restore_plan_session(mgr, br, bundle_other),
@@ -1694,6 +1709,564 @@ def check_p33_tiered_runner_and_native_guards():
         assert pc.returncode == 0, f"字段 P33_cli_case tools/check.py case planning P01 失败：{pc.stdout[-400:]}"
 
 
+def _bldr_world_conflict_both_custodian():
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="pr09-conflict-world-"))
+    fx._TEMP_DIRS.append(str(tmp))
+    en = tmp / "entries"
+    en.mkdir()
+    files = {
+        "a": fx._card("a", "character"), "b": fx._card("b", "character"), "c": fx._card("c", "character"),
+        "office": fx._card("office", "location"), "lamp": fx._card("lamp", "item"),
+        "ev-ma": fx._ev_card("ev-ma", "move", 0.1, obj=("a",), to=("office",)),
+        "ev-mb": fx._ev_card("ev-mb", "move", 0.1, obj=("b",), to=("office",)),
+        "ev-ml": fx._ev_card("ev-ml", "move", 0.1, obj=("lamp",), to=("office",)),
+        "ev-cb": fx._ev_card("ev-cb", "custody", 0.5, by=("b",), to=("b",), obj=("lamp",)),
+        "ev-cc": fx._ev_card("ev-cc", "custody", 0.5, by=("b",), to=("c",), obj=("lamp",)),
+    }
+    for name, txt in files.items():
+        (en / f"{name}.md").write_text(txt, encoding="utf-8")
+    from simulation import load_world_state
+    from simulation.runtime import create_runtime
+    rt = create_runtime(load_world_state(tmp))
+    rt.advance_clock(1)
+    mgr = fx.HistoryManager()
+    br = mgr.create_root(rt, history_id="hist-conflict-pair", execution_rules=[fx.CustodyTransferRule()], visibility_rules=())
+    return mgr, br
+
+
+def check_p34_r1_noncommit_receipts_survive_fork_and_same_branch_restore():
+    import planning_scenarios as sc
+    from simulation.planning import (PlanCheckpointError, save_plan_checkpoint, restore_plan_session,
+                                     verify_plan_receipts_against_branch)
+    from simulation.execution import EffectiveWorld
+
+    for cid, exp_results, exp_cust in (
+        ("A05", ["Enqueued", "Committed", "Rejected"], "a"),
+        ("A07", ["Enqueued", "Rejected"], None),
+    ):
+        r = sc.run_a_case(cid)
+        bundle = save_plan_checkpoint(r.session)  # 保存端共用检查必须通过
+        child = r.manager.fork(str(r.branch.history_id),
+                               at_checkpoint_id=bundle.paired_checkpoint().world_checkpoint_id)
+        before_child_exec = child.runtime.execution_count()
+        new_s = restore_plan_session(r.manager, child, bundle)
+        assert new_s.plan_book.to_dict() == r.session.plan_book.to_dict(), f"{cid} 恢复后完整计划书与回执须一致"
+        assert child.runtime.execution_count() == before_child_exec == len(r.oracle["commits"])
+        if exp_cust is not None:
+            assert EffectiveWorld(child.runtime).effective("custodian", "lamp").value == exp_cust
+        rcpts = list(new_s.plan_book.receipts)
+        ext_res = [x.result for x in rcpts if x.effect_kind in ("message", "event")]
+        assert ext_res == exp_results, f"{cid} 外部回执序列不符：{ext_res}"
+        for x in rcpts:
+            if x.effect_kind == "event" and x.result != "Committed":
+                assert x.committed_event_id is None and x.external_sequence is None and x.attempt_id
+
+        # 同支恢复也通过（状态与 bundle 一致时允许安装新代次，不丢拒绝回执）
+        same_s = restore_plan_session(r.manager, r.branch, bundle)
+        assert same_s.plan_book.to_dict() == r.session.plan_book.to_dict()
+        assert r.branch.runtime.execution_count() == len(r.oracle["commits"])
+
+        # 共享核对函数本身的双向验证
+        summary = verify_plan_receipts_against_branch(r.session.plan_book.receipts, r.branch)
+        assert summary["committed_verified"] == len(r.oracle["commits"]), f"{cid} Committed 计数不符"
+
+    # 正对照 A01 子支恢复
+    r1 = sc.run_a_case("A01")
+    b1 = save_plan_checkpoint(r1.session)
+    ch1 = r1.manager.fork(str(r1.branch.history_id), at_checkpoint_id=b1.world_checkpoint_id)
+    s1 = restore_plan_session(r1.manager, ch1, b1)
+    assert s1.plan_book.to_dict() == r1.session.plan_book.to_dict() and ch1.runtime.execution_count() == 2
+
+    # 负向 1：缺少真正已提交的正式记录时拒绝（Committed 回执不能脱离正式账本存在）
+    r05 = sc.run_a_case("A05")
+    b05 = save_plan_checkpoint(r05.session)
+    _expect_exc(PlanCheckpointError,
+                lambda: verify_plan_receipts_against_branch(r05.session.plan_book.receipts, r05.branch, exec_records=()),
+                "receipt_commit_missing")
+
+    # 负向 2：Committed 序号与正式记录不符拒绝
+    comm_r = next(x for x in r05.session.plan_book.receipts if x.result == "Committed")
+    bad_seq_r = replace(comm_r, external_sequence=comm_r.external_sequence + 1)
+    _expect_exc(PlanCheckpointError,
+                lambda: verify_plan_receipts_against_branch((bad_seq_r,), r05.branch, exec_records=(r05.branch.runtime.execution_records()[0],)),
+                "receipt_commit_sequence")
+
+    # 负向 2b：Committed 回执内容摘要被改拒绝
+    bad_eff_r = replace(comm_r, effect_digest="0" * 64)
+    _expect_exc(PlanCheckpointError,
+                lambda: verify_plan_receipts_against_branch((bad_eff_r,), r05.branch),
+                "receipt_commit_content")
+    # 负向 3：非 Committed 回执冒领一个真实已提交的 event_id 拒绝
+    non_r = next(x for x in r05.session.plan_book.receipts if x.effect_kind == "event" and x.result != "Committed")
+    imposter = replace(non_r, event_id=comm_r.event_id, effect_digest="0" * 64)
+    _expect_exc(PlanCheckpointError,
+                lambda: verify_plan_receipts_against_branch((imposter,), r05.branch),
+                "receipt_noncommit_ref")
+
+    # 负向 4：模型层拒绝非 Committed 携带正式序号或 committed_event_id
+    _expect_exc(PlanningInputError, lambda: replace(non_r, external_sequence=0), "r1_model_noncommit_no_sequence")
+    _expect_exc(PlanningInputError, lambda: replace(non_r, committed_event_id="ev-fake"), "r1_model_noncommit_no_commit_ref")
+
+    # 负向 5：恢复到世界前缀不足的早期子支拒绝且目标分支零副作用
+    m, br, _ = fx.make_lamp_world(history_id="hist-r1-early")
+    s_early = PlanSession.start(m, str(br.history_id), config=fx.build_session_config("cooperate"))
+    early_cp = m.save_checkpoint(str(br.history_id), reason="before-request")
+    s_early.review("a")
+    s_early.commit_step(s_early.preview_step("a").ticket)
+    late_bnd = save_plan_checkpoint(s_early)
+    child_e = m.fork(str(br.history_id), at_checkpoint_id=early_cp.checkpoint_id)
+    child_plan_before = child_e.cognition.messages()
+    _expect_exc(PlanCheckpointError, lambda: restore_plan_session(m, child_e, late_bnd), "r1_restore_wrong_prefix")
+    assert child_e.runtime.execution_count() == 0 and len(child_e.cognition.messages()) == len(child_plan_before)
+
+
+def check_p35_r2_four_backend_results_same_visible_progress_and_next_choice():
+    import tempfile
+    from simulation import load_world_state
+    from simulation.runtime import create_runtime
+
+    def build_outcome(status):
+        if status == "Conflict":
+            mgr, br = _bldr_world_conflict_both_custodian()
+        else:
+            _, _, tmp = fx.make_lamp_world(visibility_mode="none")
+            path = Path(tmp) / "entries" / "ev-mv-a.md"
+            if status == "Unresolved":
+                path.unlink()
+            elif status == "Rejected":
+                path.write_text(path.read_text(encoding="utf-8").replace("office", "storehouse"), encoding="utf-8")
+            rt = create_runtime(load_world_state(tmp))
+            rt.advance_clock(1)
+            mgr = fx.HistoryManager()
+            br = mgr.create_root(rt, history_id=f"hist-pair-{status}", execution_rules=[fx.CustodyTransferRule()],
+                                 visibility_rules=())
+        br.grant_initial("b", [BeliefClaim("custodian", "lamp", "b", fact_time=1)], at_time=1)
+        br.advance_clock(2)
+        fx.deliver_external_message(br, sender="a", receiver="b", claims=[
+            BeliefClaim(fx.REQ_AXIS, "lamp", fx.REQ_OPEN_VAL, fact_time=2),
+            BeliefClaim(fx.REQ_TARGET_AXIS, "lamp", "a", fact_time=2),
+            BeliefClaim(fx.REQ_CODE_AXIS, "lamp", "req-pair-1", fact_time=2),
+        ], deliver_at=2)
+        br.deliver_due()
+        s = PlanSession.start(mgr, str(br.history_id), config=fx.build_session_config("cooperate"))
+        s.review("b")
+        before_si = s.build_subject_plan_input("b").to_json()
+        before_vf = br.cognition.view_for("b").fingerprint()
+        r = s.commit_step(s.preview_step("b").ticket)
+        after_vf = br.cognition.view_for("b").fingerprint()
+        assert r.receipt.result == status, f"本用例须真实触发 PR03 {status}，实际 {r.receipt.result}"
+        assert before_vf == after_vf, f"无观察可见性下四种结果后视图指纹必须不变：{status}"
+        after_si = s.build_subject_plan_input("b").to_json()
+        sp_after = s.preview_step("b")
+        # 意图已消耗：无新材料时四种结果都不自动重试
+        assert sp_after.ticket is None and s.current_public_intention("b") is None
+        # 下一轮同视图重审对照（同刻再做一次 review）
+        s.review("b")
+        after_review_si = s.build_subject_plan_input("b").to_json()
+        next_preview = s.preview_step("b")
+        return {
+            "before_si": before_si, "after_si": after_si, "after_vf": after_vf,
+            "next_after": (sp_after.step.selection_type, sp_after.step.wait_reason),
+            "review_si": after_review_si,
+            "review_next": (next_preview.step.selection_type, next_preview.step.wait_reason),
+            "review_intention_method": (s.current_public_intention("b") or {}).get("method_id"),
+            "branch": br, "session": s,
+        }
+
+    runs = {st: build_outcome(st) for st in ("Committed", "Rejected", "Unresolved", "Conflict")}
+    base = runs["Committed"]
+    for st, r in runs.items():
+        assert r["before_si"] == base["before_si"], "字段 R2_pre_inputs_equal 事前主体输入必须一致"
+        assert r["after_vf"] == base["after_vf"], f"字段 R2_view_fingerprint 事后视图指纹须一致：{st}"
+        assert r["after_si"] == base["after_si"], f"字段 R2_same_public_plan_progress 四种后台结果改变了公开计划进度：{st}"
+        assert r["next_after"] == base["next_after"], f"字段 R2_same_next_wait 四种后台结果改变下一次等待原因：{st}"
+        assert r["review_si"] == base["review_si"] and r["review_next"] == base["review_next"], \
+            f"字段 R2_same_after_next_review 下一轮同视图重审结果仍不得受隐藏后台结果影响：{st}"
+
+    # 一次真实可见材料到达后，选择才允许产生差异（给甲/乙发持灯可见消息使乙 await 唤醒到终点）
+    br_c = base["branch"]
+    br_c.advance_clock(3)
+    fx.deliver_external_message(br_c, sender="a", receiver="b",
+                                claims=(BeliefClaim("custodian", "lamp", "a", False, fact_time=3),),
+                                deliver_at=3, sent_time=3, update_mode="accept", tag="visible-outcome")
+    br_c.deliver_due()
+    assert br_c.cognition.view_for("b").fingerprint() != base["after_vf"]
+    sp_new = base["session"].preview_step("b")
+    assert sp_new.step.selection_type != "wait" or sp_new.step.wait_reason != base["next_after"][1], \
+        f"新可见观察到达后选择应产生差异：{sp_new.step.to_dict()}"
+
+
+def check_p36_r3_lineage_guard_and_legal_start_entries():
+    from simulation.planning import PlanCheckpointError, save_plan_checkpoint, restore_plan_session
+
+    # 正对照 1：带普通非规划消息的根分支首次接入规划 -> 合法 start
+    m1, b1, _ = fx.make_lamp_world(history_id="hist-first-pr09-root")
+    fx.deliver_external_message(b1, sender="b", receiver="a",
+                                claims=(BeliefClaim("plain_note", "lamp", "hello", fact_time=1),),
+                                deliver_at=1, update_mode="accept", tag="pre-plan-plain")
+    b1.deliver_due()
+    assert len(b1.cognition.messages()) == 1
+    s1 = PlanSession.start(m1, str(b1.history_id), config=fx.build_session_config("cooperate"))
+    assert s1.plan_book.instances == ()
+
+    # 正对照 2：分叉自【从未运行过规划】的普通分支，子支可正常普通 start（哪怕父支有普通消息）
+    m2, b2, _ = fx.make_lamp_world(history_id="hist-unplanned-parent")
+    fx.deliver_external_message(b2, sender="b", receiver="a",
+                                claims=(BeliefClaim("plain_note", "lamp", "hi", fact_time=1),),
+                                deliver_at=1, update_mode="accept", tag="unplanned-msg")
+    b2.deliver_due()
+    c_plain = m2.fork(str(b2.history_id))
+    s_cp = PlanSession.start(m2, str(c_plain.history_id), config=fx.build_session_config("cooperate"))
+    assert s_cp.history_id == str(c_plain.history_id)
+
+    # 反例 + 正恢复链：根分支发信后保存，子支拒绝普通 start，可配套恢复；多代孙支同样拒绝普通 start、可配套恢复
+    m, b, _ = fx.make_lamp_world(history_id="hist-r3-planned-root")
+    s_root = PlanSession.start(m, str(b.history_id), config=fx.build_session_config("cooperate"))
+    s_root.review("a")
+    s_root.commit_step(s_root.preview_step("a").ticket)
+    bnd0 = save_plan_checkpoint(s_root)
+    root_msgs_before = len(b.cognition.messages())
+    root_plan_before = canon(s_root.plan_book.to_dict())
+
+    child1 = m.fork(str(b.history_id), at_checkpoint_id=bnd0.world_checkpoint_id)
+    _expect_exc(PlanningError, lambda: PlanSession.start(m, str(child1.history_id), config=fx.build_session_config()),
+                "plan_start_inherited_prefix")
+    assert len(child1.cognition.messages()) == root_msgs_before, "被拒绝的普通 start 不得改动子支消息"
+
+    s_c1 = restore_plan_session(m, child1, bnd0)
+    # 正向恢复继续：重审后从 n_await_reply 等待门走，不重发请求
+    s_c1.review("a")
+    sp_after_restore = s_c1.preview_step("a")
+    if sp_after_restore.ticket is not None:
+        s_c1.commit_step(sp_after_restore.ticket)
+    req_like_msgs_c1 = [x for x in child1.cognition.messages() if x.sender == "a"]
+    assert len(req_like_msgs_c1) == 1, f"正向恢复继续不得产生第二封甲请求信：{len(req_like_msgs_c1)}"
+
+    bnd_c1 = save_plan_checkpoint(s_c1)
+    grand = m.fork(str(child1.history_id), at_checkpoint_id=bnd_c1.world_checkpoint_id)
+    _expect_exc(PlanningError, lambda: PlanSession.start(m, str(grand.history_id), config=fx.build_session_config()),
+                "plan_start_inherited_prefix")
+    s_grand = restore_plan_session(m, grand, bnd_c1)
+    assert len([x for x in grand.cognition.messages() if x.sender == "a"]) == 1 and s_grand.plan_book.to_dict() == s_c1.plan_book.to_dict()
+
+    # 兄弟支：各自独立恢复，消息计数互不污染，父支与早期包不动
+    sib = m.fork(str(b.history_id), at_checkpoint_id=bnd0.world_checkpoint_id)
+    _expect_exc(PlanningError, lambda: PlanSession.start(m, str(sib.history_id), config=fx.build_session_config()),
+                "plan_start_inherited_prefix")
+    s_sib = restore_plan_session(m, sib, bnd0)
+    assert len(s_sib.plan_book.receipts) == len(bnd0.plan_book_dict["receipts"])
+    assert len(b.cognition.messages()) == root_msgs_before and canon(s_root.plan_book.to_dict()) == root_plan_before
+    assert len(child1.cognition.messages()) == root_msgs_before and len(sib.cognition.messages()) == root_msgs_before
+    # 早期包未因多代分叉而混入后续计划
+    assert len(bnd0.plan_book_dict["instances"]) == 1 and bnd0.plan_book_dict["instances"][0]["owner_id"] == "a"
+
+
+def check_p37_r4_reconcile_three_way_and_view_change_after_write():
+    from simulation.planning import PendingReconciliationError
+
+    # R4a 发送前抛错：查实未发生、前缀与意向未变 -> 原 ID 重试一次，幂等
+    m, b, _ = fx.make_lamp_world()
+    s = PlanSession.start(m, str(b.history_id), config=fx.build_session_config("cooperate"))
+    s.review("a")
+    t = s.preview_step("a").ticket
+    orig_send = b.send_message
+    def send_fail_before(**kw):
+        raise RuntimeError("before-send-injection")
+    b.send_message = send_fail_before
+    _expect_exc(PendingReconciliationError, lambda: s.commit_step(t), "r4a_pending_injected")
+    b.send_message = orig_send
+    assert not b.cognition.messages() and s.has_pending_reconciliation
+    try:
+        r_a1 = s.reconcile()
+    except Exception as e:
+        raise AssertionError(f"字段 reconcile_retry_same_id 未发生发送且前缀/意向未变时必须能原 ID 重试：{type(e).__name__}: {e}") from e
+    r_a2 = s.reconcile()
+    assert r_a1["reconciled"] == 1 and r_a1["pending"] == 0 and r_a2["reconciled"] == 0 and r_a2["changed"] is False
+    assert len(b.cognition.messages()) == 1 and not s.has_pending_reconciliation
+    assert s.plan_book.receipts[0].command_id == t.command_id and b.cognition.deliveries()[0].deliver_at == 2
+
+    # R4b 发送时改 deliver_at 后抛错：保留待核对、不记原命令成功、不改写外部信封
+    m2, b2, _ = fx.make_lamp_world()
+    s2 = PlanSession.start(m2, str(b2.history_id), config=fx.build_session_config("cooperate"))
+    s2.review("a")
+    t2 = s2.preview_step("a").ticket
+    orig_send2 = b2.send_message
+    def send_mutated_then_raise(**kw):
+        kw2 = dict(kw)
+        kw2["deliver_at"] = 4
+        orig_send2(**kw2)
+        b2.send_message = orig_send2
+        raise RuntimeError("after-mutated-send")
+    b2.send_message = send_mutated_then_raise
+    _expect_exc(PendingReconciliationError, lambda: s2.commit_step(t2), "r4b_pending_injected")
+    b2.send_message = orig_send2
+    _expect_exc(PendingReconciliationError, lambda: s2.reconcile(), "pending_reconciliation_message_mismatch")
+    assert s2.has_pending_reconciliation and s2.plan_book.receipts == () and \
+        b2.cognition.deliveries()[0].deliver_at == 4 and b2.cognition.deliveries()[0].status == "pending", \
+        "R4b 冲突信封须保留待核对、不改写外部送达时间、不写任何落定回执"
+
+    # R4b2 claims 被改同判冲突
+    m2b, b2b, _ = fx.make_lamp_world()
+    s2b = PlanSession.start(m2b, str(b2b.history_id), config=fx.build_session_config("cooperate"))
+    s2b.review("a")
+    t2b = s2b.preview_step("a").ticket
+    orig_sb = b2b.send_message
+    def claims_mutated(**kw):
+        kw2 = dict(kw)
+        kw2["text"] = "tampered-text"
+        orig_sb(**kw2)
+        b2b.send_message = orig_sb
+        raise RuntimeError("after-text-mutation")
+    b2b.send_message = claims_mutated
+    _expect_exc(PendingReconciliationError, lambda: s2b.commit_step(t2b), "pending_reconciliation")
+    b2b.send_message = orig_sb
+    _expect_exc(PendingReconciliationError, lambda: s2b.reconcile(), "pending_reconciliation_message_mismatch")
+    assert s2b.has_pending_reconciliation and s2b.plan_book.receipts == ()
+
+    # R4c-control（无新消息原 ID 重试成功）与 R4c（可见撤回消息后旧意向失效释放，不重试、可重新审议）
+    for changed in (False, True):
+        me, be, _ = fx.make_lamp_world()
+        se = PlanSession.start(me, str(be.history_id), config=fx.build_session_config("cooperate"))
+        se.review("a")
+        se.commit_step(se.preview_step("a").ticket)
+        be.advance_clock(2)
+        be.deliver_due()
+        se.review("b")
+        tb = se.preview_step("b").ticket
+        orig_exec = be.execute_event
+        def exec_fail_before(*args, **kw):
+            raise RuntimeError("before-event")
+        be.execute_event = exec_fail_before
+        _expect_exc(PendingReconciliationError, lambda: se.commit_step(tb), "pending_reconciliation")
+        be.execute_event = orig_exec
+        assert se.has_pending_reconciliation and be.runtime.execution_count() == 0
+        if changed:
+            fx.deliver_external_message(be, sender="a", receiver="b",
+                                        claims=(BeliefClaim(fx.REQ_AXIS, "lamp", "cancelled", fact_time=2),),
+                                        deliver_at=2, update_mode="accept", tag=f"cancel-{changed}")
+            be.deliver_due()
+            assert se.current_public_intention("b") is None
+        r_ev = se.reconcile()
+        if changed:
+            assert be.runtime.execution_count() == 0 and not se.has_pending_reconciliation, \
+                "字段 applied_intention_only 可见失效后不得重试旧交接"
+            assert r_ev["invalidated"] == 1 and r_ev["reconciled"] == 0 and r_ev["pending"] == 0, \
+                f"字段 applied_intention_only 失效释放须返回 invalidated=1 且清空待核对：{r_ev}"
+            assert not [x for x in se.plan_book.receipts if x.effect_kind == "event"]
+            rv = se.review("b")
+            assert rv.preview.completion == "complete", "失效释放封锁后必须能立即重新审议"
+        else:
+            assert r_ev["reconciled"] == 1 and be.runtime.execution_count() == 1 and not se.has_pending_reconciliation
+            assert be.runtime.execution_count() == 1
+
+    # 已发生外部写入后即使视图随后变更，reconcile 也只补同步/补记不重复执行（事件与消息各一）
+    me2, be2, _ = fx.make_lamp_world()
+    se2 = PlanSession.start(me2, str(be2.history_id), config=fx.build_session_config("cooperate"))
+    se2.review("a")
+    ta = se2.preview_step("a").ticket
+    orig_s3 = be2.send_message
+    def send_ok_raise(**kw):
+        orig_s3(**kw)
+        be2.send_message = orig_s3
+        raise RuntimeError("after-send-before-return")
+    be2.send_message = send_ok_raise
+    _expect_exc(PendingReconciliationError, lambda: se2.commit_step(ta), "pending_reconciliation")
+    # 视图变化：给发件人甲另投一封外部消息
+    fx.deliver_external_message(be2, sender="b", receiver="a",
+                                claims=(BeliefClaim("later_note", "obj", "v", fact_time=1),),
+                                deliver_at=1, update_mode="accept", tag="after-crash-view-change")
+    be2.deliver_due()
+    r_after_v = se2.reconcile()
+    assert r_after_v["reconciled"] == 1 and len(be2.cognition.messages()) == 2, \
+        "已发生入队后即使视图变化也只能补记原消息不得重发（另一封为外部注入消息）"
+    # 2 封里只有 1 封来自 PR09
+    assert len([x for x in se2.plan_book.receipts if x.effect_kind == "message"]) == 1
+
+
+def check_p38_r5_alternative_shared_eligibility_and_monotonic_seq():
+    from simulation.planning.policy import evaluate_template_candidate
+    from simulation.motivation import MotivationStrategy
+
+    def snap(sess, br):
+        return (canon(sess.plan_book.to_dict()), dict(sess.metrics), len(br.cognition.messages()),
+                br.runtime.execution_count(), canon(sess.goal_book.to_dict()))
+
+    # R5a 不存在目标拒绝且零副作用
+    m, b, _ = fx.make_lamp_world()
+    s = PlanSession.start(m, str(b.history_id), config=fx.build_session_config("cooperate"))
+    s.review("a")
+    before = snap(s, b)
+    e1 = _expect_exc(PlanningError, lambda: s.start_alternative_plan(
+        "a", goal_id="missing-goal", template_id="pt-relay-custody", template_version=1), "alternative_goal_missing")
+    assert "alternative_goal_missing" in str(e1) and snap(s, b) == before
+
+    # 纯共享资格校验：未采纳、无承诺、待审状态分别拒绝
+    tpl_a = fx.plan_templates()[0]
+    base_goal = {"goal_id": "g1", "state": "adopted", "pursuing": True, "has_commitment": True,
+                 "pending_review": False, "template_id": tpl_a.goal_template_id}
+    view_a = b.cognition.view_for("a")
+    assert evaluate_template_candidate(tpl_a, subject_id="a", goal=None, goals=[], roles=("requester",),
+                                       learned_source="s", learned_source_ref="r", view=view_a, intention=None).code == "goal_not_found", \
+        "字段 alternative_goal_adopted 无目标应判 goal_not_found"
+    assert evaluate_template_candidate(tpl_a, subject_id="a", goal=dict(base_goal, state="considered"), goals=[],
+                                       roles=("requester",), learned_source="s", learned_source_ref="r",
+                                       view=view_a, intention=None).code == "goal_not_adopted", "字段 alternative_goal_adopted 未采纳或无承诺目标不得通过共享资格"
+    assert evaluate_template_candidate(tpl_a, subject_id="a", goal=dict(base_goal, has_commitment=False), goals=[],
+                                       roles=("requester",), learned_source="s", learned_source_ref="r",
+                                       view=view_a, intention=None).code == "goal_not_adopted", "字段 alternative_goal_adopted 未采纳或无承诺目标不得通过共享资格"
+    assert evaluate_template_candidate(tpl_a, subject_id="a", goal=dict(base_goal, pending_review=True), goals=[],
+                                       roles=("requester",), learned_source="s", learned_source_ref="r",
+                                       view=view_a, intention=None).code == "goal_pending_review", "字段 alternative_goal_adopted 待重审目标不得通过共享资格"
+
+    # 模板目标类型不匹配 / 未学模板 / 不存在模板：全部拒绝且会话零变化
+    t_b_help = fx.plan_templates()[1]
+    import planning_scenarios as _sc38
+    r_a01_c = _sc38.run_a_case("A01")
+    closed_gid = next(e.goal_id for e in r_a01_c.session.goal_book.ledger_for("a").entries if e.state == "closed")
+    e_closed = _expect_exc(PlanningError, lambda: r_a01_c.session.start_alternative_plan(
+        "a", goal_id=closed_gid, template_id="pt-relay-custody", template_version=1), "alternative_goal_adopted")
+    assert "goal_not_adopted" in str(e_closed)
+    e_mis = _expect_exc(PlanningError, lambda: s.start_alternative_plan(
+        "a", goal_id=next(e.goal_id for e in s.goal_book.ledger_for("a").entries), template_id=t_b_help.template_id,
+        template_version=1), "alternative_template_mismatch")
+    assert snap(s, b) == before
+    _expect_exc(PlanningError, lambda: s.start_alternative_plan(
+        "a", goal_id=next(e.goal_id for e in s.goal_book.ledger_for("a").entries),
+        template_id="never-registered-tpl", template_version=1), "alternative_unknown_template")
+    assert snap(s, b) == before
+
+    # 入口守卫 False / Unknown / Both 三态统一拒绝，且不改旧实例、计数或回执
+    for mode, guard, exp_code in (
+        ("False", Guard("g-f", "belief_is", (("axis", "custodian"), ("subject", "lamp"), ("value", "a"))), "entry_guard_false"),
+        ("Unknown", Guard("g-u", "belief_is", (("axis", "axis_never_observed"), ("subject", "lamp"), ("value", "z"))), "entry_guard_unknown"),
+        ("Both", Guard("g-b", "belief_is", (("axis", "custodian"), ("subject", "lamp"), ("value", "a"))), "entry_guard_conflict"),
+    ):
+        mm, bb, _ = fx.make_lamp_world()
+        if mode == "Both":
+            bb.grant_initial("a", [BeliefClaim("custodian", "lamp", "a", False, 1),
+                                   BeliefClaim("custodian", "lamp", "b", False, 1)], at_time=1, update_mode="keep_conflict")
+            from simulation import Status as _S
+            assert bb.cognition.view_for("a").belief_status("custodian", "lamp", "a") is _S.BOTH
+        from dataclasses import replace as drep
+        tpl_g = drep(tpl_a, entry_guard=guard)
+        reg = fx.TemplateRegistry(methods=tuple(fx.method_infos().values()), bindings=fx.effect_bindings())
+        for t in (tpl_g, *fx.plan_templates()[1:]):
+            reg.register(t)
+        cfg_g = fx.build_session_config(registry=reg)
+        sg = PlanSession.start(mm, str(bb.history_id), config=cfg_g)
+        sg.review("a")
+        before_g = snap(sg, bb)
+        gid_g = sg.goal_book.ledger_for("a").entries[0].goal_id
+        eg = _expect_exc(PlanningError, lambda: sg.start_alternative_plan(
+            "a", goal_id=gid_g, template_id=tpl_g.template_id, template_version=1), f"alternative_entry_guard_{mode}")
+        assert exp_code in str(eg) and snap(sg, bb) == before_g, f"入口 {mode} 拒绝路径不符或产生副作用：{eg}"
+
+    # 有效替代替换正对照：先立实例 P1（有当前意向），再替代为 P2（supersedes 链 + 单调 public_seq）
+    mv, bv, _ = fx.make_lamp_world()
+    sv = PlanSession.start(mv, str(bv.history_id), config=fx.build_session_config("cooperate"))
+    sv.review("a")
+    gid_v = sv.goal_book.ledger_for("a").entries[0].goal_id
+    p1 = sv.start_alternative_plan("a", goal_id=gid_v, template_id=tpl_a.template_id, template_version=1,
+                                   reason="valid_initial_selection")
+    assert p1.public_seq == 1 and p1.supersedes is None and bv.cognition.messages() == ()  # 纯计划实例化不写世界
+    s_before_bad_seq = snap(sv, bv)
+    _expect_exc(PlanningError, lambda: sv.start_alternative_plan(
+        "a", goal_id=gid_v, template_id=tpl_a.template_id, template_version=1, public_seq=1),
+        "public_seq_monotonic")
+    assert snap(sv, bv) == s_before_bad_seq
+    p2 = sv.start_alternative_plan("a", goal_id=gid_v, template_id=tpl_a.template_id, template_version=1,
+                                   reason="valid_second_route")
+    assert p2.supersedes == p1.plan_id and p2.public_seq == 2 and p2.request_code != p1.request_code
+    old_in_book = sv.plan_book.instance(p1.plan_id)
+    assert old_in_book is not None and old_in_book.status == "superseded"
+    assert sv.plan_book.active_for_goal("a", gid_v).plan_id == p2.plan_id
+    active_cnt = sum(1 for i in sv.plan_book.instances if i.goal_id == gid_v and i.status in ("active", "pending_review"))
+    assert active_cnt == 1
+
+    # 旧拒信不串单：给新计划 P2 的参数核对旧 request_code 的合法拒信 -> 不匹配
+    br_advance = bv
+    br_advance.advance_clock(2)
+    fx.deliver_external_message(br_advance, sender="b", receiver="a",
+                                claims=(BeliefClaim("plan_reply", p1.request_code, "refused", False, 2),
+                                        BeliefClaim("plan_reply_item", "lamp", "refused", False, 2)),
+                                deliver_at=2, sent_time=2, update_mode="accept", tag="old-req-refusal-to-new-plan")
+    br_advance.deliver_due()
+    from simulation.planning.policy import _eval_guard
+    ref_g = next(g for n in tpl_a.nodes if n.kind == "choose" for g, _ in n.cases if g.kind == "message_match")
+    st_old_on_new, _ = _eval_guard(ref_g, view=br_advance.cognition.view_for("a"), goals=[],
+                                   plan_params=p2.params_dict(), plan_goal_id=gid_v, subject_id="a")
+    assert st_old_on_new is not Status.TRUE, "字段 request_correlation 旧请求号拒信不得触发替代新计划"
+
+
+def check_p39_r6_joint_reply_protocol_and_split_letters():
+    from simulation.planning.policy import _eval_guard
+
+    # 正对照：审计四种组合精确核对
+    for sender, item, should_refuse in (("b", "lamp", True), ("c", "lamp", False), ("b", "another-item", False)):
+        m, b, _ = fx.make_lamp_world()
+        s = PlanSession.start(m, str(b.history_id), config=fx.build_session_config("cooperate"))
+        s.review("a")
+        t = s.preview_step("a").ticket
+        s.commit_step(t)
+        rc = s.plan_book.instances[0].request_code
+        b.advance_clock(3)
+        fx.deliver_external_message(b, sender=sender, receiver="a",
+                                    claims=[BeliefClaim(fx.REPLY_AXIS, rc, fx.REFUSED_VAL, fact_time=3),
+                                            BeliefClaim("plan_reply_item", item, fx.REFUSED_VAL, fact_time=3)],
+                                    deliver_at=3)
+        b.deliver_due()
+        s.review("a")
+        p = s.preview_step("a")
+        assert (p.step.end_reason == "plan_route_counterpart_refused") is should_refuse, \
+            f"字段 joint_reply_binding 来源/物件绑定不符 sender={sender} item={item} got {p.step.end_reason}"
+
+    # 唤醒与选路共用同一条件：T2 未到超时就收到合法拒信也应立即穿过 await 走到拒绝终点；拆成两封信则不能唤醒
+    for split_mode in ("none", "split_two_letters", "polarity_negated", "item_polarity_negated", "fact_time_before_req",
+                       "fact_time_future", "fact_time_none", "sender_claimed_other"):
+        m, b, _ = fx.make_lamp_world()
+        s = PlanSession.start(m, str(b.history_id), config=fx.build_session_config("cooperate"))
+        s.review("a")
+        s.commit_step(s.preview_step("a").ticket)
+        inst = s.plan_book.instances[0]
+        rc = inst.request_code
+        b.advance_clock(2)
+        ft_base = 2 if split_mode != "fact_time_before_req" else 0
+        if split_mode == "fact_time_future":
+            ft_base = 99
+        c_main = BeliefClaim(fx.REPLY_AXIS, rc, fx.REFUSED_VAL,
+                             (split_mode == "polarity_negated"), fact_time=ft_base) if split_mode != "fact_time_none" else \
+            BeliefClaim(fx.REPLY_AXIS, rc, fx.REFUSED_VAL, False, None)
+        c_item = BeliefClaim("plan_reply_item", "lamp", fx.REFUSED_VAL,
+                             (split_mode == "item_polarity_negated"), fact_time=ft_base)
+        if split_mode == "split_two_letters":
+            # 两封信各持一半信息，单独任何一封都不满足联合条件，不得跨信拼接
+            fx.deliver_external_message(b, sender="b", receiver="a", claims=[c_main], deliver_at=2, sent_time=2)
+            fx.deliver_external_message(b, sender="b", receiver="a", claims=[c_item], deliver_at=2, sent_time=2)
+        elif split_mode == "sender_claimed_other":
+            b.send_message(message_id="m-claimed-c", sender="b", receiver="a", claimed_sender="c",
+                           claims=(c_main, c_item), deliver_at=2, sent_time=2, update_mode="accept", fact_time=ft_base)
+        else:
+            b.send_message(message_id=f"m-{split_mode}", sender="b", receiver="a", claimed_sender="b",
+                           claims=(c_main, c_item), deliver_at=2, sent_time=2, update_mode="accept", fact_time=ft_base)
+        b.deliver_due()
+        s.review("a")
+        sp = s.preview_step("a")
+        if split_mode == "none":
+            assert sp.step.end_reason == "plan_route_counterpart_refused" and sp.step.base_node_id == "n_await_reply", \
+                "T2 真实拒信须同时唤醒 await 与通过 choose 拒绝守卫（唤醒与选路共用同一条件）"
+        else:
+            assert sp.step.end_reason is None and sp.step.selection_type in ("wait", "need_review"), \
+                f"字段 joint_claim_polarity_time 模式 {split_mode} 在 T2 未超时时应保持等待而不触发拒信：{sp.step.to_dict()}"
+
+    # 原 A02 / A03 / A08 验收正路径不回退
+    import planning_scenarios as sc
+    for cid in ("A02", "A03", "A08"):
+        rr = sc.run_a_case(cid)
+        exp = _oracle_expected(cid)
+        assert rr.oracle == exp, f"{cid} 原验收预期须保持通过"
+
+
 CHECKS = [
     ('P01 冻结值对象深冻结与外部引用隔离', check_p01_frozen_value_objects_deep_isolation),
     ('P02 模板编译正例与规模上限显式配置', check_p02_template_compile_positive_and_limits),
@@ -1728,6 +2301,12 @@ CHECKS = [
     ('P31 D 四种有界运行方式业务终局对照与超时错过', check_p31_d_bounded_variants_and_budget_clock_forward_miss),
     ('P32 非库房档案询问与拒绝回信通用适配', check_p32_non_custody_archive_inquiry_mini_case),
     ('P33 分级入口注册与原生筛选断言守卫', check_p33_tiered_runner_and_native_guards),
+    ('P34 R1 非提交尝试回执恢复保留与正式记录严核', check_p34_r1_noncommit_receipts_survive_fork_and_same_branch_restore),
+    ('P35 R2 四种后台结果无观察下公开进度一致', check_p35_r2_four_backend_results_same_visible_progress_and_next_choice),
+    ('P36 R3 规划谱系普通启动保护与合法入口', check_p36_r3_lineage_guard_and_legal_start_entries),
+    ('P37 R4 对账补记重试失效与写后视图变化', check_p37_r4_reconcile_three_way_and_view_change_after_write),
+    ('P38 R5 替代方案共享资格与单调公开序号', check_p38_r5_alternative_shared_eligibility_and_monotonic_seq),
+    ('P39 R6 联合拒信协议极性时间窗与跨信拼接拒绝', check_p39_r6_joint_reply_protocol_and_split_letters),
 ]
 
 

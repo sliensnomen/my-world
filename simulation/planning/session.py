@@ -18,12 +18,13 @@ from simulation.opportunity import KnownMethod, build_subject_input
 from simulation.opportunity.model import Window
 
 from .bindings import EffectBinding, build_effect, coerce_action_ref, param_token_name, validate_binding
-from .errors import (PendingReconciliationError, PlanningCrossBranchError, PlanningInputError,
-                     PlanningStaleError, SessionFrozenError, TemplateCompileError)
+from .errors import (PendingReconciliationError, PlanCheckpointError, PlanningCrossBranchError,
+                     PlanningInputError, PlanningStaleError, SessionFrozenError, TemplateCompileError)
 from .model import (PlanBook, PlanInstance, PlanTemplate, StepReceipt, canon, compute_plan_id,
                     digest, instantiate_plan_params, public_request_code_for, thaw,
                     resolve_template_param_source)
-from .policy import choose_step
+from .policy import choose_step, evaluate_template_candidate
+from collections.abc import Mapping
 from .subject import (public_goal_projection, public_intention_projection, project_subject)
 from .templates import TemplateRegistry
 
@@ -221,6 +222,64 @@ def _holder_for(manager, history_id: str, *, create: bool = True) -> _BranchSess
     return holders[hid]
 
 
+def _plan_lineage_map(manager, *, create=False) -> dict:
+    m = getattr(manager, "_pr09_plan_lineage", None)
+    if m is None:
+        if not create:
+            return {}
+        m = {}
+        setattr(manager, "_pr09_plan_lineage", m)
+    return m
+
+
+def _plan_checkpoint_origins(manager, *, create=False) -> dict:
+    m = getattr(manager, "_pr09_plan_checkpoint_origins", None)
+    if m is None:
+        if not create:
+            return {}
+        m = {}
+        setattr(manager, "_pr09_plan_checkpoint_origins", m)
+    return m
+
+
+def _record_plan_branch_lineage(manager, branch, source_kind: str) -> None:
+    _plan_lineage_map(manager, create=True)[str(branch.history_id)] = {
+        "parent_history_id": (str(branch.parent_history_id) if branch.parent_history_id is not None else None),
+        "fork_checkpoint_id": branch.fork_checkpoint_id,
+        "recorded_by": source_kind,
+    }
+
+
+def _branch_plan_prefix_reason(manager, branch) -> str | None:
+    """只依据已登记的规划会话谱系与规划配套检查点来源判断，不用任意消息数或任意历史一刀切。"""
+    cp_origins = _plan_checkpoint_origins(manager)
+    lin = _plan_lineage_map(manager)
+    bid = str(branch.history_id)
+    if bid in lin:
+        return f"branch_recorded:{bid}"
+    for cp in (branch.fork_checkpoint_id, branch.recovery_checkpoint_id):
+        if cp and cp in cp_origins:
+            return f"checkpoint_plan_origin:{cp}"
+
+    visited = {bid}
+    cur = branch
+    while getattr(cur, "parent_history_id", None) is not None:
+        pid = str(cur.parent_history_id)
+        if pid in visited:
+            break
+        visited.add(pid)
+        try:
+            cur = manager.get(pid)
+        except Exception:
+            break
+        if str(cur.history_id) in lin:
+            return f"planned_ancestor:{cur.history_id}"
+        for cp in (cur.fork_checkpoint_id, cur.recovery_checkpoint_id):
+            if cp and cp in cp_origins:
+                return f"ancestor_checkpoint_plan_origin:{cur.history_id}:{cp}"
+    return None
+
+
 def _resolved_pair(mi: MethodInfo, km: KnownMethod, params_map: dict):
     new_mi_params = []
     for k, v in mi.params:
@@ -310,6 +369,11 @@ class PlanSession:
                 raise SessionFrozenError(f"分支 {bid} 当前生命周期={branch.lifecycle} read_only={branch.read_only}，不能启动写会话")
             if holder.active_token is not None and holder.active_token.session is not None and not holder.active_token.session._closed:
                 raise SessionFrozenError(f"字段 session_unique_active 同一管理器同一分支只能有一个有效写会话：{bid}")
+            plan_lineage_reason = _branch_plan_prefix_reason(manager, branch)
+            if plan_lineage_reason is not None:
+                raise PlanCheckpointError(
+                    f"字段 plan_start_inherited_prefix 分支携带已有规划历史或检查点来源（{plan_lineage_reason}），"
+                    "普通 PlanSession.start 不得用空计划覆盖继承前缀；请用 restore_plan_session 配套恢复")
 
             ledgers = {}
             stats = {}
@@ -340,6 +404,7 @@ class PlanSession:
                        plan_book=plan_book, generation=token.generation, token=token)
             token.session = sess
             holder.active_token = token
+            _record_plan_branch_lineage(manager, branch, "start")
             return sess
 
     # ---- 只读属性与内部一致性守卫 -----------------------------------------
@@ -549,6 +614,16 @@ class PlanSession:
 
     def _execution_prefix_digest(self) -> str:
         return digest([[r.event_id.value, r.proposal_digest] for r in self._branch.runtime.execution_records()])
+
+    def _register_pending(self, cmd: "_PendingCommand") -> None:
+        view = self._branch.cognition.view_for(cmd.subject_id)
+        _, _, menu_now = self._resolved_methods_and_menu(cmd.subject_id, view)
+        bound_cmd = replace(
+            cmd, execution_prefix_digest=self._execution_prefix_digest(),
+            view_fingerprint=view.fingerprint(), menu_fingerprint=menu_now.fingerprint(),
+        )
+        self._pending_commands[bound_cmd.command_id] = bound_cmd
+        return bound_cmd
 
     def _rule_version_for(self, event_type: str) -> int:
         for r in self._branch.execution_rules:
@@ -793,8 +868,11 @@ class PlanSession:
             effect_kind=cmd.effect_kind, message_id=cmd.message_id, event_id=cmd.event_id,
             plan_version_before=base_inst.progress_version,
             plan_version_after=new_inst.progress_version,
-            result=result_status, clock_now=cmd.clock_now, external_sequence=external_sequence,
-            replayed=False,
+            result=result_status, clock_now=cmd.clock_now,
+            external_sequence=(external_sequence if result_status == "Committed" else None),
+            replayed=False, attempt_id=(cmd.command_id if cmd.effect_kind == "event" else None),
+            committed_event_id=(cmd.event_id if (cmd.effect_kind == "event" and result_status == "Committed") else None),
+            effect_digest=cmd.effect_digest,
         )
 
     def _settled_next_instance(self, inst_base: PlanInstance, cmd: "_PendingCommand", result_status: str) -> PlanInstance:
@@ -816,11 +894,7 @@ class PlanSession:
             node = tpl.node(cmd.step.node_id)
             target_id = node.next
             t_node = tpl.node(target_id)
-            if cmd.effect_kind == "event" and result_status in ("Unresolved", "Conflict"):
-                new_node_id = inst_base.node_id
-                new_status = "active"
-                new_end = None
-            elif t_node is not None and t_node.kind == "end":
+            if t_node is not None and t_node.kind == "end":
                 new_node_id = target_id
                 new_status = "ended"
                 new_end = t_node.end_reason
@@ -967,7 +1041,7 @@ class PlanSession:
                     applied_review_seq=(ar_now.review_seq if ar_now else None),
                     status="prepared", result_status=None, result_sequence=None,
                 )
-                self._pending_commands[cmd.command_id] = cmd
+                cmd = self._register_pending(cmd)
                 return self._finalize_command(cmd, result_status=("conflict_marked" if step_re.selection_type == "conflict" else "route_progress"))
 
             binding = self.config.binding_for(step_re.action["action_type"])
@@ -1000,7 +1074,7 @@ class PlanSession:
                     result_status=None, result_sequence=None,
                 )
                 # 先登记不可变 prepared 记录，再进行一次发信作用
-                self._pending_commands[cmd.command_id] = cmd
+                cmd = self._register_pending(cmd)
                 try:
                     self._branch.send_message(**p)
                 except Exception as exc:
@@ -1026,7 +1100,7 @@ class PlanSession:
                 applied_review_seq=ar_now.review_seq, status="prepared",
                 result_status=None, result_sequence=None,
             )
-            self._pending_commands[cmd.command_id] = cmd
+            cmd = self._register_pending(cmd)
             try:
                 res = self._branch.execute_event(proposal, sync_cognition=False)
             except Exception as exc:
@@ -1057,54 +1131,127 @@ class PlanSession:
             return self._finalize_command(cmd_after, result_status=res.status,
                                           external_sequence=(res.record.sequence if res.record else None))
 
+    def _message_envelope_matches(self, found, deliver_recs, kw) -> tuple[bool, str]:
+        """核对已存在信封与全部投递条件：收发者、完整收件人、主张、文本、时刻、送达时间、模式与规则版本。"""
+        if found is None:
+            return False, "信封不存在"
+        if found.sender != kw["sender"]:
+            return False, f"发送者不符：期望 {kw['sender']} 实际 {found.sender}"
+        if found.claimed_sender != kw.get("claimed_sender"):
+            return False, f"可见声称来源不符：期望 {kw.get('claimed_sender')} 实际 {found.claimed_sender}"
+        if tuple(found.claims) != tuple(kw.get("claims", ())):
+            return False, "消息结构化主张不一致"
+        if found.text != kw.get("text"):
+            return False, "消息文本不一致"
+        if found.sent_time != kw["sent_time"]:
+            return False, f"发送时刻不符：期望 {kw['sent_time']} 实际 {found.sent_time}"
+        if found.fact_time != kw.get("fact_time"):
+            return False, f"事实时刻不符：期望 {kw.get('fact_time')} 实际 {found.fact_time}"
+        eff_upd = kw.get("update_mode")
+        if found.update_mode != eff_upd:
+            return False, f"信念更新模式不符：期望 {eff_upd} 实际 {found.update_mode}"
+        if found.rule_id != kw.get("rule_id", "directed-message") or found.rule_version != kw.get("rule_version", 1):
+            return False, "消息可见性规则 ID/版本与登记不符"
+
+        raw_r = kw["receiver"]
+        exp_receivers = (raw_r,) if isinstance(raw_r, str) else tuple(raw_r)
+        if len(deliver_recs) != len(set(exp_receivers)) or {d.receiver for d in deliver_recs} != set(exp_receivers):
+            return False, "完整收件人集合或投递记录数与登记不一致"
+        for d in deliver_recs:
+            exp_da = (kw["deliver_at"][d.receiver] if isinstance(kw["deliver_at"], Mapping) else kw["deliver_at"])
+            if d.deliver_at != exp_da:
+                return False, f"预计送达时间 deliver_at 不符：收件人 {d.receiver} 期望 {exp_da} 实际 {d.deliver_at}"
+        return True, "ok"
+
+    def _verify_retry_still_valid(self, cmd: "_PendingCommand") -> tuple[str, str]:
+        """未发生作用时的重试资格统一复核：返回 ('retry'|'invalidated'|'unconfirmed', 原因)。"""
+        self._assert_session_current()
+        self._assert_branch_active()
+        branch = self._branch
+        if branch.runtime.clock().now != cmd.clock_now:
+            return "unconfirmed", f"世界时钟已变化（登记 {cmd.clock_now}，当前 {branch.runtime.clock().now}）"
+        if (branch.runtime.state_version != cmd.state_version_before or
+                branch.runtime.execution_count() != cmd.exec_count_before or
+                self._execution_prefix_digest() != cmd.execution_prefix_digest):
+            return "unconfirmed", "世界状态版本或正式执行前缀已变化，无法判明原命令是否受影响"
+
+        if cmd.effect_kind not in ("message", "event"):
+            return "retry", ""
+
+        # 已应用当轮依据、主体视图、窗口与完整配置仍有效才允许重试
+        inten_now = self._verified_intention_dict(cmd.subject_id, target_goal_id=cmd.inst_before.goal_id)
+        if inten_now is None:
+            return "invalidated", "原已应用当轮意向已失效（本人视图/目标账本/承诺/待审状态变化），退回待重审"
+        if inten_now.get("action_key") != (cmd.step.action or {}).get("key") or canon(inten_now["action"]) != canon(cmd.step.action):
+            return "invalidated", "当前可执行意向动作与原命令动作不一致，禁止沿用旧决定"
+
+        view_now = branch.cognition.view_for(cmd.subject_id)
+        _, _, menu_now = self._resolved_methods_and_menu(cmd.subject_id, view_now)
+        if menu_now.fingerprint() != cmd.menu_fingerprint:
+            return "invalidated", "本人 PR07 菜单或方法绑定已变化，旧命令绑定不再当前"
+
+        step_now, ticket_now, eff_now, _ = self._compute_preview_bundle(
+            cmd.subject_id, goal_id=cmd.inst_before.goal_id, plan_id=None)
+        if step_now.to_json() != cmd.step.to_json():
+            return "invalidated", "当前纯选路结果与原命令步骤不一致，须重新 preview/review"
+        if eff_now is None or eff_now.digest() != cmd.effect_digest or ticket_now is None:
+            return "invalidated", "按当前配置重建的效果与原登记效果摘要不同"
+        win = Window.from_dict(step_now.action["window"])
+        if not win.allows_start(view_now.perceived_time) or not win.allows_start(branch.runtime.clock().now):
+            return "invalidated", "当前窗口已不允许在感知时刻或真实时钟启动"
+        return "retry", ""
+
     def reconcile(self) -> dict:
-        """对账未决尝试：只补缺失同步或确认后内部落账，不新建动作、不换 ID 重发；无待核对幂等。"""
+        """对账未决尝试：已发生且完全相符只补同步/内部落账；未发生按统一资格同 ID 重试或失效释放；无法判定保留待核对。"""
         self._assert_session_current()
         self._assert_branch_active()
         holder = self._holder()
         with holder.lock:
             if not self._pending_commands:
-                return {"reconciled": 0, "pending": 0, "changed": False, "results": []}
+                return {"reconciled": 0, "invalidated": 0, "pending": 0, "changed": False, "results": []}
             results = []
             resolved_count = 0
+            invalidated_count = 0
             branch = self._branch
+
             for cid in sorted(list(self._pending_commands.keys())):
                 if cid not in self._pending_commands:
                     continue
                 cmd = self._pending_commands[cid]
+
                 if cmd.effect_kind == "message":
                     found = next((m for m in branch.cognition.messages() if m.message_id == cmd.message_id), None)
                     if found is not None:
-                        kw = cmd.message_kwargs
                         deliver_recs = [d for d in branch.cognition.deliveries() if d.message_id == cmd.message_id]
-                        content_ok = (
-                            found.sender == kw["sender"] and tuple(found.claims) == tuple(kw["claims"]) and
-                            found.text == kw["text"] and found.claimed_sender == kw["claimed_sender"] and
-                            found.update_mode == kw["update_mode"] and
-                            {d.receiver for d in deliver_recs} == {kw["receiver"]} and bool(deliver_recs)
-                        )
-                        if not content_ok:
+                        ok_env, why_env = self._message_envelope_matches(found, deliver_recs, cmd.message_kwargs)
+                        if not ok_env:
                             raise PendingReconciliationError(
-                                f"字段 pending_reconciliation 消息 {cmd.message_id} 已存在但内容与登记不符，保留待核对")
+                                f"字段 pending_reconciliation_message_mismatch 消息 {cmd.message_id} 已存在但与原登记条件冲突（{why_env}），保留待核对且不改写外部信封")
+                        # 已发生且完全相符：只补内部记录（即使此后视图已变也不重发）
                         res = self._finalize_command(cmd, result_status="Enqueued")
                         resolved_count += 1
-                        results.append({"command_id": cid, "result": res.receipt.result, "kind": "message"})
+                        results.append({"command_id": cid, "result": res.receipt.result, "kind": "message_enqueued_confirmed"})
                         continue
-                    # 未找到信封：确认未登记且前缀未变才允许原命令同 ID 受控重试
-                    prefix_same = (branch.runtime.state_version == cmd.state_version_before and
-                                   branch.runtime.execution_count() == cmd.exec_count_before)
-                    if cmd.status == "prepared" and prefix_same:
+
+                    verdict, why = self._verify_retry_still_valid(cmd)
+                    if verdict == "retry":
                         try:
                             branch.send_message(**cmd.message_kwargs)
                         except Exception as exc:
+                            self._pending_commands[cid] = replace(cmd, status="unconfirmed")
                             raise PendingReconciliationError(
-                                f"字段 pending_reconciliation 原命令重试仍异常：{type(exc).__name__}") from exc
+                                f"字段 pending_reconciliation 原命令同 ID 重试仍异常：{type(exc).__name__}: {exc}") from exc
                         res = self._finalize_command(cmd, result_status="Enqueued")
                         resolved_count += 1
                         results.append({"command_id": cid, "result": res.receipt.result, "kind": "message_retried_same_id"})
                         continue
+                    if verdict == "invalidated":
+                        self._pending_commands.pop(cid, None)
+                        invalidated_count += 1
+                        results.append({"command_id": cid, "kind": "message_invalidated_released", "reason": why})
+                        continue
                     raise PendingReconciliationError(
-                        f"字段 pending_reconciliation 消息 {cmd.message_id} 未找到且无法确认未作用前缀，保留待核对")
+                        f"字段 pending_reconciliation 消息 {cmd.message_id} 未找到且无法确认可安全重试（{why}），保留待核对")
 
                 # event 分支
                 rec = branch.runtime.execution_lookup(cmd.event_id)
@@ -1118,29 +1265,32 @@ class PlanSession:
                         except Exception as exc:
                             raise PendingReconciliationError(
                                 f"字段 pending_reconciliation 已提交事件同步失败：{type(exc).__name__}") from exc
+                    # 已发生且完全相符：即使此后视图变化也只补同步与一次内部记录
                     res = self._finalize_command(cmd, result_status="Committed", external_sequence=rec.sequence)
                     resolved_count += 1
                     results.append({"command_id": cid, "result": res.receipt.result, "kind": "event_synced"})
                     continue
 
                 if cmd.result_status in ("Rejected", "Unresolved", "Conflict"):
-                    # 已知非提交结果：世界无写入，仅完成内部回执与进度落账
-                    res = self._finalize_command(cmd, result_status=cmd.result_status,
-                                                 external_sequence=cmd.result_sequence)
+                    # 已明确收到非提交业务结果且世界未写：只补内部回执与进度落账，不重试
+                    res = self._finalize_command(cmd, result_status=cmd.result_status, external_sequence=None)
                     resolved_count += 1
                     results.append({"command_id": cid, "result": res.receipt.result, "kind": "event_known_noncommit"})
                     continue
 
-                # 未确认且无已提交记录：前缀严格未变才允许原事件（同 event_id）受控重试
-                prefix_same = (branch.runtime.state_version == cmd.state_version_before and
-                               branch.runtime.execution_count() == cmd.exec_count_before and
-                               branch.runtime.clock().now == cmd.clock_now)
-                if prefix_same and cmd.status in ("prepared", "unconfirmed"):
+                verdict, why = self._verify_retry_still_valid(cmd)
+                if verdict == "invalidated":
+                    self._pending_commands.pop(cid, None)
+                    invalidated_count += 1
+                    results.append({"command_id": cid, "kind": "event_invalidated_released", "reason": why})
+                    continue
+                if verdict == "retry":
                     try:
                         res_exec = branch.execute_event(cmd.proposal, sync_cognition=False)
                     except Exception as exc:
+                        self._pending_commands[cid] = replace(cmd, status="unconfirmed")
                         raise PendingReconciliationError(
-                            f"字段 pending_reconciliation 原命令受控重试仍异常：{type(exc).__name__}") from exc
+                            f"字段 pending_reconciliation 原事件同 ID 受控重试仍异常：{type(exc).__name__}") from exc
                     if res_exec.status == "Committed":
                         try:
                             branch.sync_cognition()
@@ -1150,24 +1300,22 @@ class PlanSession:
                                 result_sequence=(res_exec.record.sequence if res_exec.record else None))
                             raise PendingReconciliationError(
                                 f"字段 pending_reconciliation 重试已提交但同步未完成：{type(exc).__name__}") from exc
-                        res = self._finalize_command(
-                            replace(cmd, result_status="Committed"), result_status="Committed",
-                            external_sequence=(res_exec.record.sequence if res_exec.record else None))
+                        res = self._finalize_command(cmd, result_status="Committed",
+                                                     external_sequence=(res_exec.record.sequence if res_exec.record else None))
                         resolved_count += 1
                         results.append({"command_id": cid, "result": "Committed", "kind": "event_retried_same_id"})
                         continue
                     if res_exec.status in ("Rejected", "Unresolved", "Conflict"):
-                        res = self._finalize_command(cmd, result_status=res_exec.status,
-                                                     external_sequence=(res_exec.record.sequence if res_exec.record else None))
+                        res = self._finalize_command(cmd, result_status=res_exec.status, external_sequence=None)
                         resolved_count += 1
                         results.append({"command_id": cid, "result": res.receipt.result, "kind": "event_retry_noncommit"})
                         continue
                 raise PendingReconciliationError(
-                    f"字段 pending_reconciliation 事件 {cmd.event_id} 无法判明且前缀已变，保留待核对不换 ID 重发")
+                    f"字段 pending_reconciliation 事件 {cmd.event_id} 无法确认可安全重试（{why}，状态 {cmd.result_status}），保留待核对不换 ID 重发")
 
             self._stats["reconciliations"] += resolved_count
-            return {"reconciled": resolved_count, "pending": len(self._pending_commands),
-                    "changed": resolved_count > 0, "results": results}
+            return {"reconciled": resolved_count, "invalidated": invalidated_count,
+                    "pending": len(self._pending_commands), "changed": resolved_count > 0, "results": results}
 
     def goal_entry(self, subject_id: str, goal_id: str):
         """完成事实只从当前有效 PR08 账本读取（不在 PR09 计划里维护第二套完成状态）。"""
@@ -1189,44 +1337,74 @@ class PlanSession:
 
     def start_alternative_plan(self, subject_id: str, *, goal_id: str, template_id=None, template_version=None,
                                reason: str = "alternative_route", public_seq=None) -> PlanInstance:
-        """换方案另立实例并保留 supersedes 链：旧活跃实例标 superseded，新实例放 PlanBook，一次纯计划书替换。"""
-        from .errors import PlanningInputError as _PIE
-        if not reason or not isinstance(reason, str):
-            raise _PIE("reason 必须是非空字符串")
+        """换方案另立实例并保留 supersedes 链：与普通新方案共用候选资格校验，未通过时零状态/计数/回执改变。"""
+        if not isinstance(reason, str) or not reason:
+            raise PlanningInputError("start_alternative_plan 的 reason（选择依据说明）必须是非空字符串")
+        if not isinstance(goal_id, str) or not goal_id:
+            raise PlanningInputError("goal_id 必须是非空字符串")
         self._assert_session_current()
         self._assert_branch_active()
         holder = self._holder()
         with holder.lock:
             if self._pending_commands:
                 raise PendingReconciliationError("字段 pending_reconciliation 待核对期间禁止切换方案")
+
+            ledger = self._goal_book.ledger_for(subject_id)
+            goal_entry = next((e for e in (ledger.entries if ledger is not None else ()) if e.goal_id == goal_id), None)
+            if goal_entry is None:
+                raise PlanningInputError(f"字段 alternative_goal_missing 目标 {goal_id} 不在主体 {subject_id} 的真实账本中，拒绝创建计划")
+            if goal_entry.goal.subject_id != subject_id:
+                raise PlanningInputError("目标主体与调用 subject_id 不符")
+
             old_inst = self._plan_book.active_for_goal(subject_id, goal_id)
-            if goal_id is None:
-                raise _PIE("goal_id 必须非空")
             tid = template_id or (old_inst.template_id if old_inst is not None else None)
             tver = template_version or (old_inst.template_version if old_inst is not None else None)
             if tid is None or tver is None:
-                raise _PIE("无既有计划替代时必须显式给出 template_id 与 template_version")
+                raise PlanningInputError("无既有计划替代时必须显式给出 template_id 与 template_version")
+
+            try:
+                tpl = self.config.plan_registry.get(tid, tver)
+            except Exception as e:
+                raise PlanningInputError(f"字段 alternative_template_unknown 模板未注册：{e}") from e
+
             learned = [r for r in self.config.repertoire_for(subject_id) if r[1] == tid and r[2] == tver]
             if not learned:
-                raise _PIE("字段 repertoire_boundary 替代方案模板不在本人已学清单中")
-            tpl = self.config.plan_registry.get(tid, tver)
-            public_seq = (_next_public_seq(self._plan_book, subject_id) if public_seq is None else public_seq)
-            if isinstance(public_seq, bool) or not isinstance(public_seq, int) or public_seq < 1:
-                raise _PIE("public_seq 必须是 >= 1 的整数")
-            req_code = public_request_code_for(subject_id, public_seq)
-            params_d, unresolved, _ = instantiate_plan_params(tpl, view=self._branch.cognition.view_for(subject_id),
-                                                               owner_id=subject_id, request_code=req_code)
-            if unresolved:
-                raise _PIE(f"替代方案参数来源尚未就绪：{unresolved}")
+                raise PlanningInputError("字段 repertoire_boundary 替代方案模板不在本人已学清单中")
+            src_name, src_ref = learned[0][3], learned[0][4]
+
+            max_hist_seq = max((i.public_seq for i in self._plan_book.instances if i.owner_id == subject_id), default=0)
+            seq_next = _next_public_seq(self._plan_book, subject_id)
+            public_seq_val = seq_next if public_seq is None else public_seq
+            if isinstance(public_seq_val, bool) or not isinstance(public_seq_val, int) or public_seq_val < seq_next or public_seq_val <= max_hist_seq:
+                raise PlanningInputError(
+                    f"字段 public_seq_monotonic 公开请求序号必须严格大于历史已用序号（历史最大 {max_hist_seq}），不得复用历史请求号")
+
+            req_code = public_request_code_for(subject_id, public_seq_val)
             old_pid_ref = old_inst.plan_id if old_inst is not None else None
-            old_src = old_inst.template_source if old_inst is not None else learned[0][3]
-            new_pid = compute_plan_id(subject_id, goal_id, tpl.template_id, tpl.version, public_seq, old_pid_ref)
+            new_pid = compute_plan_id(subject_id, goal_id, tpl.template_id, tpl.version, public_seq_val, old_pid_ref)
+            goal_proj = public_goal_projection(goal_entry, pending_review=(goal_id in ledger.pending_review_keys))
+            view = self._branch.cognition.view_for(subject_id)
+            inten = self._verified_intention_dict(subject_id, target_goal_id=goal_id)
+
+            elig = evaluate_template_candidate(
+                tpl, subject_id=subject_id, goal=goal_proj, goals=[goal_proj],
+                roles=self.config.profile_for(subject_id).roles,
+                learned_source=src_name, learned_source_ref=src_ref, view=view, intention=inten,
+                public_seq=public_seq_val, request_code=req_code, plan_id_override=new_pid,
+                require_actionable_intention=True,
+            )
+            if not elig.ok:
+                raise PlanningInputError(
+                    f"字段 alternative_not_eligible 替代方案资格校验未通过：{elig.code}（entry_guard_status={elig.entry_guard_status}），"
+                    "旧实例、计数、计划书与回执保持不变")
+
+            params_d = elig.params_dict()
             new_inst = PlanInstance(
                 plan_id=new_pid, owner_id=subject_id, goal_id=goal_id, template_id=tpl.template_id,
                 template_version=tpl.version, template_digest=tpl.digest(), params=tuple(params_d.items()),
-                node_id=tpl.entry, progress_version=1, request_code=req_code, used_attempts=0,
-                end_reason=None, status="active", supersedes=old_pid_ref, step_seq=0,
-                public_seq=public_seq, template_source=old_src, subject_progress=None,
+                node_id=tpl.entry, progress_version=1, request_code=params_d.get("request_code", req_code),
+                used_attempts=0, end_reason=None, status="active", supersedes=old_pid_ref, step_seq=0,
+                public_seq=public_seq_val, template_source=src_name, subject_progress=None,
             )
             if old_inst is not None:
                 old_sup = replace(old_inst, status="superseded", end_reason="superseded_by_alternative_plan")
@@ -1234,20 +1412,22 @@ class PlanSession:
             else:
                 instances = list(self._plan_book.instances) + [new_inst]
             base_pv = old_inst.progress_version if old_inst is not None else 1
-            rcpt = StepReceipt(
-                command_id=f"pcmd-{digest(['pr09-plan-replace', self._plan_book.book_version, new_pid])[:32]}",
-                request_digest=digest({"reason": reason, "old": (old_inst.to_dict() if old_inst else None), "new": new_inst.to_dict()}),
-                subject_id=subject_id, plan_id=(old_inst.plan_id if old_inst else new_inst.plan_id),
-                node_id=(old_inst.node_id if old_inst else new_inst.node_id),
-                action=None, decision={"selection_type": "progress", "reason": reason},
-                effect_kind="progress", message_id=None, event_id=None,
-                plan_version_before=base_pv, plan_version_after=base_pv,
-                result=("plan_superseded" if old_inst else "plan_template_instantiated"),
-                clock_now=self._branch.runtime.clock().now,
+            new_plan_book = PlanBook(
+                book_version=self._plan_book.book_version + 1,
+                instances=tuple(instances),
+                receipts=tuple(self._plan_book.receipts) + (StepReceipt(
+                    command_id=f"pcmd-{digest(['pr09-plan-replace', self._plan_book.book_version, new_pid])[:32]}",
+                    request_digest=digest({"reason": reason, "old": (old_inst.to_dict() if old_inst else None), "new": new_inst.to_dict()}),
+                    subject_id=subject_id, plan_id=(old_inst.plan_id if old_inst else new_inst.plan_id),
+                    node_id=(old_inst.node_id if old_inst else new_inst.node_id),
+                    action=None, decision={"selection_type": "progress", "reason": reason, "eligibility": elig.code},
+                    effect_kind="progress", message_id=None, event_id=None,
+                    plan_version_before=base_pv, plan_version_after=base_pv,
+                    result=("plan_superseded" if old_inst else "plan_template_instantiated"),
+                    clock_now=self._branch.runtime.clock().now, effect_digest=digest(["alt-progress", new_pid, reason]),
+                ),),
             )
-            self._plan_book = PlanBook(book_version=self._plan_book.book_version + 1,
-                                       instances=tuple(instances),
-                                       receipts=tuple(self._plan_book.receipts) + (rcpt,))
+            self._plan_book = new_plan_book
             self._stats["progress_commits"] += 1
             return new_inst
 
@@ -1287,6 +1467,7 @@ class PlanSession:
             tok.session = sess
             holder.active_token = tok
             sess._restored_from_plan_checkpoint_id = source_plan_cp_id
+            _record_plan_branch_lineage(manager, branch, "restore")
             if old_sess is not None:
                 for k in sess._stats:
                     sess._stats[k] = int(old_sess._stats.get(k, 0))
@@ -1317,6 +1498,9 @@ class _PendingCommand:
     status: str
     result_status: str | None
     result_sequence: int | None
+    execution_prefix_digest: str = ""
+    view_fingerprint: str = ""
+    menu_fingerprint: str = ""
 
 
 @dataclass(frozen=True)

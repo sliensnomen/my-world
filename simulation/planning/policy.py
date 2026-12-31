@@ -1,6 +1,10 @@
 """唯一选路纯函数 choose_step：只读 SubjectPlanInput，不接触 Branch/Manager/后台结果/闭包。"""
 from __future__ import annotations
 
+from dataclasses import dataclass, field as dc_field
+from types import SimpleNamespace
+from collections.abc import Mapping
+
 from simulation import Status
 from simulation.opportunity.model import Window
 
@@ -44,33 +48,66 @@ def _eval_guard(g, *, view, goals, plan_params: dict, plan_goal_id, subject_id: 
         return (Status.TRUE if ans.status.value == exp else Status.FALSE), basis
 
     if kind == "message_match":
-        axis = g.param("axis")
-        val = _resolve_token(g.param("value"), plan_params, subject_id)
-        raw_subj = g.param("subject") if "subject" in g.params_dict() else None
-        subj = _resolve_token(raw_subj, plan_params, subject_id) if raw_subj is not None else None
+        def gv(raw):
+            if raw == "$perceived_time":
+                return view.perceived_time
+            return _resolve_token(raw, plan_params, subject_id)
+
+        pd = g.params_dict()
+        axis = pd["axis"]
+        val = gv(pd["value"])
+        raw_subj = pd.get("subject")
+        subj = gv(raw_subj) if raw_subj is not None else None
         neg = bool(g.param("negate", False))
-        cs = _resolve_token(g.param("claimed_sender"), plan_params, subject_id) if "claimed_sender" in g.params_dict() else None
-        mst = _resolve_token(g.param("min_sent_time"), plan_params, subject_id) if "min_sent_time" in g.params_dict() else None
-        if _is_unresolved_token(g.param("value"), val) or _is_unresolved_token(raw_subj, subj) or val is None:
+        cs = gv(pd["claimed_sender"]) if "claimed_sender" in pd else None
+        mst = gv(pd["min_sent_time"]) if "min_sent_time" in pd else None
+        min_ft = gv(pd["min_claim_fact_time"]) if "min_claim_fact_time" in pd else None
+        max_ft = gv(pd["max_claim_fact_time"]) if "max_claim_fact_time" in pd else None
+
+        extra_specs = []
+        unresolved_extra = False
+        for item in (pd.get("extra_claims") or ()):
+            ax_e, sb_raw, vl_raw, ng_e = item
+            sb_e = gv(sb_raw) if sb_raw is not None else None
+            vl_e = gv(vl_raw)
+            if (_is_unresolved_token(sb_raw, sb_e) or _is_unresolved_token(vl_raw, vl_e)):
+                unresolved_extra = True
+            extra_specs.append((ax_e, sb_e, vl_e, bool(ng_e)))
+
+        if (_is_unresolved_token(pd["value"], val) or _is_unresolved_token(raw_subj, subj) or val is None or
+                _is_unresolved_token(pd.get("claimed_sender"), cs) or _is_unresolved_token(pd.get("min_sent_time"), mst) or
+                _is_unresolved_token(pd.get("min_claim_fact_time"), min_ft) or
+                _is_unresolved_token(pd.get("max_claim_fact_time"), max_ft) or unresolved_extra):
             return Status.UNKNOWN, {"kind": kind, "axis": axis, "param_unresolved": True}
+
+        def c_ok(c, ax_c, sb_c, vl_c, ng_c):
+            if not (len(c) >= 4 and c[0] == ax_c and (sb_c is None or c[1] == sb_c) and c[2] == vl_c and bool(c[3]) == bool(ng_c)):
+                return False
+            ft_c = c[4] if len(c) >= 5 else None
+            if min_ft is not None and (ft_c is None or ft_c < min_ft):
+                return False
+            if max_ft is not None and (ft_c is None or ft_c > max_ft):
+                return False
+            return True
+
+        # 全部条件（可见声称来源、极性、主命题、附加命题与有效时间）必须在同一封已投递回执 m 内同时成立
         matched_msg_ids = []
         for m in view.messages:
             if cs is not None and m.claimed_sender != cs:
                 continue
             if mst is not None and m.sent_time < mst:
                 continue
-            claims = dict(m.content).get("claims", ()) or ()
-            ok = False
-            for c in claims:
-                if len(c) < 4:
-                    continue
-                if c[0] == axis and c[2] == val and bool(c[3]) == neg and (subj is None or c[1] == subj):
-                    ok = True
-                    break
-            if ok:
-                matched_msg_ids.append(m.msg_id)
+            m_claims = tuple(c for c in (dict(m.content).get("claims", ()) or ())
+                             if isinstance(c, (list, tuple)) and len(c) >= 4)
+            if not any(c_ok(c, axis, subj, val, neg) for c in m_claims):
+                continue
+            if not all(any(c_ok(c, ax_e, sb_e, vl_e, ng_e) for c in m_claims)
+                       for ax_e, sb_e, vl_e, ng_e in extra_specs):
+                continue
+            matched_msg_ids.append(m.msg_id)
         basis = {"kind": kind, "axis": axis, "value": val, "subject": subj,
                  "matched_local_msgs": sorted(matched_msg_ids),
+                 "joint_clause_count": 1 + len(extra_specs),
                  "identity_basis": "claimed_sender" if cs is not None else "receipt_local_only"}
         return (Status.TRUE if matched_msg_ids else Status.FALSE), basis
 
@@ -268,47 +305,111 @@ def _trace_from_node(subject_input, template: PlanTemplate, plan_ctx: dict, view
     raise PlanningInputError(f"模板 {template.template_id} 轨迹步数超过节点上限（未通过编译检查或异常图）")
 
 
-def _select_new_template_context(subject_input, view):
-    """plan 为空时的模板选择：目标模板匹配 + 已学清单 + 角色资格 + 入口条件 + 完整意向过滤 + 公开优先序。"""
-    subject_id = subject_input.subject_id
-    roles = set(subject_input.roles)
-    adopted_goals = [g for g in subject_input.goals if g["state"] == "adopted" and g["pursuing"]]
-    goal_map = {g["goal_id"]: g for g in adopted_goals}
+@dataclass(frozen=True)
+class CandidateEligibility:
+    ok: bool
+    code: str
+    entry_guard_status: str | None = None
+    params: tuple = ()
+    step: object = None
 
+    def params_dict(self) -> dict:
+        return {k: v for k, v in self.params}
+
+
+def evaluate_template_candidate(template: PlanTemplate, *, subject_id: str, goal, goals, roles,
+                                learned_source, learned_source_ref, view, intention,
+                                public_seq: int = 1, request_code: str | None = None,
+                                plan_id_override=None, require_actionable_intention: bool = False) -> CandidateEligibility:
+    """普通新方案选择（choose_step）与显式替代方案（start_alternative_plan）共享的候选资格校验。
+
+    依次核对：目标存在、已采纳且有承诺、无待重审、模板绑定目标类型、角色资格、学习来源与来源引用、
+    参数全部可解析、入口守卫四值为 True；随后做轨迹预检。初始门槛（入口守卫/角色/学习来源/模板绑定）
+    只在选定方案时判定；当轮意向与窗口属持续条件，立即推进替代方案时要求当前即可推进到写入步。
+    """
+    if goal is None or not isinstance(goal, Mapping):
+        return CandidateEligibility(False, "goal_not_found")
+    if goal.get("state") != "adopted" or not goal.get("pursuing") or not goal.get("has_commitment"):
+        return CandidateEligibility(False, "goal_not_adopted")
+    if goal.get("pending_review"):
+        return CandidateEligibility(False, "goal_pending_review")
+    if goal.get("template_id") != template.goal_template_id:
+        return CandidateEligibility(False, "template_goal_mismatch")
+    if template.owner_role not in set(roles or ()):
+        return CandidateEligibility(False, "role_not_eligible")
+    if not isinstance(learned_source, str) or not learned_source or not isinstance(learned_source_ref, str) or not learned_source_ref:
+        return CandidateEligibility(False, "repertoire_source_missing")
+
+    req_code = request_code or public_request_code_for(subject_id, public_seq)
+    params_d, unresolved, _ = instantiate_plan_params(template, view=view, owner_id=subject_id, request_code=req_code)
+    p_items = tuple(sorted(params_d.items()))
+    if unresolved:
+        return CandidateEligibility(False, "template_params_unresolved", params=p_items)
+
+    if template.entry_guard is not None:
+        eg_st, _ = _eval_guard(template.entry_guard, view=view, goals=list(goals), plan_params=params_d,
+                               plan_goal_id=goal["goal_id"], subject_id=subject_id)
+        if eg_st is not Status.TRUE:
+            code_map = {Status.FALSE: "entry_guard_false", Status.UNKNOWN: "entry_guard_unknown",
+                        Status.BOTH: "entry_guard_conflict"}
+            return CandidateEligibility(False, code_map.get(eg_st, "entry_guard_not_true"),
+                                        entry_guard_status=eg_st.value, params=p_items)
+        eg_val = "True"
+    else:
+        eg_val = None
+
+    plan_id_val = plan_id_override or compute_plan_id(subject_id, goal["goal_id"], template.template_id,
+                                                      template.version, public_seq)
+    plan_ctx_probe = {
+        "plan_id": plan_id_val, "node_id": template.entry, "goal_id": goal["goal_id"],
+        "request_code": req_code, "params": params_d, "template_source": learned_source,
+    }
+    trace_input = SimpleNamespace(subject_id=subject_id, goals=list(goals), intention=intention)
+    dry_step = _trace_from_node(trace_input, template, plan_ctx_probe, view)
+    if require_actionable_intention:
+        if dry_step.selection_type not in ("send", "attempt"):
+            return CandidateEligibility(False, dry_step.wait_reason or f"alternative_{dry_step.selection_type}_not_write",
+                                        entry_guard_status=eg_val, params=p_items, step=dry_step)
+    else:
+        if dry_step.selection_type == "need_review" and dry_step.wait_reason == "intention_mismatch":
+            return CandidateEligibility(False, "intention_mismatch", entry_guard_status=eg_val,
+                                        params=p_items, step=dry_step)
+    return CandidateEligibility(True, "ok", entry_guard_status=eg_val, params=p_items, step=dry_step)
+
+
+def _select_new_template_context(subject_input, view):
+    """plan 为空时的模板选择：共用候选资格校验后按公开优先序过滤；平手保持未决。"""
+    subject_id = subject_input.subject_id
     candidates = []
     uncertain_entry = []
-    plan_params_default = {}
+    public_seq = subject_input.public_seq_hint
+
     for t in subject_input.learned_plan_templates():
-        if t.owner_role not in roles:
-            continue
-        for g in adopted_goals:
-            if g["template_id"] != t.goal_template_id:
-                continue
-            public_seq = subject_input.public_seq_hint
+        for g in subject_input.goals:
             req_code = public_request_code_for(subject_id, public_seq)
-            params_d, unresolved, _ = instantiate_plan_params(t, view=view, owner_id=subject_id, request_code=req_code)
+            elig = evaluate_template_candidate(
+                t, subject_id=subject_id, goal=g, goals=list(subject_input.goals), roles=subject_input.roles,
+                learned_source=_source_for(subject_input, t),
+                learned_source_ref=next((item["source_ref"] for item in subject_input.templates
+                                         if item["template"]["template_id"] == t.template_id and item["template"]["version"] == t.version),
+                                        "missing"),
+                view=view, intention=subject_input.intention, public_seq=public_seq, request_code=req_code,
+                require_actionable_intention=False,
+            )
+            if not elig.ok:
+                if elig.code in ("entry_guard_unknown", "entry_guard_conflict"):
+                    uncertain_entry.append((elig.entry_guard_status, t))
+                continue
             plan_ctx_probe = {
                 "plan_id": compute_plan_id(subject_id, g["goal_id"], t.template_id, t.version, public_seq),
                 "node_id": t.entry, "goal_id": g["goal_id"], "request_code": req_code,
-                "params": params_d, "template_source": _source_for(subject_input, t),
+                "params": elig.params_dict(), "template_source": _source_for(subject_input, t),
             }
-            if t.entry_guard is not None:
-                eg_st, _ = _eval_guard(t.entry_guard, view=view, goals=list(subject_input.goals),
-                                       plan_params=params_d, plan_goal_id=g["goal_id"], subject_id=subject_id)
-                if eg_st is not Status.TRUE:
-                    if eg_st in (Status.UNKNOWN, Status.BOTH):
-                        uncertain_entry.append((eg_st.value, t))
-                    continue
-
-            # 完整意向过滤：若无需跨越 await 立即到达写入节点，PR08 意向已明确选了别的办法则此方案当前不相容
-            dry_step = _trace_from_node(subject_input, t, plan_ctx_probe, view)
-            if dry_step.selection_type == "need_review" and dry_step.wait_reason == "intention_mismatch":
-                continue
-            candidates.append((t, g["goal_id"], plan_ctx_probe, dry_step))
+            candidates.append((t, g["goal_id"], plan_ctx_probe, elig.step))
 
     if not candidates:
         if uncertain_entry:
-            st_vals = sorted({s for s, _ in uncertain_entry})
+            st_vals = sorted({s for s, _ in uncertain_entry if s})
             gstat = st_vals[0] if len(st_vals) == 1 else "Both"
             return _mk_step(subject_id, node_id=None, base_node_id=None, selection_type="wait",
                             plan_ctx=None, template=None, path=(), basis=[],
@@ -382,4 +483,4 @@ def choose_step(subject_input: SubjectPlanInput) -> SubjectStep:
     return _trace_from_node(subject_input, tpl, plan_ctx, view)
 
 
-__all__ = ["choose_step"]
+__all__ = ["choose_step", "evaluate_template_candidate", "CandidateEligibility"]
