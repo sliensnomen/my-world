@@ -33,6 +33,7 @@ FAST_SCRIPTS = (
     "simulation/tests/run_opportunity_tests.py",
     "simulation/tests/run_motivation_tests.py",
     "simulation/tests/run_planning_tests.py",
+    "simulation/tests/run_scheduling_tests.py",
 )
 
 # L3 与 CI 完整 Python 脚本清单一致：canonlint job 全部脚本（按工作流顺序）+ classlint job 脚本。
@@ -54,6 +55,7 @@ FULL_SCRIPTS = (
     "simulation/tests/run_opportunity_tests.py",
     "simulation/tests/run_motivation_tests.py",
     "simulation/tests/run_planning_tests.py",
+    "simulation/tests/run_scheduling_tests.py",
     "spine/tests/run_tests.py",
     "classlint/tests/run_tests.py",
 )
@@ -97,6 +99,14 @@ MODULE_PLANS = {
         "simulation/tests/run_cognition_tests.py",
         "simulation/tests/run_history_tests.py",
     ),
+    "scheduling": (
+        "simulation/tests/run_scheduling_tests.py",
+        "simulation/tests/run_planning_tests.py",
+        "simulation/tests/run_motivation_tests.py",
+        "simulation/tests/run_cognition_tests.py",
+        "simulation/tests/run_execution_tests.py",
+        "simulation/tests/run_history_tests.py",
+    ),
     "planning": (
         "simulation/tests/run_planning_tests.py",
         "simulation/tests/run_motivation_tests.py",
@@ -113,6 +123,7 @@ CASE_SUITES = {
     "opportunity": ("simulation/tests/run_opportunity_tests.py", "OPPORTUNITY_CASE_ID"),
     "motivation": ("simulation/tests/run_motivation_tests.py", "MOTIVATION_CASE_ID"),
     "planning": ("simulation/tests/run_planning_tests.py", "PLANNING_CASE_ID"),
+    "scheduling": ("simulation/tests/run_scheduling_tests.py", "SCHEDULING_CASE_ID"),
 }
 
 HISTORY_SCRIPT = "simulation/tests/run_history_tests.py"
@@ -123,6 +134,7 @@ FILTER_ENV_KEYS = (
     "OPPORTUNITY_FILTER", "OPPORTUNITY_CASE_ID",
     "MOTIVATION_FILTER", "MOTIVATION_CASE_ID",
     "PLANNING_FILTER", "PLANNING_CASE_ID",
+    "SCHEDULING_FILTER", "SCHEDULING_CASE_ID",
 )
 QUICK_OR_SKIP_ENV_KEYS = (
     "CANONLINT_ALLOW_SKIP", "H71_SMALL", "HISTORY_QUICK", "SKIP_H71",
