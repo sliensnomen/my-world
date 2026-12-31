@@ -24,7 +24,8 @@ from simulation.scheduling.errors import (  # noqa: E402
 from simulation.scheduling.model import (  # noqa: E402
     ExternalInput, RunReport, RunnerConfig, WakeReason,
 )
-from simulation.scheduling import agenda  # noqa: E402
+from simulation.scheduling import agenda, WorldRunner  # noqa: E402
+import scheduling_fixture as sfx  # noqa: E402
 
 
 def _expect_exc(exc_types, fn, label):
@@ -218,6 +219,142 @@ def check_q09_scheduling_tiered_runner_and_native_guards():
     assert p4.returncode != 0 and "assertions_disabled" in p4.stdout
 
 
+def _install_session_spies(session, branch):
+    calls = {"review": [], "preview_step": [], "commit_step": [], "deliver_due": [], "advance_clock": []}
+    orig_review = session.review
+    orig_preview = session.preview_step
+    orig_commit = session.commit_step
+    orig_deliver = branch.deliver_due
+    orig_adv = branch.advance_clock
+
+    def review_spy(subject_id, **kw):
+        calls["review"].append((subject_id, branch.runtime.clock().now))
+        return orig_review(subject_id, **kw)
+
+    def preview_spy(subject_id, **kw):
+        calls["preview_step"].append((subject_id, branch.runtime.clock().now))
+        return orig_preview(subject_id, **kw)
+
+    def commit_spy(ticket, **kw):
+        calls["commit_step"].append((ticket.subject_id, branch.runtime.clock().now))
+        return orig_commit(ticket, **kw)
+
+    def deliver_spy(*args, **kw):
+        calls["deliver_due"].append(branch.runtime.clock().now)
+        return orig_deliver(*args, **kw)
+
+    def adv_spy(to, **kw):
+        calls["advance_clock"].append((branch.runtime.clock().now, to))
+        return orig_adv(to, **kw)
+
+    session.review = review_spy
+    session.preview_step = preview_spy
+    session.commit_step = commit_spy
+    branch.deliver_due = deliver_spy
+    branch.advance_clock = adv_spy
+    return calls
+
+
+def _load_pr10_json():
+    import hashlib, json
+    raw = (ROOT / "simulation" / "tests" / "pr10_acceptance.json").read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    assert sha == "919d0d1f7f9d9a9d83aebc61c3d1f6fc8887df925e9ce8734cf3fea35a48485b", \
+        f"字段 acceptance_sha256 验收 JSON 哈希被改动：{sha}"
+    return json.loads(raw.decode("utf-8"))
+
+
+def _run_lamp_json_case(case_id: str):
+    doc = _load_pr10_json()
+    defaults = dict(doc["defaults"])
+    spec = next(c for c in doc["cases"] if c["id"] == case_id)
+    env = {**defaults, **spec["overrides"]}
+    mgr, br, rcfg, schedule = sfx.build_lamp_setup(env, history_id=f"hist-pr10-{case_id.lower()}")
+    runner = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=schedule)
+    spies = _install_session_spies(runner.session, br)
+    rep = runner.run_until(env["until"], budget=2000)
+    assert rep.now == env["until"], f"字段 {case_id}_now 运行终点应为 {env['until']}：now={rep.now} reason={rep.stop_reason}"
+    actual = sfx.business_actual(br, runner.session)
+    exp = spec["expected"]
+    for k in ("messages", "attempts", "commits", "final_custodian"):
+        assert actual[k] == exp[k], f"字段 {case_id}_{k} 预期 {exp[k]}，实际 {actual[k]}（stop={rep.stop_reason}）"
+    assert br.runtime.execution_count() == len(exp["commits"]), \
+        f"字段 {case_id}_commits_count 正式执行事件数不符：{br.runtime.execution_count()}"
+    if case_id == "S04":
+        ds = [d for d in br.cognition.deliveries() if d.message_id in {m.message_id for m in br.cognition.messages()}]
+        req_deliveries = [d for d in ds if d.receiver == "b"]
+        assert req_deliveries and all(d.deliver_at == 4 and d.delivered_at == 4 for d in req_deliveries), \
+            f"字段 actual_delivery_time S04 改期后请求投递实际时间应为 4：{[(d.deliver_at, d.delivered_at, d.status) for d in req_deliveries]}"
+    return runner, rep, spies, actual
+
+
+def check_s01_cooperate_once_run():
+    _run_lamp_json_case("S01")
+
+
+def check_s02_refuse_once_run():
+    _run_lamp_json_case("S02")
+
+
+def check_s03_silent_once_run():
+    _run_lamp_json_case("S03")
+
+
+def check_s04_reschedule_once_run():
+    _run_lamp_json_case("S04")
+
+
+def check_s05_hidden_place_reject_once_run():
+    _run_lamp_json_case("S05")
+
+
+def check_s06_actor_only_visibility_once_run():
+    _run_lamp_json_case("S06")
+
+
+def check_s07_wrong_receipt_once_run():
+    _run_lamp_json_case("S07")
+
+
+def check_s08_conflict_evidence_once_run():
+    _run_lamp_json_case("S08")
+
+
+def check_s09_non_custody_archive_scheduler_wakeup():
+    # 两组完全不同的主体、物件、模板 ID 与时间参数；均只调用一次 run_until，无任何公开报时信号
+    cases = (
+        dict(subject_p="ren", subject_q="yun", topic_id="jade-seal", template_prefix="arc2",
+             t_start=1, t_q_due=3, t_p_due=5, deadline=9, timeout_at=7,
+             answer_value="denied-copy", refusal_value="refused",
+             end_reason_p="archive_refusal_answer_received", end_reason_q="archive_reply_sent", until=6),
+        dict(subject_p="qing", subject_q="dan", topic_id="bronze-map", template_prefix="arc7",
+             t_start=1, t_q_due=4, t_p_due=6, deadline=10, timeout_at=8,
+             answer_value="copy-not-granted", refusal_value="denied-letter",
+             end_reason_p="archive_denied_letter_end", end_reason_q="archive_denied_reply_done", until=7),
+    )
+    for idx, params in enumerate(cases):
+        until = params.pop("until")
+        mgr, br, rcfg, meta = sfx.build_archive_inquiry_env(**params)
+        runner = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=())
+        spies = _install_session_spies(runner.session, br)
+        rep = runner.run_until(until, budget=500)
+        p, q, topic = meta["subject_p"], meta["subject_q"], meta["topic_id"]
+        p_review_times = [t for s_id, t in spies["review"] if s_id == p]
+        q_review_times = [t for s_id, t in spies["review"] if s_id == q]
+        assert any(t == meta["t_q_due"] for t in q_review_times), \
+            f"字段 S09_q_wake 第 {idx} 组 q 应在收到询问的 {meta['t_q_due']} 被调度器唤醒审议：{q_review_times}"
+        assert any(t == meta["t_p_due"] for t in p_review_times), \
+            f"字段 S09_p_wake 第 {idx} 组 p 应在收到回信的 {meta['t_p_due']} 被调度器唤醒审议：{p_review_times}"
+        got_ans = br.cognition.view_for(p).current_value("archive_answer", topic)
+        assert got_ans == meta["answer_value"], f"字段 S09_answer 期望 {meta['answer_value']} 实际 {got_ans}"
+        inst_p = next(i for i in runner.session.plan_book.instances if i.owner_id == p)
+        assert inst_p.end_reason == meta["end_reason_p"] and inst_p.status == "ended", \
+            f"字段 S09_end_reason 计划结束原因不符：{inst_p.end_reason} / {inst_p.status}"
+        assert br.runtime.execution_count() == 0, f"字段 S09_no_events 非库房场景不得写物理事件"
+        msg_rcpts = [r for r in runner.session.plan_book.receipts if r.effect_kind == "message"]
+        assert len(msg_rcpts) == 2, f"字段 S09_two_messages 应恰有两封计划信件（询问+回信）：{len(msg_rcpts)}"
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -228,6 +365,15 @@ CHECKS = [
     ('Q07 轮转游标推进与席位参与者排序', check_q07_agenda_rotation_and_seat_order),
     ('Q08 RunReport 深冻结与研究者主体报告分离', check_q08_run_report_frozen_and_separated_views),
     ('Q09 调度分级入口注册与原生筛选断言守卫', check_q09_scheduling_tiered_runner_and_native_guards),
+    ('S01 铜灯自主推进配合一次调用', check_s01_cooperate_once_run),
+    ('S02 铜灯自主推进拒绝一次调用', check_s02_refuse_once_run),
+    ('S03 铜灯自主推进沉默一次调用', check_s03_silent_once_run),
+    ('S04 铜灯请求改期到 T4 一次调用', check_s04_reschedule_once_run),
+    ('S05 丙隐藏缺席致交接拒绝一次调用', check_s05_hidden_place_reject_once_run),
+    ('S06 仅行为者可见下未尝试交接', check_s06_actor_only_visibility_once_run),
+    ('S07 错误收据误导后尝试被拒', check_s07_wrong_receipt_once_run),
+    ('S08 冲突证据致冲突待审不抢跑', check_s08_conflict_evidence_once_run),
+    ('S09 非库房档案询问换主体物件模板时间唤醒', check_s09_non_custody_archive_scheduler_wakeup),
 ]
 
 

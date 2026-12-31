@@ -16,10 +16,12 @@ def order_intake_inputs(inputs) -> tuple:
 
 
 def select_next_time(*, candidate_times, current_time, until, has_current_work: bool) -> TimeChoice:
+    """until=None 表示不设视界上界（仅用于有有限预算兜底的 step/续跑内部）。"""
     _check_time_value(current_time, "current_time")
-    _check_time_value(until, "until")
-    if until < current_time:
-        raise SchedulingInputError(f"字段 until 不能早于当前世界时刻：until={until} < current={current_time}")
+    if until is not None:
+        _check_time_value(until, "until")
+        if until < current_time:
+            raise SchedulingInputError(f"字段 until 不能早于当前世界时刻：until={until} < current={current_time}")
     for t in candidate_times:
         _check_time_value(t, "candidate_time")
     cands = tuple(candidate_times)
@@ -28,11 +30,11 @@ def select_next_time(*, candidate_times, current_time, until, has_current_work: 
         return TimeChoice(target_time=current_time, advance_to=None, reason="work_at_current")
     future = sorted(t for t in cands if t > current_time)
     if not future:
-        if until == current_time:
+        if until is not None and until == current_time:
             return TimeChoice(target_time=current_time, advance_to=None, reason="at_until_closed")
         return TimeChoice(target_time=None, advance_to=None, reason="none_quiescent")
     t_min = future[0]
-    if t_min <= until:
+    if until is None or t_min <= until:
         return TimeChoice(target_time=t_min, advance_to=t_min, reason="advance_to_due")
     if until > current_time:
         return TimeChoice(target_time=until, advance_to=until, reason="advance_to_until")

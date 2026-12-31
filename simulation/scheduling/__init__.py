@@ -5,9 +5,10 @@ from .errors import (
     SchedulingStateError,
 )
 from .model import ExternalInput, RunReport, RunnerConfig, WakeReason
+from .runner import WorldRunner
 
 __all__ = [
     "ExternalInput", "RunReport", "RunnerConfig", "WakeReason",
     "SchedulingError", "SchedulingInputError", "SchedulingStateError",
-    "SchedulingCheckpointError", "SchedulingInternalError",
+    "SchedulingCheckpointError", "SchedulingInternalError", "WorldRunner",
 ]
