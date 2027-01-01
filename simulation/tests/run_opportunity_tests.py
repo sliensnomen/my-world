@@ -1183,11 +1183,11 @@ def check_o33_tiered_runner_integration():
         "simulation/tests/run_cognition_tests.py",
         "simulation/tests/run_execution_tests.py",
     }, f"字段 O33_module_plan module opportunity 必须覆盖机会/依赖/认知/执行四套：{mod_plan.scripts}"
-    assert len(tc.FAST_SCRIPTS) == 9 and {"simulation/tests/run_opportunity_tests.py", "simulation/tests/run_motivation_tests.py", "simulation/tests/run_planning_tests.py"} <= set(tc.FAST_SCRIPTS), \
-        "字段 O33_fast_9 fast 清单接入 PR09 后应为 9 套且同时含机会、动力与规划套件"
-    assert len(tc.FULL_SCRIPTS) == 19 and {"simulation/tests/run_opportunity_tests.py", "simulation/tests/run_motivation_tests.py", "simulation/tests/run_planning_tests.py"} <= set(tc.FULL_SCRIPTS), \
-        "字段 O33_full_19 full 清单接入 PR09 后应为 19 套且同时含机会、动力与规划套件"
-    assert "planning" in tc.CASE_SUITES and "planning" in tc.MODULE_PLANS, \
+    assert len(tc.FAST_SCRIPTS) == 10 and {"simulation/tests/run_opportunity_tests.py", "simulation/tests/run_motivation_tests.py", "simulation/tests/run_planning_tests.py", "simulation/tests/run_scheduling_tests.py"} <= set(tc.FAST_SCRIPTS), \
+        "字段 O33_fast_10 fast 清单接入 PR10 后应为 10 套且同时含机会、动力、规划与调度套件"
+    assert len(tc.FULL_SCRIPTS) == 20 and {"simulation/tests/run_opportunity_tests.py", "simulation/tests/run_motivation_tests.py", "simulation/tests/run_planning_tests.py", "simulation/tests/run_scheduling_tests.py"} <= set(tc.FULL_SCRIPTS), \
+        "字段 O33_full_20 full 清单接入 PR10 后应为 20 套且同时含机会、动力、规划与调度套件"
+    assert "planning" in tc.CASE_SUITES and "planning" in tc.MODULE_PLANS and "scheduling" in tc.CASE_SUITES and "scheduling" in tc.MODULE_PLANS, \
         "字段 O33_planning_registered 规划套件须注册 case 与 module 入口"
     errs = tc.validate_manifest()
     assert errs == [], f"字段 O33_manifest_consistent 工作流/贡献文档/调度器/磁盘清单三方核对失败：{errs}"

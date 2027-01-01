@@ -1676,8 +1676,8 @@ def check_p33_tiered_runner_and_native_guards():
         "simulation/tests/run_execution_tests.py", "simulation/tests/run_history_tests.py",
     }
     assert required_mod <= mod_scripts, f"字段 P33_module_plan module planning 须覆盖规划/动力/机会/认知/执行/历史：{mod_scripts}"
-    assert len(tc.FAST_SCRIPTS) == 9 and "simulation/tests/run_planning_tests.py" in tc.FAST_SCRIPTS
-    assert len(tc.FULL_SCRIPTS) == 19 and "simulation/tests/run_planning_tests.py" in tc.FULL_SCRIPTS
+    assert len(tc.FAST_SCRIPTS) == 10 and "simulation/tests/run_planning_tests.py" in tc.FAST_SCRIPTS and "simulation/tests/run_scheduling_tests.py" in tc.FAST_SCRIPTS
+    assert len(tc.FULL_SCRIPTS) == 20 and "simulation/tests/run_planning_tests.py" in tc.FULL_SCRIPTS and "simulation/tests/run_scheduling_tests.py" in tc.FULL_SCRIPTS
     errs = tc.validate_manifest()
     assert errs == [], f"字段 P33_manifest_consistent 工作流/文档/调度器清单对账失败：{errs}"
 

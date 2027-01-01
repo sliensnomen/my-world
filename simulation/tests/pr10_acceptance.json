@@ -1,0 +1,204 @@
+{
+  "schema": "PR10-bounded-run-v1",
+  "scope": "人工指定的业务预期，尚未在 PR10 上执行。承接 PR09 前八例。仅供测试外层断言，运行器不得读入。",
+  "source_sha256": "8cea5cc1affb57344cfacd4a8a5a62fb6c06150c1ee6038d248426ee5dce081e",
+  "defaults": {
+    "start": 1,
+    "until": 4,
+    "initial_custodian": "B",
+    "seats": [
+      "A",
+      "B"
+    ],
+    "public_time_signals": [
+      {
+        "at": 3,
+        "to": [
+          "A"
+        ]
+      },
+      {
+        "at": 4,
+        "to": [
+          "A",
+          "B"
+        ]
+      }
+    ],
+    "b_policy": "cooperate",
+    "c_place": "office",
+    "visibility": "participants",
+    "external_inputs": []
+  },
+  "counting": "只计计划发出的消息与实际交接。按首次业务发生顺序。外部信号另计，T4 处理完毕，允许纯进度 end。",
+  "cases": [
+    {
+      "id": "S01",
+      "reference": "A01",
+      "overrides": {},
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed",
+          "A>C:Committed"
+        ],
+        "commits": [
+          "B>A",
+          "A>C"
+        ],
+        "final_custodian": "C"
+      }
+    },
+    {
+      "id": "S02",
+      "reference": "A02",
+      "overrides": {
+        "b_policy": "refuse"
+      },
+      "expected": {
+        "messages": [
+          "request",
+          "refusal"
+        ],
+        "attempts": [],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "S03",
+      "reference": "A03",
+      "overrides": {
+        "b_policy": "silent"
+      },
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "S04",
+      "reference": "A04",
+      "overrides": {
+        "external_inputs": [
+          {
+            "at": 2,
+            "kind": "reschedule_before_delivery",
+            "target": "first_request_delivery",
+            "new_due": 4
+          }
+        ]
+      },
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "S05",
+      "reference": "A05",
+      "overrides": {
+        "c_place": "storehouse"
+      },
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed",
+          "A>C:Rejected"
+        ],
+        "commits": [
+          "B>A"
+        ],
+        "final_custodian": "A"
+      }
+    },
+    {
+      "id": "S06",
+      "reference": "A06",
+      "overrides": {
+        "visibility": "actor_only"
+      },
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed"
+        ],
+        "commits": [
+          "B>A"
+        ],
+        "final_custodian": "A"
+      }
+    },
+    {
+      "id": "S07",
+      "reference": "A07",
+      "overrides": {
+        "b_policy": "silent",
+        "external_inputs": [
+          {
+            "at": 2,
+            "kind": "wrong_receipt",
+            "sender": "B",
+            "to": "A",
+            "mode": "accept",
+            "custodian_claims": [
+              "A"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "A>C:Rejected"
+        ],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "S08",
+      "reference": "A08",
+      "overrides": {
+        "b_policy": "silent",
+        "external_inputs": [
+          {
+            "at": 2,
+            "kind": "conflict_evidence",
+            "sender": "B",
+            "to": "A",
+            "mode": "keep_conflict",
+            "custodian_claims": [
+              "A",
+              "B"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    }
+  ]
+}
