@@ -41,7 +41,7 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 - **推进视界与有限预算**：`run_until(until, budget=...)` 包含截止时刻 `until`；`step()`（推进一步）等价于给 1 个工作单位且不额外改变游标。每次调用必须有显式非负整数预算；倒退时刻、非有限数（NaN/inf）、布尔值预算/时刻一律拒绝且拒绝前后状态完全不变。`budget=0` 返回 `budget_exhausted`（预算耗尽），不推进时钟、不改队列/轮转游标/账本/审计前缀，且报告里仍如实标出是否已有待核对锁。
 - **五种工作单位计费**：一次推进时钟、执行一条已到期外部输入（含改期与报时）、调用一次批投递 `deliver_due`、完成一名单人回合（紧邻执行 `review` → `preview_step` → 最多一次 `commit_step`，绝不跨人缓存预览票）、执行一次 `session.reconcile` 各计 1 单位。队列整理与纯状态选取不计单位，另计 `queue_checks`（队列整理检查量）。
 - **旧驱动跨代身份保护**：所有公共可写入口（`enqueue`、`run_until`、`step`、`save_runner_checkpoint`）共用引用检查，无条件经 `bridge.assert_runtime_matches` 比对当前 `runtime_id` 与驱动绑定的 `_bound_runtime_id`；待核对状态也不豁免跨代检查（同代执行前缀变化仍留给 `reconcile`）。`freeze`/`archive` 再 `manager.resume` 后分支虽恢复活跃，但运行实例已换代，旧驱动在任何业务写入、登记、消费或对账前抛 `SchedulingStateError`（`runner_stale_runtime`），且不自动重新绑定新 `runtime`、不改变日程摘要与审计。`restore_runner` 读取旧驱动的业务日程摘要仍为纯只读，跨代恢复照常核验后接管。
-- **外部输入声明与幂等**：`enqueue`（登记外部输入）只接受 `ExternalInput`，分三类：`time_signal`（公开报时，经真实 PR04 消息通道送达接收者形成可见时间观察）、`message`（外部消息，携带结构化 `claims` 与 `update_mode` 信念更新方式）、`reschedule`（改期未投递项）。相同 `input_id` 同内容重复登记幂等返回 `False`，同 `input_id` 异内容拒绝；同一投递同刻冲突改期拒绝；早于当前时钟或指向已封闭批次时点的追写拒绝。运行中不接收任意回调。**改期静态铁律**：`reschedule` 在 `ExternalInput` 构造时即统一要求 `new_due >= at`（`new_due` 早于声明时间 `at` 一律抛 `SchedulingInputError`，错误标签 `reschedule_new_due_before_at`）；构造器、`from_dict` 字典、`start` 的 `schedule`、`enqueue` 批量与恢复包输入反序列化全部汇流经此入口，混合有效/无效批量在 `enqueue` 内整批原子拒绝、有效项也不入队。**改期运行期诊断**：`new_due >= at` 只保证声明时刻自洽，目标投递的存在性与 `pending` 状态只能在受理执行时确认——桥接保留 `new_due >= clock.now` 动态校验（`reschedule_past_due`），目标不存在抛 `reschedule_missing_delivery`，目标已投递/非待投递抛 `reschedule_not_pending`。运行时失败会把明确 `SchedulingInputError` 直接抛给调用方、不吞错、不改写投递记录、不把该项标进 `consumed_input_ids`（绝不伪造改期成功）；该项留在注册表内供调用方诊断，排查后应通过显式分叉/恢复或在新分支上驱动，而非无视错误硬重跑。
+- **外部输入声明与幂等**：`enqueue`（登记外部输入）只接受 `ExternalInput`，分三类：`time_signal`（公开报时，经真实 PR04 消息通道送达接收者形成可见时间观察）、`message`（外部消息，携带结构化 `claims` 与 `update_mode` 信念更新方式）、`reschedule`（改期未投递项）。相同 `input_id` 同内容重复登记幂等返回 `False`，同 `input_id` 异内容拒绝；同一投递同一声明生效时刻 `(target, at)` 的冲突改期（`new_due` 不同）一律拒绝（`reschedule_conflict`）——核对范围覆盖**全部已登记指令（含已消费执行且仍有效的同刻改期）**，绝不只查未消费指令，因此冲突结论不受计算预算、指令是否恰好已被消费的暂停位置影响；早于当前时钟或指向已封闭批次时点的追写拒绝。运行中不接收任意回调。**改期静态铁律**：`reschedule` 在 `ExternalInput` 构造时即统一要求 `new_due >= at`（`new_due` 早于声明时间 `at` 一律抛 `SchedulingInputError`，错误标签 `reschedule_new_due_before_at`）；构造器、`from_dict` 字典、`start` 的 `schedule`、`enqueue` 批量与恢复包输入反序列化全部汇流经此入口，混合有效/无效批量在 `enqueue` 内整批原子拒绝、有效项也不入队。**改期运行期诊断**：`new_due >= at` 只保证声明时刻自洽，目标投递的存在性与 `pending` 状态只能在受理执行时确认——桥接保留 `new_due >= clock.now` 动态校验（`reschedule_past_due`），目标不存在抛 `reschedule_missing_delivery`，目标已投递/非待投递抛 `reschedule_not_pending`。运行时失败会把明确 `SchedulingInputError` 直接抛给调用方、不吞错、不改写投递记录、不把该项标进 `consumed_input_ids`（绝不伪造改期成功）；该项留在注册表内供调用方诊断，排查后应通过显式分叉/恢复或在新分支上驱动，而非无视错误硬重跑。
 - **以真实投递和个人观察为唤醒依据**：以 PR04 `deliveries(status="pending")`（待投递项列表）为投递权威；每次 `deliver_due` 后检查是否仍有 `deliver_at <= now` 的残留 `pending` 项。唤醒只来自已声明渠道：初次接管（每个启用决策者至多一次初审）、实际投递或事件同步产生的本人观察差分（用公开 `SubjectView.observations` 观察列表差分检测，含交接引发的非行动者观察）、外部输入真正形成的可见变化、公开报时经信息通道形成的观察。推进世界时钟本身不会把人物的 `perceived_time`（主体感知时刻）改成新时钟值；本版不生成无声明依据的内部提醒，也不做无新材料的纯进度自激入队。
 - **公开报时发件来源与通道标识**：`time_signal` 的发件人严格按「单条显式 `sender` → 配置 `signal_sender` → 兼容默认来源」顺序确定，全部用 `is not None` 判断，不用真假回退绕过空字符串校验（空串在输入与配置构造时即拒绝）。兼容默认来源按主体 ID 排序稳定选取首个非接收者主体，不受 `profiles` 注册顺序影响。所有 `time_signal` 信封和接收人观察的可见来源标签 `visible_origin` / `origin_label` 统一标为「公开报时」；输入审计另记录 `signal_sender_source`（`explicit_input` / `config_signal_sender` / `default_fallback`）和 `sender_note`（明确发件字段只是报时通道路由标识，不是该角色主动发言）。
 - **外部输入消息 ID 唯一与防冒认**：外部消息与报时消息使用由 `input_id` 确定性派生的消息 ID。正式发送前若发现 `cognition.messages()` 中**已存在同 `message_id` 信封**，因本运行器对该输入尚无成功写入凭据，一律直接抛 `SchedulingStateError`（`external_message_id_collision`）——不复用、不按部分字段猜相同、不覆写外部信封；输入不标 `consumed`、时钟不动、后续人物回合不启动。已正常消费过的输入再次用同内容幂等登记时返回 `False` 且绝不重新发信。
@@ -107,11 +107,11 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 
 ### 现有测试与分级实测
 
-- 独立套件 `simulation/tests/run_scheduling_tests.py`：字面量 `CHECKS` 共 **51 项全部通过**：`Q01–Q09`（模型/纯队列/分级原生守卫 9 项）、`S01–S28`（对应任务书验收表 S01–S28 逐项各 1 个独立可单跑用例 28 项）、`C01–C04`（四个小规模成本实验 4 项）、`R01–R07`（首轮架构审计 R1–R5 独立回归 7 项）、`R08–R10`（第二轮复审 R6–R7 独立回归 3 项）。调度器 AST 精确预期识别 **51** 个唯一用例；文件内只有一处 `print(f"PASS {name}")`。
+- 独立套件 `simulation/tests/run_scheduling_tests.py`：字面量 `CHECKS` 共 **52 项全部通过**：`Q01–Q09`（模型/纯队列/分级原生守卫 9 项）、`S01–S28`（对应任务书验收表 S01–S28 逐项各 1 个独立可单跑用例 28 项）、`C01–C04`（四个小规模成本实验 4 项）、`R01–R07`（首轮架构审计 R1–R5 独立回归 7 项）、`R08–R10`（第二轮复审 R6–R7 独立回归 3 项）、`R11`（同刻冲突改期预算不变性回归 1 项）。调度器 AST 精确预期识别 **52** 个唯一用例；文件内只有一处 `print(f"PASS {name}")`。
 - `tools/check.py case scheduling S01`、`module scheduling`、`fast`、`full` 均已接入，CI 原四个检查名（`canonlint (3.12)`、`canonlint (3.14)`、`classlint (3.12)`、`classlint (3.14)`）不变。`fast` 为 10 套仿真，`full` 为 20 套脚本（canonlint job 19 个 + classlint job 1 个）；O33、P33 的数量断言已更新为 10/20 并保留全部成员核验。
-- 分级实测（最终 `.py` 代码提交 `1da2823911aa789ecbe26983a4e06b384a673330` 上的工作区实测，其后仅 README 文档提交）：
-  - `python3 -B tools/check.py fast`：10 套仿真共 **684 PASS / 0 FAIL**（原 9 套 633 + 调度 51），H71 原规模 `full-100x100`，无替代项、无跳过项。
-  - `python3 -B tools/check.py module scheduling`：6 套（调度 51 + 规划 42 + 动力 102 + 认知 83 + 执行 71 + 历史 119）共 **468 PASS / 0 FAIL**，H71 原规模。
+- 分级实测（最终 `.py` 代码提交 `ecd2d83fc247d55874561931b71dbb5ad7a58334` 上的工作区实测，其后仅 README 文档提交）：
+  - `python3 -B tools/check.py fast`：10 套仿真共 **685 PASS / 0 FAIL**（原 9 套 633 + 调度 52），H71 原规模 `full-100x100`，无替代项、无跳过项。
+  - `python3 -B tools/check.py module scheduling`：6 套（调度 52 + 规划 42 + 动力 102 + 认知 83 + 执行 71 + 历史 119）共 **469 PASS / 0 FAIL**，H71 原规模。
   - 双版本完整 L3（20 套）与 GitHub CI 实测结果记录于本分支 PR 正文（含最终提交 SHA 与 run 链接）。
 
 ### S01–S28 实际结果对照摘要
@@ -184,17 +184,18 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 
 结论：同一环境下四种模式的业务轨迹规范化摘要、`review`/`preview`/`commit`/批投递/推进时钟总数全部相同（分段只把同样的工作单位切到多次调用里执行，不引起额外业务重审）。分段模式之间的差别只在调度入口调用次数与墙钟开销，业务结果一致。
 
-### 生产源码定向变异（第二轮指定 3/3 + 首轮审计 6/6 + 原任务书 12/12，合计 21/21）
+### 生产源码定向变异（冲突不变性 1/1 + 第二轮指定 3/3 + 首轮审计 6/6 + 原任务书 12/12，合计 22/22）
 
-- 测量基准提交：`1da2823911aa789ecbe26983a4e06b384a673330`（干净工作区提交后运行；其后仅 README 文档提交，`git diff bcc6098cfd7e HEAD -- '*.py'` 为空）。
+- 测量基准提交：`ecd2d83fc247d55874561931b71dbb5ad7a58334`（干净工作区提交后运行；其后仅 README 文档提交，`git diff ecd2d83fc247 HEAD -- '*.py'` 为空）。
 - 方法与隔离：脚本 `.review-scratch/pr10_source_mutations.py` 在 `/tmp` 下复制干净工作副本，仅替换 `simulation/scheduling/*.py` 中唯一锚点（`count == 1`），`compile()` 通过后在临时副本中用 `SCHEDULING_CASE_ID` 精确跑单个目标用例（清除筛选、CI 与 `PYTHONOPTIMIZE` 环境变量，子进程 `python -B` 且 `PYTHONDONTWRITEBYTECODE=1`）。
 - 命中硬条件：同一干净临时副本上目标用例基线 `rc == 0`；变异副本 `rc == 1` 且输出匹配 `^FAIL [^:\n]+: 字段 [^\n]*<指定标签>`（只匹配 `AssertionError` 的 `字段` 消息行；`NameError`/`TypeError`/导入失败/语法错误/其他字段失败均判 MISS，脚本结束删除整个临时目录）。
 - 过程中真实修正记录：首次跑 M02 变异体自身漏写 `after_pend` 报 `NameError` 判 MISS、M11 锚点缩进不匹配判 MISS、随后 M05 改法在 T1 提前触顶未走到目标断言；均先修变异体或调整断言顺序使指定语义先行断言，未放宽任何断言条件，最终在上述干净提交上 12/12 全部命中。
 
-**表 A：第二轮复审指定守卫变异（3/3，全部在干净提交 `1da2823911aa` 上测得）**
+**表 A：同刻冲突预算不变性守卫与第二轮复审指定守卫变异（4/4，全部在干净提交 `ecd2d83fc247` 上测得）**
 
 | 编号 | 注入的生产错误 | 位置 | 用例 | 命中标签 | 基线→变异 rc |
 |---|---|---|---|---|---|
+| RM-C1 | 冲突核对退化为只查未消费改期，漏掉已执行仍生效的同刻改期 | `runner.py:218` | R11 | `reschedule_conflict` | 0→1 |
 | RM-B1 | 撤掉公共入口共用引用检查中的换代检查 | `runner.py:277` | R08 | `r06_stale_runtime_rejected` | 0→1 |
 | RM-B2 | 撤掉首次投递发起前对未消费接入输入的重读 | `runner.py:441` | R09 | `r07_pre_delivery_reread` | 0→1 |
 | RM-B3 | 撤掉首次投递后/待对账对当前时刻输入的禁写 | `runner.py:230` | R09 | `r07_post_delivery_rejected` | 0→1 |
@@ -257,4 +258,12 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 | R6 跨代旧驱动可 `enqueue` | 第二轮探针 `FAIL R6-freeze`、`FAIL R6-archive`（旧驱动 resume 后首次 `enqueue` 返回 True 改变日程摘要，合法 P 随后被 `schedule_prefix_diverged` 拒绝） | R6 提交后 `R6-freeze`/`R6-archive` 即转 PASS；最终第二轮探针 **`PASS 8 FAIL 0 ERROR`（rc=0）**，第一轮探针保持 **`PASS 9 FAIL 0 ERROR`（rc=0）** | R08（freeze/archive × 五种公共写入口各自独立新世界首次调用，外加待核对跨代不豁免；拒绝前后日程/审计/世界/计划/绑定不变；恢复后新驱动登记 T5 只消费一次灯到丙）+ 保留 R01 同代改期拒旧包对照；变异 RM-B1 |
 | R7 暂停期追加同刻输入顺序矛盾 | 第二轮探针 `FAIL R7-pre`（投递后 `reschedule_not_pending` 灯到甲）、`FAIL R7-post`（`R7_accepted_after_delivery`） | 第二轮探针 **`PASS 8 FAIL 0 ERROR`**，同时旧探针 9/9 保持 | R09（四点表正反对照与业务轨迹、`learned_time=4`、交接次数、消费顺序一致比对）、R10（投递受阻追加与同号幂等、待对账禁写、同刻二轮、重复零预算、同刻多输入中途插入顺序与不重跑）；变异 RM-B2（撤投递前重读）、RM-B3（撤投递后禁写） |
 
-R1–R5 原守卫全部保留：本轮三个代码变异批次在代码提交 `1da2823911aa789ecbe26983a4e06b384a673330` 上分别实测 **3/3、6/6、12/12** 全部命中（合计 **21/21**）；后续仅 README 文档提交，所有 `.py` 与测试代码不变。
+原守卫全部保留并在代码提交 `ecd2d83fc247d55874561931b71dbb5ad7a58334` 上实测复核：同刻冲突守卫 1/1、第二轮守卫 3/3、首轮守卫 6/6、原任务书变异 12/12（合计 **22/22**）；后续仅 README 文档提交，所有 `.py` 与测试代码不变。
+
+---
+
+## 附录：同刻冲突改期预算不变性修复（审查反馈版本 `d6258e0`）
+
+反馈实测：请求原定 T2 送达，指令一要求延迟到 T4，指令二要求仍在 T2 送达（同 `target` 同 `at=2`，`new_due` 4 vs 2）。原版冲突检查只读取 `unconsumed`（尚未消费）指令：计算预算 1 时指令一尚未消费、被 `reschedule_conflict` 拒绝（最终乙）；计算预算 2 时指令一已消费、进入 `unconsumed` 之外，指令二被错误接受并把投递改回 T2（最终丙）。
+
+本模块原样复现结果与反馈表中的现象一致。根因修复（代码提交 `ecd2d83`）：`enqueue` 调用 `_check_conflicting_reschedules` 的既有输入参数由 `unconsumed` 改为全部已登记输入 `self._inputs.values()`——`self._inputs` 不随消费删除条目，且只有成功执行的输入才会写入 `_consumed_inputs`，因此已执行且仍生效的改期始终留在核对范围内。修复后预算 1 与预算 2 均在第二条 `enqueue` 时以同一标签 `reschedule_conflict` 拒绝（含混合批次原子拒绝、摘要与注册表不变），续跑后最终保管人均为乙、交接为空、请求实际在 T4 送达（`learned_time=4`）、消费顺序完全一致；同时保留同值改期不误判冲突与不同 `at` 时点连续改期合法两条正对照。回归用例 `R11`；定向变异 `RM-C1`（退回只查未消费指令）精确命中 `reschedule_conflict`，连同其余三组复核合计 **22/22**（代码基准 `ecd2d83fc247d55874561931b71dbb5ad7a58334`，其后仅 README 提交，`.py` 零差异）。
