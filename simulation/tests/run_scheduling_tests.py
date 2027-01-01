@@ -2207,6 +2207,94 @@ def check_r07_other_single_field_and_identical_unowned_collision():
         _r05_run_collision_variant(name, base_inp, mid, patch, 3, 3)
 
 
+
+# ---- 第二轮复审修复回归（R08 对应 R6，R09/R10 对应 R7） -----------------------------------------
+
+def check_r08_cross_generation_blocks_every_entry_before_write_and_restore():
+    doc = _load_pr10_json()
+    env = dict(doc["defaults"])
+
+    def make_stale_runner(tag):
+        m, b, rcfg, sched = sfx.build_lamp_setup(env, history_id=f"hist-r08-{tag}")
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+        r.run_until(1, budget=200)
+        cp = r.save_runner_checkpoint()
+        return m, b, r, cp
+
+    t5_inp = ExternalInput.time_signal("late-t5", 5, ("a",))
+    t5_inp_b = ExternalInput.time_signal("late-t5-b", 5, ("a",))
+
+    # 各入口在完全独立的新世界上，resume 后第一次操作就是它，绝不先用另一入口触发失效
+    for op_kind in ("freeze", "archive"):
+        for entry in ("enqueue_single", "enqueue_batch", "run_until", "step", "save_checkpoint"):
+            m, b, r, cp = make_stale_runner(f"{op_kind}-{entry}")
+            h = str(b.history_id)
+            getattr(m, op_kind)(h, reason="r08")
+            m.resume(h, reason="r08")
+            assert b.lifecycle == "active" and r._bound_runtime_id != str(b.runtime.runtime_id)
+
+            snap = (
+                r.schedule_state_digest(), len(r.audit_log()), b.runtime.clock().now,
+                list(b.runtime.execution_records()), len(b.cognition.messages()),
+                r.session.plan_book.digest(), set(r._inputs), tuple(r.consumed_input_ids),
+                r._bound_runtime_id,
+            )
+
+            def call_entry():
+                if entry == "enqueue_single":
+                    return r.enqueue(t5_inp)
+                if entry == "enqueue_batch":
+                    return r.enqueue([t5_inp, t5_inp_b])
+                if entry == "run_until":
+                    return r.run_until(5, budget=50)
+                if entry == "step":
+                    return r.step()
+                return r.save_runner_checkpoint()
+
+            e = _expect_exc(SchedulingStateError, call_entry, f"r06_stale_runtime_rejected_{op_kind}_{entry}")
+            assert "runner_stale_runtime" in str(e), \
+                f"字段 r06_stale_runtime_rejected 跨代旧驱动拒绝须带 runtime 绑定标签：{e}"
+            after = (
+                r.schedule_state_digest(), len(r.audit_log()), b.runtime.clock().now,
+                list(b.runtime.execution_records()), len(b.cognition.messages()),
+                r.session.plan_book.digest(), set(r._inputs), tuple(r.consumed_input_ids),
+                r._bound_runtime_id,
+            )
+            assert after == snap, \
+                f"字段 r06_stale_runtime_rejected {op_kind}/{entry} 拒绝前后日程摘要/审计/世界/计划/绑定引用须全部不变"
+
+    # 待核对状态下跨代身份同样不豁免（同代执行前缀变化可由对账处理，跨代 runtime 绝不可豁免）
+    for op_kind in ("freeze", "archive"):
+        m, b, r, cp = make_stale_runner(f"pending-{op_kind}")
+        # 直接置会话级对账状态标记验证 _run 内对账分支同样先过跨代身份门（不经任何写入副作用）
+        r._in_reconcile = True
+        getattr(m, op_kind)(str(b.history_id), reason="r08-p")
+        m.resume(str(b.history_id), reason="r08-p")
+        snap_d = r.schedule_state_digest()
+        _expect_exc(SchedulingStateError, lambda: r.run_until(5, budget=10), "r06_stale_runtime_rejected_pending_reconcile")
+        assert r.schedule_state_digest() == snap_d and r._bound_runtime_id != str(b.runtime.runtime_id), \
+            "字段 r06_stale_runtime_rejected 待核对状态也不得跨代重绑 runtime"
+
+    # 正对照与干净恢复：上述未成功写入后 restore_runner 合法，旧驱动仍拒写，新驱动可登记 T5 且只消费一次并交到丙
+    for op_kind in ("freeze", "archive"):
+        m, b, r, cp = make_stale_runner(f"clean-{op_kind}")
+        h = str(b.history_id)
+        getattr(m, op_kind)(h, reason="r08-c")
+        m.resume(h, reason="r08-c")
+        try:
+            r.enqueue(t5_inp)
+        except SchedulingStateError:
+            pass
+        rr = restore_runner(m, b, cp)
+        assert rr.enqueue(ExternalInput.time_signal("valid-t5", 5, ("a",))) is True
+        rr.run_until(5, budget=500)
+        assert "valid-t5" in rr.consumed_input_ids and rr.consumed_input_ids.count("valid-t5") == 1 and \
+            "late-t5" not in rr.consumed_input_ids
+        assert sfx.business_actual(b, rr.session)["final_custodian"] == "C", \
+            f"字段 r06_restore_clean_after_reject 拒绝旧驱动后合法恢复须正常交到丙：{sfx.business_actual(b, rr.session)}"
+        _expect_exc(SchedulingStateError, lambda: r.enqueue(t5_inp), "r06_old_driver_still_dead_after_restore")
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -2256,6 +2344,7 @@ CHECKS = [
     ('R05 收件人同号信封独立负例与已消费防重发', check_r05_receiver_collision_negative_and_no_resend),
     ('R06 送达时间同号信封独立负例', check_r06_delivery_collision_negative),
     ('R07 同发送时刻单字段变体与无写入凭据拒绝', check_r07_other_single_field_and_identical_unowned_collision),
+    ('R08 跨代旧驱动全入口拒写且合法恢复不受污染', check_r08_cross_generation_blocks_every_entry_before_write_and_restore),
 ]
 
 

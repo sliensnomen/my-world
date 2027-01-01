@@ -239,10 +239,14 @@ class WorldRunner:
         h = _runner_holder(self._manager).get(str(self._branch.history_id))
         if h is None or h["runner"] is not self or self._superseded:
             raise SchedulingStateError("字段 runner_holder_mismatch 当前 runner 不是管理器该分支登记的驱动")
+        # 跨运行代次身份在所有公共可写入口无条件核对（优先于待核对豁免；绝不自动重新绑定新 runtime）
+        self._bridge.assert_runtime_matches(self._bound_runtime_id)
         if self._diverged:
             raise SchedulingStateError("字段 runner_external_divergence 已检测到外部旁路偏离，旧游标被阻止继续执行")
 
     def _check_external_binding(self) -> None:
+        # 待核对只豁免同代执行前缀/时钟检查，不豁免跨运行代次身份校验
+        self._bridge.assert_runtime_matches(self._bound_runtime_id)
         if self._in_reconcile or self._bridge.has_pending_reconciliation():
             return
         cur_rt = self._bridge.runtime_id()
