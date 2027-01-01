@@ -69,7 +69,7 @@ WEB_DIR = HERE / "web"
 ROUTES = ["/", "/api/health", "/api/world", "/api/timeline", "/api/entry/<id>",
           "/api/raw/<path>", "/api/git/status", "/api/git/log",
           "/api/git/diff", "/api/git/branches", "/api/author/cards",
-          "/api/author/cards/<id>", "/api/author/audit", "/web/..."]
+          "/api/author/cards/<id>", "/api/author/audit", "/api/author/suggest", "/web/..."]
 _MAX_BODY = 1 << 20  # 写请求体上限：一张卡的 frontmatter 再大也用不到 1 MiB
 
 _CTYPES = {
@@ -355,6 +355,8 @@ class Handler(BaseHTTPRequestHandler):
             action = "author_create"
         elif path.startswith("/api/author/cards/"):
             action = "author_update"
+        elif path == "/api/author/suggest":
+            action = "suggest"
         action = action or "unknown"
         if not getattr(self.server, "wgp_writable", False):
             return self._readonly()
@@ -383,8 +385,13 @@ class Handler(BaseHTTPRequestHandler):
             self._req_id = path[len("/api/entry/"):] or None
         if path.startswith("/api/author/cards/"):
             self._req_id = path[len("/api/author/cards/"):] or None
+        if path == "/api/author/suggest":
+            self._req_id = data.get("request_id") if isinstance(data.get("request_id"), str) else None
         if path.startswith("/api/git/"):
             return self._post_git(path, data, action)
+        # 网络建议调用绝不进入世界写锁 / world_transaction：只在外层鉴权后只读核验并外发。
+        if path == "/api/author/suggest":
+            return self._post_author_suggest(data)
         if self._is_unified():
             disabled = self._export().get("rules_disabled") or []
             if disabled and not getattr(self.server, "wgp_accept_disabled_rules", False):
@@ -662,6 +669,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._finish(action, 404, {
             "error": f"没有这个路由: {path}", "routes": ROUTES})
 
+    def _post_author_suggest(self, data: dict):
+        from unified.suggest import handle_author_suggest
+        if not self._is_unified():
+            return self._finish("suggest", 409, {
+                "ok": False, "code": "unified_required", "unified": False,
+                "error": "人物建议接口仅用于统一世界作者工作区",
+                "legacy_edit_endpoint": "/api/entry/<id>"})
+        try:
+            status, obj = handle_author_suggest(
+                self.server.wgp_root, data, self.server.wgp_suggest_cfg,
+                self.server.wgp_suggest_lock, self.server.wgp_suggest_registry)
+        except Exception:
+            return self._finish("suggest", 500, {
+                "ok": False, "code": "suggest_internal_error",
+                "error": "建议处理内部错误（未写入世界或卡片）"})
+        return self._finish("suggest", status, obj)
+
     def _unified_create(self, event: bool, data: dict, action: str):
         from unified.write import create_entry
 
@@ -864,10 +888,24 @@ code{{background:#f2f2f2;padding:.1em .3em;border-radius:3px}}td{{padding:.2rem 
         return self._send(200, html, "text/html; charset=utf-8")
 
 
+def _suggest_cfg_from_env() -> dict:
+    """只有显式设置 WGP_SUGGEST_ENABLE=1 才开启；凭据只从环境变量进内存。"""
+    if os.environ.get("WGP_SUGGEST_ENABLE") != "1":
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "endpoint": os.environ.get("WGP_SUGGEST_ENDPOINT") or "",
+        "model": os.environ.get("WGP_SUGGEST_MODEL") or "",
+        "api_key": os.environ.get("WGP_SUGGEST_API_KEY") or "",
+        "timeout": float(os.environ.get("WGP_SUGGEST_TIMEOUT") or "30"),
+    }
+
+
 def make_server(root: Path, host: str, port: int, packs=(), extra_known=frozenset(),
                 quiet: bool = False, writable: bool = False,
                 token: str | None = None, write_log: Path | None = None,
-                accept_disabled_rules: bool = False) -> ThreadingHTTPServer:
+                accept_disabled_rules: bool = False,
+                suggest_config: dict | None = None) -> ThreadingHTTPServer:
     """起一个 server（不阻塞）。端口给 0 = 让系统随便挑一个空端口。
 
     packs 为空时按默认选择（core-ca）加载——直接调工厂函数的调用方（测试、嵌入）
@@ -889,6 +927,12 @@ def make_server(root: Path, host: str, port: int, packs=(), extra_known=frozense
     httpd.wgp_log_lock = threading.Lock()      # type: ignore[attr-defined]
     httpd.wgp_token = token                    # type: ignore[attr-defined]
     httpd.wgp_write_log = Path(write_log) if write_log else None  # type: ignore[attr-defined]
+    # P1 建议入口默认关闭；会话临时凭据仅保存在本进程内存，退出即失，绝不写盘或进导出。
+    if suggest_config is None:
+        suggest_config = _suggest_cfg_from_env()
+    httpd.wgp_suggest_cfg = dict(suggest_config or {})  # type: ignore[attr-defined]
+    httpd.wgp_suggest_lock = threading.Lock()  # type: ignore[attr-defined]
+    httpd.wgp_suggest_registry = {}  # type: ignore[attr-defined]
     httpd.daemon_threads = True
     return httpd
 
