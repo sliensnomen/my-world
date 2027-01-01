@@ -40,10 +40,12 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 - **独占接管与启动校验**：`WorldRunner.start`（启动调度器）为单分支建立并独占一个 PR09 `PlanSession`（规划会话）；未锚定、非活动/只读、同一分支重复接管、继承规划前缀但无配套包均在启动时拒绝（复用 PR09 保护）。
 - **推进视界与有限预算**：`run_until(until, budget=...)` 包含截止时刻 `until`；`step()`（推进一步）等价于给 1 个工作单位且不额外改变游标。每次调用必须有显式非负整数预算；倒退时刻、非有限数（NaN/inf）、布尔值预算/时刻一律拒绝且拒绝前后状态完全不变。`budget=0` 返回 `budget_exhausted`（预算耗尽），不推进时钟、不改队列/轮转游标/账本/审计前缀，且报告里仍如实标出是否已有待核对锁。
 - **五种工作单位计费**：一次推进时钟、执行一条已到期外部输入（含改期与报时）、调用一次批投递 `deliver_due`、完成一名单人回合（紧邻执行 `review` → `preview_step` → 最多一次 `commit_step`，绝不跨人缓存预览票）、执行一次 `session.reconcile` 各计 1 单位。队列整理与纯状态选取不计单位，另计 `queue_checks`（队列整理检查量）。
+- **旧驱动跨代身份保护**：所有公共可写入口（`enqueue`、`run_until`、`step`、`save_runner_checkpoint`）共用引用检查，无条件经 `bridge.assert_runtime_matches` 比对当前 `runtime_id` 与驱动绑定的 `_bound_runtime_id`；待核对状态也不豁免跨代检查（同代执行前缀变化仍留给 `reconcile`）。`freeze`/`archive` 再 `manager.resume` 后分支虽恢复活跃，但运行实例已换代，旧驱动在任何业务写入、登记、消费或对账前抛 `SchedulingStateError`（`runner_stale_runtime`），且不自动重新绑定新 `runtime`、不改变日程摘要与审计。`restore_runner` 读取旧驱动的业务日程摘要仍为纯只读，跨代恢复照常核验后接管。
 - **外部输入声明与幂等**：`enqueue`（登记外部输入）只接受 `ExternalInput`，分三类：`time_signal`（公开报时，经真实 PR04 消息通道送达接收者形成可见时间观察）、`message`（外部消息，携带结构化 `claims` 与 `update_mode` 信念更新方式）、`reschedule`（改期未投递项）。相同 `input_id` 同内容重复登记幂等返回 `False`，同 `input_id` 异内容拒绝；同一投递同刻冲突改期拒绝；早于当前时钟或指向已封闭批次时点的追写拒绝。运行中不接收任意回调。**改期静态铁律**：`reschedule` 在 `ExternalInput` 构造时即统一要求 `new_due >= at`（`new_due` 早于声明时间 `at` 一律抛 `SchedulingInputError`，错误标签 `reschedule_new_due_before_at`）；构造器、`from_dict` 字典、`start` 的 `schedule`、`enqueue` 批量与恢复包输入反序列化全部汇流经此入口，混合有效/无效批量在 `enqueue` 内整批原子拒绝、有效项也不入队。**改期运行期诊断**：`new_due >= at` 只保证声明时刻自洽，目标投递的存在性与 `pending` 状态只能在受理执行时确认——桥接保留 `new_due >= clock.now` 动态校验（`reschedule_past_due`），目标不存在抛 `reschedule_missing_delivery`，目标已投递/非待投递抛 `reschedule_not_pending`。运行时失败会把明确 `SchedulingInputError` 直接抛给调用方、不吞错、不改写投递记录、不把该项标进 `consumed_input_ids`（绝不伪造改期成功）；该项留在注册表内供调用方诊断，排查后应通过显式分叉/恢复或在新分支上驱动，而非无视错误硬重跑。
 - **以真实投递和个人观察为唤醒依据**：以 PR04 `deliveries(status="pending")`（待投递项列表）为投递权威；每次 `deliver_due` 后检查是否仍有 `deliver_at <= now` 的残留 `pending` 项。唤醒只来自已声明渠道：初次接管（每个启用决策者至多一次初审）、实际投递或事件同步产生的本人观察差分（用公开 `SubjectView.observations` 观察列表差分检测，含交接引发的非行动者观察）、外部输入真正形成的可见变化、公开报时经信息通道形成的观察。推进世界时钟本身不会把人物的 `perceived_time`（主体感知时刻）改成新时钟值；本版不生成无声明依据的内部提醒，也不做无新材料的纯进度自激入队。
 - **公开报时发件来源与通道标识**：`time_signal` 的发件人严格按「单条显式 `sender` → 配置 `signal_sender` → 兼容默认来源」顺序确定，全部用 `is not None` 判断，不用真假回退绕过空字符串校验（空串在输入与配置构造时即拒绝）。兼容默认来源按主体 ID 排序稳定选取首个非接收者主体，不受 `profiles` 注册顺序影响。所有 `time_signal` 信封和接收人观察的可见来源标签 `visible_origin` / `origin_label` 统一标为「公开报时」；输入审计另记录 `signal_sender_source`（`explicit_input` / `config_signal_sender` / `default_fallback`）和 `sender_note`（明确发件字段只是报时通道路由标识，不是该角色主动发言）。
 - **外部输入消息 ID 唯一与防冒认**：外部消息与报时消息使用由 `input_id` 确定性派生的消息 ID。正式发送前若发现 `cognition.messages()` 中**已存在同 `message_id` 信封**，因本运行器对该输入尚无成功写入凭据，一律直接抛 `SchedulingStateError`（`external_message_id_collision`）——不复用、不按部分字段猜相同、不覆写外部信封；输入不标 `consumed`、时钟不动、后续人物回合不启动。已正常消费过的输入再次用同内容幂等登记时返回 `False` 且绝不重新发信。
+- **同刻追加输入的投递前后边界（R7）**：运行器按开放时点维护「已执行最后一个输入排序键 `_intake_last_key`」和「本时点首次投递是否已发起 `_delivery_started_for_time`」（只有预算充足、即将真正调用 `deliver_due` 时才置标记；预算不足不置位，随批次封闭或新时点开启重置）。① 首次投递发起前允许追加本刻输入——即便阶段已显示 `delivery`，只要投递未发起，继续前也要重读未消费输入并回到 `intake` 按原 `agenda` 顺序接入、按单位计费，绝不重跑已消费输入；若新输入排序键早于本时点已执行的最后接入键，在 `enqueue` 时拒绝。② 首次投递开始后（含部分投递失败 `delivery_blocked`、同刻后续轮次）或待对账阶段，禁止向当前时刻追加外部输入，统一抛 `SchedulingInputError`（`enqueue_after_delivery`）。③ 未来时点输入（声明时间晚于当前时钟）在上述暂停下仍可正常登记。④ 所有非幂等新项先整批验证再登记：任何一条被拒则整批不写入（混合的未来项也不写入），时钟、计划、席位与阶段不变；已登记的同 ID 同内容请求按幂等契约直接返回 `False`，不重复发送也不触发当前刻冲突。⑤ 外部 `enqueue` 规则不影响 PR09 在回合内新发信件由下一轮③投递的既有语义。
 - **同刻确定串行与席位轮转**：同刻按阶段顺序执行「接入（先改期，再消息，再报时；每类按显式 `source_seq` 排序）→ 批投递 → 唤醒合并 → 席位回合」。同一主体本轮多条理由合并成一次审议，`refs` 保留全部去重后的具体观察标识。`participants_in_seat_order`（席位顺序参与者选取）只从显式 `seats` 顺序出发、跳过未就绪的空闲席，不用字典序、集合哈希或插入顺序决定先手。每轮有实际参与者的回合完整结束，下一轮起点移到该轮首位实际参与者的下一席。回合内新发的信件等到下一轮③投递（同钟点后续投递批次，不插在当轮其他席位中间）。
 - **两类异常分开处理**：① 投递批内一封内部失败、一封成功时 PR04 不向调用方抛错，本模块通过批后残留 `pending` 检查返回 `delivery_blocked`（投递受阻），停在原时钟、不推进时间、不提前审议半批；外部故障清除后再次调用运行接口即显式恢复，只重试仍到期的 `pending` 项并合并唤醒。② PR09 提交抛 `PendingReconciliationError` 时返回 `reconciliation_required`（须对账），封锁后续新写与切计划，只允许调用原 `session.reconcile`；已发生相符只补同步与一次内部回执，未发生仍有效按原 ID 受控重试，`invalidated`（失效释放）只释放锁并按现有可见依据安排重审，真冲突继续保留锁。对账后补采新观察；其他意外异常保留原类型并通过 `add_note` 附调度上下文上抛，不改写成世界内失败。
 - **稳定边界配套保存与恢复**：`save_runner_checkpoint()` 只在稳定边界（同刻工作清空、无未消费唤醒、无到期未处理投递、无待核对锁、非半轮暂停）可用，内部绑定 PR09 原 `save_plan_checkpoint` 原包与本模块配置摘要、席位游标、消费记录、可见观察游标、封闭时点、审计前缀与调度版本。`restore_runner(manager, branch, bundle)` 在**任何业务写入之前**先完成内层/外层摘要、配套关系、检查点世界时刻与分支时点、已消费输入唯一性与日志一致性、观察游标前缀、席位合法性、业务日程前缀一致性、管理器登记及同运行代次重复接管校验，再调 PR09 `restore_plan_session` 装新会话代次。**业务日程前缀保护**：运行器提供 `schedule_state_digest()`（业务日程快照内容摘要），快照覆盖注册输入全集、已消费顺序日志、阶段、`batch_time`/`last_closed_time`、轮次与 `same_time_rounds`、当前轮参与者与位置、席位游标、投递进度标记、未消费唤醒理由及观察游标（不含计时、查询指标或审计日志序号）；新增输入会改变摘要，同内容幂等重复登记和查询不改变。目标分支当前仍有未取代驱动时，其当前业务日程摘要必须与包一致——在保存后又登记了改期或向前推进过的原分支拒绝用旧包直接接管（错误标签 `schedule_prefix_diverged`，原会话代次、输入与执行账本不变、原驱动仍可继续）；该检查只看目标分支自己的当前驱动，**不会拿父支后来登记的日程去禁止从旧包精确分叉出的新子支**（需追溯改写请显式分叉）。**同代重复接管守卫**：仅当分支当前登记驱动绑定在分支现行 `runtime_id` 上且已由同一包恢复时，才拒绝再次装入同包（`runner_duplicate_restore`）；冻结/归档再 `resume` 已替换运行实例，旧驱动绑定的是失效旧 `runtime`，跨代再次装入同包照常核验前缀与 PR09 证据后放行，并只在成功后使旧驱动失效。跨支恢复配 PR05 精确 `manager.fork(..., at_checkpoint_id=bundle.world_checkpoint_id)` 使用。恢复后旧 runner 引用立即失效，冻结/归档期间旧驱动拒写，`manager.resume` 换回新运行实例后旧驱动仍拒写，须由配套包恢复接管。
@@ -105,11 +107,11 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 
 ### 现有测试与分级实测
 
-- 独立套件 `simulation/tests/run_scheduling_tests.py`：字面量 `CHECKS` 共 **48 项全部通过**：`Q01–Q09`（模型/纯队列/分级原生守卫 9 项）、`S01–S28`（对应任务书验收表 S01–S28 逐项各 1 个独立可单跑用例 28 项）、`C01–C04`（四个小规模成本实验 4 项）、`R01–R07`（首轮架构审计 R1–R5 独立回归 7 项，其中 R5 收件人与送达时间拆为 R05/R06 独立负例加 R07 其他字段变体）。调度器 AST 精确预期识别 **48** 个唯一用例；文件内只有一处 `print(f"PASS {name}")`。
+- 独立套件 `simulation/tests/run_scheduling_tests.py`：字面量 `CHECKS` 共 **51 项全部通过**：`Q01–Q09`（模型/纯队列/分级原生守卫 9 项）、`S01–S28`（对应任务书验收表 S01–S28 逐项各 1 个独立可单跑用例 28 项）、`C01–C04`（四个小规模成本实验 4 项）、`R01–R07`（首轮架构审计 R1–R5 独立回归 7 项）、`R08–R10`（第二轮复审 R6–R7 独立回归 3 项）。调度器 AST 精确预期识别 **51** 个唯一用例；文件内只有一处 `print(f"PASS {name}")`。
 - `tools/check.py case scheduling S01`、`module scheduling`、`fast`、`full` 均已接入，CI 原四个检查名（`canonlint (3.12)`、`canonlint (3.14)`、`classlint (3.12)`、`classlint (3.14)`）不变。`fast` 为 10 套仿真，`full` 为 20 套脚本（canonlint job 19 个 + classlint job 1 个）；O33、P33 的数量断言已更新为 10/20 并保留全部成员核验。
-- 分级实测（最终 `.py` 代码提交 `bcc6098cfd7e` 上的工作区实测，其后仅 README 文档提交）：
-  - `python3 -B tools/check.py fast`：10 套仿真共 **681 PASS / 0 FAIL**（原 9 套 633 + 调度 48），H71 原规模 `full-100x100`，无替代项、无跳过项。
-  - `python3 -B tools/check.py module scheduling`：6 套（调度 48 + 规划 42 + 动力 102 + 认知 83 + 执行 71 + 历史 119）共 **465 PASS / 0 FAIL**，H71 原规模。
+- 分级实测（最终 `.py` 代码提交 `1da2823911aa789ecbe26983a4e06b384a673330` 上的工作区实测，其后仅 README 文档提交）：
+  - `python3 -B tools/check.py fast`：10 套仿真共 **684 PASS / 0 FAIL**（原 9 套 633 + 调度 51），H71 原规模 `full-100x100`，无替代项、无跳过项。
+  - `python3 -B tools/check.py module scheduling`：6 套（调度 51 + 规划 42 + 动力 102 + 认知 83 + 执行 71 + 历史 119）共 **468 PASS / 0 FAIL**，H71 原规模。
   - 双版本完整 L3（20 套）与 GitHub CI 实测结果记录于本分支 PR 正文（含最终提交 SHA 与 run 链接）。
 
 ### S01–S28 实际结果对照摘要
@@ -182,33 +184,24 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 
 结论：同一环境下四种模式的业务轨迹规范化摘要、`review`/`preview`/`commit`/批投递/推进时钟总数全部相同（分段只把同样的工作单位切到多次调用里执行，不引起额外业务重审）。分段模式之间的差别只在调度入口调用次数与墙钟开销，业务结果一致。
 
-### 生产源码定向变异（原 12 项复核 12/12 + 首轮审计新守卫 6/6，合计 18/18）
+### 生产源码定向变异（第二轮指定 3/3 + 首轮审计 6/6 + 原任务书 12/12，合计 21/21）
 
-- 测量基准提交：`bcc6098cfd7e8526149222c526507e4f770bf02d`（干净工作区提交后运行；其后仅 README 文档提交，`git diff bcc6098cfd7e HEAD -- '*.py'` 为空）。
+- 测量基准提交：`1da2823911aa789ecbe26983a4e06b384a673330`（干净工作区提交后运行；其后仅 README 文档提交，`git diff bcc6098cfd7e HEAD -- '*.py'` 为空）。
 - 方法与隔离：脚本 `.review-scratch/pr10_source_mutations.py` 在 `/tmp` 下复制干净工作副本，仅替换 `simulation/scheduling/*.py` 中唯一锚点（`count == 1`），`compile()` 通过后在临时副本中用 `SCHEDULING_CASE_ID` 精确跑单个目标用例（清除筛选、CI 与 `PYTHONOPTIMIZE` 环境变量，子进程 `python -B` 且 `PYTHONDONTWRITEBYTECODE=1`）。
 - 命中硬条件：同一干净临时副本上目标用例基线 `rc == 0`；变异副本 `rc == 1` 且输出匹配 `^FAIL [^:\n]+: 字段 [^\n]*<指定标签>`（只匹配 `AssertionError` 的 `字段` 消息行；`NameError`/`TypeError`/导入失败/语法错误/其他字段失败均判 MISS，脚本结束删除整个临时目录）。
 - 过程中真实修正记录：首次跑 M02 变异体自身漏写 `after_pend` 报 `NameError` 判 MISS、M11 锚点缩进不匹配判 MISS、随后 M05 改法在 T1 提前触顶未走到目标断言；均先修变异体或调整断言顺序使指定语义先行断言，未放宽任何断言条件，最终在上述干净提交上 12/12 全部命中。
 
-**表 A：任务书原 12 项源码变异在新代码上的复核（12/12）**
+**表 A：第二轮复审指定守卫变异（3/3，全部在干净提交 `1da2823911aa` 上测得）**
 
 | 编号 | 注入的生产错误 | 位置 | 用例 | 命中标签 | 基线→变异 rc |
 |---|---|---|---|---|---|
-| M01 | 越过最早送达时点（取最晚未来时点替代最早到期时点） | `agenda.py:36` | S10 | `learned_time` | 0→1 |
-| M02 | 半批先审议（适配层只投递首条且瞒报残留到期项） | `bridge.py:106` | S11 | `first_review_visible_set` | 0→1 |
-| M03 | 后台时钟替代人物时间（每次推进时钟偷偷给主体塞可见观察） | `bridge.py:98` | S13 | `action_before_visible_time` | 0→1 |
-| M04 | 隐藏后台结果触发额外思考（Rejected 结果直接生成新唤醒理由） | `runner.py:516` | S14 | `wake_basis` | 0→1 |
-| M05 | 同人重复入队（同一轮参与者列表把同一主体重复排入两次） | `runner.py:420` | S11 | `review_count` | 0→1 |
-| M06 | 忽略轮转游标（每轮固定从席位 0 开始） | `agenda.py:79` | S16 | `first_actor_by_round` | 0→1 |
-| M07 | 零预算仍推进（把 budget=0 暗中改成 1 单位执行） | `runner.py:229` | S17 | `clock_delta` | 0→1 |
-| M08 | 暂停后重置席位（每次续跑都把轮转游标重置为 0） | `runner.py:273` | S18 | `ordered_turns` | 0→1 |
-| M09 | 未处理残留到期项（忽略投递后仍 pending 的到期项检查） | `runner.py:407` | S20 | `delivery_blocked` | 0→1 |
-| M10 | 对账重新发送（对账落定后额外盲目重发一条新消息） | `bridge.py:239` | S21 | `message_count` | 0→1 |
-| M11 | 恢复丢失已消费输入（恢复时不回填已消费输入记录） | `checkpoint.py:377` | S23 | `consumed_input_ids` | 0→1 |
-| M12 | 改期仍使用旧时间（忽略 new_due 按原 deliver_at 改期） | `bridge.py:138` | S04 | `actual_delivery_time` | 0→1 |
+| RM-B1 | 撤掉公共入口共用引用检查中的换代检查 | `runner.py:277` | R08 | `r06_stale_runtime_rejected` | 0→1 |
+| RM-B2 | 撤掉首次投递发起前对未消费接入输入的重读 | `runner.py:441` | R09 | `r07_pre_delivery_reread` | 0→1 |
+| RM-B3 | 撤掉首次投递后/待对账对当前时刻输入的禁写 | `runner.py:230` | R09 | `r07_post_delivery_rejected` | 0→1 |
 
-**表 B：首轮架构审计 R1–R5 核心守卫定向变异（6/6）**
+**表 B：首轮架构审计 R1–R5 守卫变异复核（6/6，同一提交）**
 
-| 编号 | 注入的新守卫错误 | 位置 | 用例 | 命中标签 | 基线→变异 rc |
+| 编号 | 注入的生产错误 | 位置 | 用例 | 命中标签 | 基线→变异 rc |
 |---|---|---|---|---|---|
 | RM-A1 | R1：恢复忽略目标分支业务日程前缀已变化，允许旧包覆盖已登记日程 | `checkpoint.py:333` | R01 | `schedule_prefix_stale_over_live_rejected` | 0→1 |
 | RM-A2 | R2：同包重复接管守卫不核对当前 runtime 身份，把换代恢复也误拦为同代重复 | `checkpoint.py:343` | R02 | `r02_cross_runtime_allowed` | 0→1 |
@@ -216,6 +209,23 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 | RM-A4 | R4：报时发件人忽略配置 signal_sender 直接回退默认来源 | `bridge.py:151` | R04 | `public_sender` | 0→1 |
 | RM-A5a | R5a：同号信封复用核对漏掉接收人收件集合（只核发件人/主张/正文/送达时间） | `bridge.py:182` | R05 | `external_message_id_collision` | 0→1 |
 | RM-A5b | R5b：同号信封复用核对漏掉送达时间 deliver_at（只核发件人/主张/正文/接收人） | `bridge.py:182` | R06 | `external_message_id_collision` | 0→1 |
+
+**表 C：任务书原 12 项源码变异复核（12/12，同一提交）**
+
+| 编号 | 注入的生产错误 | 位置 | 用例 | 命中标签 | 基线→变异 rc |
+|---|---|---|---|---|---|
+| M01 | 越过最早送达时点（取最晚未来时点替代最早到期时点） | `agenda.py:36` | S10 | `learned_time` | 0→1 |
+| M02 | 半批先审议（适配层只投递首条且瞒报残留到期项） | `bridge.py:106` | S11 | `first_review_visible_set` | 0→1 |
+| M03 | 后台时钟替代人物时间（每次推进时钟偷偷给主体塞可见观察） | `bridge.py:98` | S13 | `action_before_visible_time` | 0→1 |
+| M04 | 隐藏后台结果触发额外思考（Rejected 结果直接生成新唤醒理由） | `runner.py:563` | S14 | `wake_basis` | 0→1 |
+| M05 | 同人重复入队（同一轮参与者列表把同一主体重复排入两次） | `runner.py:467` | S11 | `review_count` | 0→1 |
+| M06 | 忽略轮转游标（每轮固定从席位 0 开始） | `agenda.py:79` | S16 | `first_actor_by_round` | 0→1 |
+| M07 | 零预算仍推进（把 budget=0 暗中改成 1 单位执行） | `runner.py:264` | S17 | `clock_delta` | 0→1 |
+| M08 | 暂停后重置席位（每次续跑都把轮转游标重置为 0） | `runner.py:312` | S18 | `ordered_turns` | 0→1 |
+| M09 | 未处理残留到期项（忽略投递后仍 pending 的到期项检查） | `runner.py:454` | S20 | `delivery_blocked` | 0→1 |
+| M10 | 对账重新发送（对账落定后额外盲目重发一条新消息） | `bridge.py:239` | S21 | `message_count` | 0→1 |
+| M11 | 恢复丢失已消费输入（恢复时不回填已消费输入记录） | `checkpoint.py:377` | S23 | `consumed_input_ids` | 0→1 |
+| M12 | 改期仍使用旧时间（忽略 new_due 按原 deliver_at 改期） | `bridge.py:138` | S04 | `actual_delivery_time` | 0→1 |
 
 ## 附录：首轮架构审计（审查版本 `98c83c7`）R1–R5 修复对照与探针证据
 
@@ -235,3 +245,16 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 - 仓库分级命令与 CI 约定：根目录 `CONTRIBUTING.md` 第 4、5 节；仓库级说明见根目录 `README.md`。
 - 历史架构依据：PR10 任务书（《CanonLint PR10｜有界自主运行与事件调度》）记录了当时的设计裁决与取舍原因，属于设计/任务文档；现行运行行为以本底账、`simulation/scheduling/` 代码和测试定义为准。
 - **教程缺口**：目前尚无单独的「一步步操作教程」专文；可执行的中文操作示例请直接运行第 2 节的 `examples/scheduling_demo.py`，或在 Python 中按该脚本顺序调用公开接口。
+
+---
+
+## 附录：第二轮复审（审查版本 `055fc8f`）R6–R7 修复对照
+
+两个探针均放在仓库外 `/tmp` 原样运行、未改一字：第一轮 `pr10_audit_98c83c7.py`（SHA-256 `b325f52d52f73623407713991741a46527c2dcc5e3c057307d6d40637053e7bb`），第二轮 `pr10_round2_055fc8f.py`（SHA-256 `7dc557b29df393c6aa6ca21b3e0e1cd62e3e223b731401a34d7c21b6f2a085a2`）。全程只改 `simulation/scheduling/`、`simulation/tests/run_scheduling_tests.py` 与本 README。
+
+| 项 | 修复前（`055fc8f`）实测 | 修复后最终 head 实测 | 独立测试与变异 |
+|---|---|---|---|
+| R6 跨代旧驱动可 `enqueue` | 第二轮探针 `FAIL R6-freeze`、`FAIL R6-archive`（旧驱动 resume 后首次 `enqueue` 返回 True 改变日程摘要，合法 P 随后被 `schedule_prefix_diverged` 拒绝） | R6 提交后 `R6-freeze`/`R6-archive` 即转 PASS；最终第二轮探针 **`PASS 8 FAIL 0 ERROR`（rc=0）**，第一轮探针保持 **`PASS 9 FAIL 0 ERROR`（rc=0）** | R08（freeze/archive × 五种公共写入口各自独立新世界首次调用，外加待核对跨代不豁免；拒绝前后日程/审计/世界/计划/绑定不变；恢复后新驱动登记 T5 只消费一次灯到丙）+ 保留 R01 同代改期拒旧包对照；变异 RM-B1 |
+| R7 暂停期追加同刻输入顺序矛盾 | 第二轮探针 `FAIL R7-pre`（投递后 `reschedule_not_pending` 灯到甲）、`FAIL R7-post`（`R7_accepted_after_delivery`） | 第二轮探针 **`PASS 8 FAIL 0 ERROR`**，同时旧探针 9/9 保持 | R09（四点表正反对照与业务轨迹、`learned_time=4`、交接次数、消费顺序一致比对）、R10（投递受阻追加与同号幂等、待对账禁写、同刻二轮、重复零预算、同刻多输入中途插入顺序与不重跑）；变异 RM-B2（撤投递前重读）、RM-B3（撤投递后禁写） |
+
+R1–R5 原守卫全部保留：本轮三个代码变异批次在代码提交 `1da2823911aa789ecbe26983a4e06b384a673330` 上分别实测 **3/3、6/6、12/12** 全部命中（合计 **21/21**）；后续仅 README 文档提交，所有 `.py` 与测试代码不变。
