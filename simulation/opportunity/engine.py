@@ -4,6 +4,7 @@ from __future__ import annotations
 from simulation.dependency import AnalysisContext, ValueState
 from simulation.dependency.context import _ContextWorld
 from simulation.execution.rules import RuleRegistry
+from simulation.execution.rule_identity import fn_obj as _fn_obj, same_rule_impl
 from simulation.runtime.serde import canonical_json
 
 from .errors import ActionBindingError, RuleConflictError, ScopeError, StaleOpportunityError
@@ -18,22 +19,9 @@ _ZERO_METRICS = {
 }
 
 
-def _fn_obj(func):
-    return getattr(func, "__func__", func)
-
-
 def _same_rule_impl(a, b) -> bool:
-    """判断两个规则对象是否为同一实现：同一类、同 ID/版本/事件类型且前置/输入/效果函数一致。
-
-    同一规则类的新实例 `type` 与函数对象相同，判为同一实现；不同类或覆盖方法的子类判为冲突实现。
-    """
-    return (a.rule_id == b.rule_id and a.version == b.version and a.event_type == b.event_type
-            and type(a) is type(b)
-            and _fn_obj(a.preconditions) is _fn_obj(b.preconditions)
-            and _fn_obj(a.check_inputs) is _fn_obj(b.check_inputs)
-            and _fn_obj(a.effects) is _fn_obj(b.effects)
-            and tuple(a.read_axes) == tuple(b.read_axes)
-            and tuple(a.write_axes) == tuple(b.write_axes))
+    """判断两个规则对象是否为同一实现（与 PR06 共用的公共判定）。"""
+    return same_rule_impl(a, b)
 
 
 def _rule_class_path(rule) -> str:
@@ -44,9 +32,10 @@ def _rule_class_path(rule) -> str:
 class OpportunityContext(AnalysisContext):
     """PR06 上下文的只读扩展：附带完整条件证据 JSON，并以正式注册规则实现为唯一权威实现。
 
-    PR06 基类 `_engine` 缓存只按 `(rule_id, version, event_type)` 键存放执行器。这里在 `_engine`、
-    `evaluate_event`/`evaluate_observation` 与 `_event_outcome` 入口统一走 `register_rule_implementation`
-    规范化为上下文唯一登记的规则对象，拒绝同身份不同实现的规则，防止缓存被调用顺序污染。
+    PR06 基类已按规则实现签名分桶缓存执行器；本类在此基础上更严格：要求同一上下文只认一个
+    正式登记的规则实现。`_engine`、`evaluate_event`/`evaluate_observation` 与 `_event_outcome`
+    统一走 `register_rule_implementation` 规范化为唯一登记的规则对象，同身份不同实现抛
+    `RuleConflictError`。
     """
 
     def __init__(self, *args, rules=(), **kwargs):
@@ -66,6 +55,13 @@ class OpportunityContext(AnalysisContext):
             return existing
         self._pr07_rule_impls[rid] = rule
         return rule
+
+    def _new_child_context(self, history_ref) -> "OpportunityContext":
+        return OpportunityContext(
+            history_ref, runtime=self._runtime, world_state=self._world_state,
+            rule_dependencies=self._rule_dependencies.values(),
+            visibility_dependencies=self._visibility_dependencies.values(),
+            origin_id=self._origin_id, rules=tuple(self._pr07_rule_impls.values()))
 
     def _engine(self, rule):
         canonical = self.register_rule_implementation(rule)

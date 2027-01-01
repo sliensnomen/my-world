@@ -1502,6 +1502,77 @@ def check_p17():
     assert b_ctx.resolve(exist_lamp).value_state == ValueState.BOTH, "字段 p17_both 存在 Both 被候选覆盖"
 
 
+def check_d27_rule_impl_engine_isolation_and_canonical_effects():
+    import sys as _sys
+    from dataclasses import replace as _replace
+    from types import SimpleNamespace
+
+    if str(ROOT / "simulation" / "tests") not in _sys.path:
+        _sys.path.insert(0, str(ROOT / "simulation" / "tests"))
+    import planning_fixture as _fx
+
+    class _StrictD27(CustodyTransferRule):
+        def preconditions(self, proposal, world):
+            return super().preconditions(proposal, world) + (
+                ConditionResult("strict_extra_guard", Status.FALSE, detail="严格额外护栏拒绝"),)
+
+    class _TagAD27(CustodyTransferRule):
+        def effects(self, proposal, world):
+            return (SimpleNamespace(axis="custodian", subject="lamp", value="tag-A"),)
+
+    class _TagBD27(CustodyTransferRule):
+        def effects(self, proposal, world):
+            return (SimpleNamespace(axis="custodian", subject="lamp", value="tag-B"),)
+
+    def _prop(eid):
+        return EventProposal(event_id=eid, event_type="custody_transfer", actor="b",
+                             participants=(("receiver", "a"),), objects=("lamp",),
+                             at=1, location="office", origin="test")
+
+    mgr, br, _ = _fx.make_lamp_world(history_id="d27-world")
+    rt = br.runtime
+    normal, strict = CustodyTransferRule(), _StrictD27()
+    dep_n = _replace(RuleDependency.from_event_rule(normal), complete=True)
+    dep_s = _replace(RuleDependency.from_event_rule(strict), complete=True)
+
+    def verdicts(ctx, r, dep):
+        q = ctx.evaluate_event(r, _prop("d27-ev"), dependency=dep)
+        return (q.value_state, [rec.outcome["verdict"] for rec in q.records])
+
+    # 独立正对照：干净上下文各自给出预期结论（与 A02 同场景）
+    fresh_n = verdicts(AnalysisContext("d27-f1", runtime=rt), normal, dep_n)
+    fresh_s = verdicts(AnalysisContext("d27-f2", runtime=rt), strict, dep_s)
+    assert fresh_n[1] == ["valid"] and fresh_s[1] == ["rejected"], (fresh_n, fresh_s)
+
+    # 反例 1：同一上下文混查两个同身份不同实现，结果必须与先后顺序无关
+    ctx1 = AnalysisContext("d27-a", runtime=rt)
+    n1 = verdicts(ctx1, normal, dep_n)
+    s1 = verdicts(ctx1, strict, dep_s)
+    n2 = verdicts(ctx1, normal, dep_n)
+    s2 = verdicts(ctx1, strict, dep_s)
+    assert s1 == fresh_s and n1 == fresh_n and n2 == fresh_n and s2 == fresh_s, \
+        f"字段 d27_order_invariant 查询顺序污染了规则结论：n1={n1} s1={s1} n2={n2} s2={s2}"
+
+    ctx2 = AnalysisContext("d27-b", runtime=rt)
+    s_first = verdicts(ctx2, strict, dep_s)
+    n_after = verdicts(ctx2, normal, dep_n)
+    assert s_first == fresh_s and n_after == fresh_n, (s_first, n_after)
+
+    # 反例 2：两个都 valid 但 effects 不同的实现交替查询，validate 与 effects 均对应各自实现
+    ta, tb = _TagAD27(), _TagBD27()
+    dep_t = _replace(RuleDependency.from_event_rule(ta), complete=True)
+    ctx3 = AnalysisContext("d27-eff", runtime=rt)
+    out_a1 = ctx3.evaluate_event(ta, _prop("d27-e1"), dependency=dep_t)
+    out_b = ctx3.evaluate_event(tb, _prop("d27-e2"), dependency=dep_t)
+    out_a2 = ctx3.evaluate_event(ta, _prop("d27-e3"), dependency=dep_t)
+    eff_a1 = tuple(tuple(e) for rec in out_a1.records for e in rec.outcome["effects"])
+    eff_b = tuple(tuple(e) for rec in out_b.records for e in rec.outcome["effects"])
+    eff_a2 = tuple(tuple(e) for rec in out_a2.records for e in rec.outcome["effects"])
+    assert out_a1.records and eff_a1 == (("custodian", "lamp", "tag-A"),), (out_a1.records, eff_a1)
+    assert eff_b == (("custodian", "lamp", "tag-B"),), f"字段 d27_effects_cross_impl B 错用了引擎/效果：{eff_b}"
+    assert eff_a2 == eff_a1 and eff_a1, (eff_a2, eff_a1)
+
+
 CHECKS = [
     ("D01 属性地址稳定与阶段来源区分", check_d01),
     ("D02 属性身份与变量值及历史身份区分", check_d02),
@@ -1551,6 +1622,7 @@ CHECKS = [
     ("P15 空值域联合展开与完整基线一致", check_p15),
     ("P16 非位置观察与 PR04 执行差分", check_p16),
     ("P17 存在性 True False Unknown 对称合并", check_p17),
+    ("D27 同身份不同实现规则缓存隔离与 validate/effects 同源一致", check_d27_rule_impl_engine_isolation_and_canonical_effects),
 ]
 
 
