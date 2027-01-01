@@ -248,20 +248,106 @@ def _decode_raw_text(old: bytes) -> tuple[str, str, str]:
     return text, bom, nl
 
 
+def _splice_top_level_fields(fm_text: str, updates: dict, nl: str) -> tuple[str | None, str | None]:
+    """只替换被改顶层键所占的物理行段，保留其他行、YAML 注释、BOM 与行尾风格。
+
+    用 yaml.compose 的行列位置计算目标键块范围，并排除目标块内的尾部注释行；
+    若遇到流式映射、同行多个顶层键或非字符串键等无法安全切分的形态，明确拒绝并返回原因。
+    """
+    raw_lines = fm_text.splitlines()
+    try:
+        root_node = yaml.compose(fm_text)
+    except yaml.YAMLError as exc:
+        return None, f"frontmatter YAML 无法安全解析：{exc}"
+    if root_node is None:
+        if not raw_lines or all(not ln.strip() for ln in raw_lines):
+            parts = []
+            for key, val in updates.items():
+                parts.extend(_field_dump_lines(key, val))
+            return nl.join(parts), None
+        return None, "frontmatter 结构非映射，无法安全局部修改并保留注释"
+    if not isinstance(root_node, yaml.MappingNode):
+        return None, "frontmatter 根节点不是映射，无法安全局部修改并保留注释"
+
+    items = []
+    seen = set()
+    for k_node, v_node in root_node.value:
+        if not isinstance(k_node.value, str):
+            return None, "frontmatter 含非字符串键，无法安全局部保留注释"
+        key = k_node.value
+        if key in seen:
+            return None, f"frontmatter 键 `{key}` 重复，拒绝改写"
+        seen.add(key)
+        items.append((key, k_node, v_node))
+
+    spans: dict[str, tuple[int, int]] = {}
+    for key, k_node, v_node in items:
+        if key not in updates:
+            continue
+        start_ln = k_node.start_mark.line
+        if k_node.start_mark.column != 0 or start_ln >= len(raw_lines):
+            return None, "frontmatter 键不在顶层行首（如流式映射），拒绝在不保注释的前提下改写元数据"
+        end_mark = v_node.end_mark
+        end_ln = end_mark.line if end_mark.column > 0 else end_mark.line - 1
+        while end_ln > start_ln and (
+                raw_lines[end_ln].strip() == "" or raw_lines[end_ln].lstrip().startswith("#")):
+            end_ln -= 1
+        if end_ln < start_ln or end_ln >= len(raw_lines):
+            return None, f"无法确定字段 `{key}` 的安全行范围，拒绝改写"
+        for other_key, other_k, _ in items:
+            if other_key != key and start_ln <= other_k.start_mark.line <= end_ln:
+                return None, f"字段 `{key}` 与其他顶层键 `{other_key}` 共用行段，拒绝局部改写以保留注释"
+        spans[key] = (start_ln, end_ln)
+
+    lines = list(raw_lines)
+    present = sorted((k for k in updates if k in spans), key=lambda k: spans[k][0], reverse=True)
+    for key in present:
+        start_ln, end_ln = spans[key]
+        lines[start_ln:end_ln + 1] = _field_dump_lines(key, updates[key])
+    for key in updates:
+        if key not in spans:
+            lines.extend(_field_dump_lines(key, updates[key]))
+    return nl.join(lines), None
+
+
+def _field_dump_lines(key: str, value) -> list[str]:
+    dumped = yaml.safe_dump(
+        {key: value}, allow_unicode=True, sort_keys=False,
+        default_flow_style=False, width=10 ** 9, line_break="\n",
+    ).rstrip("\n")
+    return dumped.split("\n")
+
+
 def _build_candidate_text(text: str, nl: str, rel: str, before, want_meta: dict,
-                          body_given: bool, new_body) -> tuple[str | None, str | None]:
-    """在原文件内存文本上一次拼出 frontmatter + 正文的完整候选并自检，不触碰磁盘。"""
+                          body_given: bool, new_body, meta_updates: dict | None = None) -> tuple[str | None, str | None]:
+    """一次拼出完整候选文件并自检：仅改正文时头部字节原样复用，改元数据只做目标键行段最小拼接。"""
     match = FRONTMATTER_RE.match(text)
     if match is None:
         return None, "该条目没有可解析的 frontmatter，请手动编辑"
-    new_fm = store_write._dump_meta(want_meta, nl).rstrip("\r\n")
-    head = text[:match.start(1)]
+    if meta_updates is None:
+        meta_updates = {k: v for k, v in want_meta.items()
+                        if k not in before.meta or before.meta[k] != v}
+        if set(before.meta) - set(want_meta):
+            return None, "不支持删除既有元数据键的局部改写，拒绝以免破坏注释"
+
+    body_text = None
     if body_given:
         body_text = (new_body or "").strip().replace("\r\n", "\n").replace("\n", nl)
-        mid = text[match.end(1):match.end()]
-        candidate = head + new_fm + mid + ((nl + body_text + nl) if body_text else nl)
+
+    if not meta_updates:
+        # 仅改正文：开场围栏到闭合围栏整段（含全部注释、行尾与键顺序）逐字节不动
+        candidate = text[:match.end()] + ((nl + body_text + nl) if body_text else nl)
     else:
-        candidate = head + new_fm + text[match.end(1):]
+        new_fm, fm_problem = _splice_top_level_fields(match.group(1), meta_updates, nl)
+        if fm_problem is not None:
+            return None, fm_problem
+        head = text[:match.start(1)]
+        if body_given:
+            mid = text[match.end(1):match.end()]
+            candidate = head + new_fm + mid + ((nl + body_text + nl) if body_text else nl)
+        else:
+            candidate = head + new_fm + text[match.end(1):]
+
     parsed = parse_text(candidate, rel)
     if parsed.parse_error or parsed.duplicate_keys or parsed.meta != want_meta:
         return None, "写入自检失败（改后的内容与预期不一致），拒绝写入磁盘"
@@ -275,24 +361,57 @@ def _build_candidate_text(text: str, nl: str, rel: str, before, want_meta: dict,
     return candidate, None
 
 
+def _external_bytes_check(path: Path, old: bytes, before_stat, before_resolve) -> bool:
+    """核对路径身份（解析路径、inode/设备）与原始字节是否仍为本事务读到的版本。"""
+    try:
+        if path.resolve() != before_resolve:
+            return False
+        st = path.stat()
+        if (st.st_dev, st.st_ino) != (before_stat.st_dev, before_stat.st_ino):
+            return False
+        return path.read_bytes() == old
+    except OSError:
+        return False
+
+
 def _write_and_audit_once(root: Path, entry, old: bytes, bom: str, candidate: str):
-    """单次原子替换 + 全库差集审计 + 原字节回滚；返回 WriteResult。"""
+    """单次原子替换 + 前后差集审计 + 原字节回滚；外部改动一律按冲突拒绝而不覆盖。"""
     written_bytes = (bom + candidate).encode("utf-8")
+    try:
+        before_stat = entry.path.stat()
+        before_resolve = entry.path.resolve()
+    except OSError as exc:
+        return WriteResult(2, entry.id, [], f"读取文件状态失败：{exc}")
+
     baseline = run_unified(root)
+    # 耗时基线审计结束后、最终替换前再核对文件身份与原始字节，防审计间隙外部改稿被压回
+    if not _external_bytes_check(entry.path, old, before_stat, before_resolve):
+        return WriteResult(1, entry.id, [],
+                           "write_conflict: 基线审计期间文件已被外部修改或替换，本次未覆盖外部新稿")
+
     if written_bytes == old:
         return WriteResult(0, entry.id, [])
     try:
         store_write._atomic_write(entry.path, bom + candidate)
     except OSError as exc:
-        if entry.path.read_bytes() != old:
-            store_write.restore_if_unchanged(entry.path, written_bytes, old)
+        restored = True
+        try:
+            if entry.path.read_bytes() != old:
+                restored = store_write.restore_if_unchanged(entry.path, written_bytes, old)
+        except OSError:
+            restored = False
+        if not restored:
+            return WriteResult(1, entry.id, [],
+                               "rollback_conflict: 写入失败后原字节未能恢复（文件已被第三方改动），未覆盖第三方内容")
         return WriteResult(2, entry.id, [], f"写入失败：{exc}")
 
     try:
         after = run_unified(root)
     except BaseException:
-        store_write.restore_if_unchanged(entry.path, written_bytes, old)
-        raise
+        if store_write.restore_if_unchanged(entry.path, written_bytes, old):
+            raise
+        return WriteResult(1, entry.id, [],
+                           "rollback_conflict: 写后审计异常且源卡已被第三方修改，回滚未覆盖第三方改动")
     new = _new_findings(baseline.findings, after.findings)
     if _errors(new):
         if not store_write.restore_if_unchanged(entry.path, written_bytes, old):
@@ -300,6 +419,13 @@ def _write_and_audit_once(root: Path, entry, old: bytes, bom: str, candidate: st
                 1, entry.id, new,
                 "rollback_conflict: 源卡已被第三方修改，未恢复")
         return WriteResult(1, entry.id, new)
+    try:
+        disk_now = entry.path.read_bytes()
+    except OSError:
+        disk_now = None
+    if disk_now != written_bytes:
+        return WriteResult(1, entry.id, new,
+                           "write_conflict: 写后审计后文件被外部改动，本次不作为已保存版本")
     return WriteResult(0, entry.id, new)
 
 
@@ -344,7 +470,8 @@ def update_entry(root: Path, entry_id: str, updates: dict,
         want = dict(before.meta)
         want.update(updates)
         candidate, problem = _build_candidate_text(
-            text, nl, entry.rel, before, want, body_given, new_body)
+            text, nl, entry.rel, before, want, body_given, new_body,
+            meta_updates=dict(updates))
         if problem is not None:
             return WriteResult(2, entry_id, [], problem)
         return _write_and_audit_once(root, entry, old, bom, candidate)
@@ -470,7 +597,14 @@ def author_create_card(root: Path, data: dict) -> AuthorWriteResult:
             if card is None:
                 return _author_error(500, "write_verify_failed",
                                      f"建卡后读回失败：{(err or (0, {}))[1].get('error')}")
+            want_claims = data["claims"] if "claims" in data else []
+            if card["title"] != title or card["body"] != body.strip() or card["claims"] != want_claims:
+                return _author_error(409, "write_conflict",
+                                     "建卡后文件被外部改动，读回内容不是本次候选，未当作本次成功")
             return AuthorWriteResult(201, "created", {"ok": True, **card})
+        if result.code == 1 and result.error and result.error.startswith("rollback_conflict"):
+            return _author_error(409, "rollback_conflict", result.error,
+                                 rolled_back=False, findings=_write_findings_payload(result.findings))
         if result.code == 1 and _errors(result.findings):
             return _author_error(
                 422, "audit_rejected", "审计不通过，已回滚新建卡片",
@@ -533,30 +667,44 @@ def author_update_card(root: Path, entry_id: str, data: dict) -> AuthorWriteResu
                 current=current)
 
         before = parse_text(text, entry.rel)
+        meta_updates: dict = {}
         want = dict(before.meta)
         if "title" in data:
+            meta_updates["title"] = data["title"]
             want["title"] = data["title"]
         if "claims" in data:
+            meta_updates["x-oc-claims"] = data["claims"]
             want["x-oc-claims"] = data["claims"]
         candidate, problem = _build_candidate_text(
-            text, nl, entry.rel, before, want, "body" in data, data.get("body"))
+            text, nl, entry.rel, before, want, "body" in data, data.get("body"),
+            meta_updates=meta_updates)
         if problem is not None:
-            return _author_error(422, "self_check_failed", problem)
+            code = "unsafe_frontmatter" if "保留注释" in problem or "行段" in problem or "顶层行首" in problem else "self_check_failed"
+            return _author_error(422 if code == "unsafe_frontmatter" else 500, code, problem)
 
+        expected_written = (bom + candidate).encode("utf-8")
         result = _write_and_audit_once(root, entry, old, bom, candidate)
         if result.code == 0:
             try:
                 final_bytes = entry.path.read_bytes()
             except OSError as exc:
                 return _author_error(500, "write_verify_failed", f"写后读回失败：{exc}")
+            if final_bytes != expected_written:
+                return _author_error(
+                    409, "write_conflict",
+                    "写后读回字节与本事务候选不符（存在外部写入），未当作本次保存成功且未覆盖外部内容")
             card = card_from_bytes(final_bytes, entry.rel)
             return AuthorWriteResult(200, "updated", {"ok": True, **card})
         if result.code == 1 and result.error and result.error.startswith("rollback_conflict"):
             return _author_error(409, "rollback_conflict", result.error,
                                  rolled_back=False, findings=_write_findings_payload(result.findings))
+        if result.code == 1 and result.error and result.error.startswith("write_conflict"):
+            return _author_error(409, "write_conflict", result.error, rolled_back=False)
         if result.code == 1 and _errors(result.findings):
             return _author_error(
                 422, "audit_rejected",
                 "审计不通过，已回滚本次修改（以下为本次写入触发、回滚后已从全库清除的问题）",
                 rolled_back=True, findings=_write_findings_payload(result.findings))
+        if result.code == 1:
+            return _author_error(409, "write_conflict", result.error or "写入冲突，未覆盖现有内容")
         return _author_error(500, "write_failed", result.error or "写入失败")

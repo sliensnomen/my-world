@@ -2155,6 +2155,396 @@ def check_oc12_other_theme_ids_order_and_relocate():
                     _, r3 = _http_json(base, "GET", "/api/author/audit")
                     assert r3["claim_conflicts"] == [], r3["claim_conflicts"]
 
+def _raw_get_codes(base, route):
+    host = urllib.parse.urlsplit(base)
+    import socket as _sock
+    with _sock.create_connection((host.hostname, host.port), timeout=10) as s:
+        s.sendall(f"GET {route} HTTP/1.0\r\nHost: {host.netloc}\r\nConnection: close\r\n\r\n".encode())
+        data = s.makefile("rb").read()
+    codes = [x.split()[1].decode() for x in data.split(b"HTTP/1.")[1:]]
+    body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
+    return codes, data, body
+
+
+def check_oc13_legacy_get_single_409_response():
+    import urllib.parse as _up  # noqa: F401  (本地命名核对)
+    with tempfile.TemporaryDirectory() as td:
+        legacy = Path(td) / "legacy"
+        (legacy / "entries/character").mkdir(parents=True)
+        (legacy / "entries/character/oc-1.md").write_text(
+            "---\nid: oc-1\ntitle: 旧卡\ntype: character\n---\n\n旧正文\n", encoding="utf-8")
+        with running_server(legacy, writable=True) as base:
+            for route in ("/api/author/cards/oc-1", "/api/author/audit"):
+                codes, raw, body = _raw_get_codes(base, route)
+                assert codes == ["409"], (route, codes, raw[:200])
+                parsed = json.loads(body.decode("utf-8"))
+                assert parsed.get("code") == "unified_required", parsed
+        # 正对照：统一世界正常返回单个 200 响应
+        uni = Path(td) / "uni"
+        _init_unified_direct(uni, "正常世界")
+        with running_server(uni, writable=True) as base:
+            _author_create(base, "oc-1", "character", "新卡", "正常正文。")
+            for route in ("/api/author/cards/oc-1", "/api/author/audit"):
+                codes, raw, _ = _raw_get_codes(base, route)
+                assert codes == ["200"], (route, codes)
+
+
+def check_oc14_preserve_yaml_comments_crlf_and_safe_refusal():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "注释保留")
+        with running_server(root, writable=True) as base:
+            c = _author_create(base, "oc-1", "character", "沈灯", "原正文第一行。")
+            path = root / c["path"]
+            text = path.read_bytes().decode("utf-8")
+            fm_body = (
+                "# 作者旁注：未公开的伏笔\r\n"
+                "x-remark: draft # 记得改结局\r\n"
+                "title: 沈灯\r\n"
+                "x-custom: keep-value # 扩展字段尾注\r\n"
+            )
+            crlf_bom = ("---\r\nid: oc-1\r\ntype: character\r\n" + fm_body + "---\r\n\r\n原正文第一行。\r\n").encode("utf-8")
+            crlf_bom = b"\xef\xbb\xbf" + crlf_bom
+            path.write_bytes(crlf_bom)
+            orig = path.read_bytes()
+
+            # 1. 仅改正文：BOM、整个 frontmatter 字节逐字节原样
+            cur = _author_get(base, "oc-1")
+            st1, r1 = _author_save(base, "oc-1", cur["revision"], body="只改了这一段正文。")
+            assert st1 == 200 and r1["body"] == "只改了这一段正文。"
+            after_body = path.read_bytes()
+            assert after_body.startswith(b"\xef\xbb\xbf"), "BOM 丢失"
+            assert after_body.split(b"---")[1] == orig.split(b"---")[1], "仅改正文却动了 frontmatter 字节"
+            assert after_body.count(b"#") == orig.count(b"#") >= 3
+
+            # 2. 仅改标题：保留无关注释、扩展字段值与内联注释、CRLF
+            st2, r2 = _author_save(base, "oc-1", r1["revision"], title="新标题")
+            assert st2 == 200 and r2["title"] == "新标题"
+            raw2 = path.read_bytes()
+            assert raw2.startswith(b"\xef\xbb\xbf")
+            assert b"# \xe4\xbd\x9c\xe8\x80\x85\xe6\x97\x81\xe6\xb3\xa8" in raw2  # 作者旁注
+            assert b"# \xe8\xae\xb0\xe5\xbe\x97\xe6\x94\xb9\xe7\xbb\x93\xe5\xb1\x80" in raw2  # 记得改结局
+            assert b"# \xe6\x89\xa9\xe5\xb1\x95\xe5\xad\x97\xe6\xae\xb5\xe5\xb0\xbe\xe6\xb3\xa8" in raw2
+            assert b"x-remark: draft #" in raw2 and b"x-custom: keep-value #" in raw2
+            assert b"\n" not in raw2.replace(b"\r\n", b""), "CRLF 被改成裸 LF"
+
+            # 3. 仅改标注：注释与 title 均不丢，行尾 CRLF
+            claim = [{"id": "m-keep", "subject_id": "oc-1", "slot": "location",
+                      "at": "当晚", "value": "城门", "quote": "只改了这一段正文。"}]
+            st3, r3 = _author_save(base, "oc-1", r2["revision"], claims=claim)
+            assert st3 == 200 and r3["claims"] == claim
+            raw3 = path.read_bytes()
+            assert raw3.count(b"#") == orig.count(b"#") >= 3, (raw3.count(b"#"), raw3)
+            assert b"title: \xe6\x96\xb0\xe6\xa0\x87\xe9\xa2\x98" in raw3
+            assert b"\n" not in raw3.replace(b"\r\n", b"")
+
+            # 4. 旧 update_entry 仅改正文同样保留作者旁注
+            raw_before_u = path.read_bytes()
+            from unified.write import update_entry
+            ures = update_entry(root, "oc-1", {"body": "旧接口再改正文"})
+            assert ures.code == 0
+            assert path.read_bytes().count(b"#") == raw_before_u.count(b"#") >= 3
+
+            # 5. 同行多顶层键流式 frontmatter：元数据改写不安全则拒绝并保留原稿；仅改正文仍成功
+            flow_orig = ("---\n{id: oc-flow, title: 流式, type: character}\n---\n\n原流式正文。\n").encode("utf-8")
+            (root / "entries/character/oc-flow.md").write_bytes(flow_orig)
+            before_flow = (root / "entries/character/oc-flow.md").read_bytes()
+            with running_server(root, writable=True) as base2:
+                fcard = _author_get(base2, "oc-flow")
+                st_bad, _ = _author_save(base2, "oc-flow", fcard["revision"], title="危险改写")
+                assert 400 <= st_bad < 500 and (root / "entries/character/oc-flow.md").read_bytes() == before_flow
+                st_body, r_body = _author_save(base2, "oc-flow", fcard["revision"], body="流式卡也能只改正文。")
+                assert st_body == 200 and r_body["body"] == "流式卡也能只改正文。"
+                assert (root / "entries/character/oc-flow.md").read_bytes().split(b"---")[1] == before_flow.split(b"---")[1]
+
+
+def check_oc15_external_writes_not_overwritten_and_rollback_honest():
+    from unittest.mock import patch
+    import unified.write as uwrite
+    from store import write as store_write
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "外部竞争")
+        with running_server(root, writable=True) as base:
+            c = _author_create(base, "oc-1", "character", "原题", "原始正文。")
+            path = root / c["path"]
+
+            # A. 基线审计期间外部编辑器写入新稿 → 409，外部新稿原样保留
+            old_bytes = path.read_bytes()
+            ext_bytes = old_bytes.replace("原始正文。".encode(), "外部编辑器的新稿。".encode())
+            real_run = uwrite.run_unified
+            fired = []
+            def baseline_hook(r, *a, **kw):
+                res = real_run(r, *a, **kw)
+                if not fired:
+                    fired.append(True)
+                    path.write_bytes(ext_bytes)
+                return res
+            with patch.object(uwrite, "run_unified", baseline_hook):
+                st_a, obj_a = _author_save(base, "oc-1", c["revision"], body="页面候选正文")
+            assert st_a == 409 and obj_a.get("ok") is False, (st_a, obj_a)
+            assert path.read_bytes() == ext_bytes, "外部编辑器新稿被覆盖"
+
+            # B. 写后审计期间外部再改文件且审计无新错 → 不得当本次成功，也不压回第三方字节
+            path.write_bytes(old_bytes)
+            cur = _author_get(base, "oc-1")
+            calls = {"n": 0}
+            def after_hook(r, *a, **kw):
+                res = real_run(r, *a, **kw)
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    with open(path, "ab") as fh:
+                        fh.write("\n外部再补充一句。\n".encode("utf-8"))
+                return res
+            with patch.object(uwrite, "run_unified", after_hook):
+                st_b, obj_b = _author_save(base, "oc-1", cur["revision"], body="页面的另一版正文")
+            assert st_b == 409 and obj_b.get("ok") is False, (st_b, obj_b)
+            assert "外部再补充一句。" in path.read_bytes().decode("utf-8")
+
+            # 正对照：无外部干扰正常保存 200 且读回新正文
+            ok_cur = _author_get(base, "oc-1")
+            st_ok, obj_ok = _author_save(base, "oc-1", ok_cur["revision"], body="正常保存成功。")
+            assert st_ok == 200 and obj_ok["body"] == "正常保存成功。"
+            assert _author_get(base, "oc-1")["body"] == "正常保存成功。"
+
+        # C. update rollback_conflict：restore_if_unchanged 返回 False 时绝不能报“已回滚”
+        real_restore = store_write.restore_if_unchanged
+        real_run2 = uwrite.run_unified
+        icalls = {"n": 0}
+        def inject_err(r, *a, **kw):
+            res = real_run2(r, *a, **kw)
+            icalls["n"] += 1
+            if icalls["n"] % 2 == 0:
+                res.findings.append(canonlint.Finding("CA401", "error", "entries/character/oc-1.md", "注入审计失败"))
+            return res
+        # 直接调用写函数验证回滚失败语义；另在 HTTP 层验证旧 /api/entry/<id> 的 rollback_conflict 状态码
+        with patch.object(uwrite, "run_unified", inject_err), \
+                patch.object(store_write, "restore_if_unchanged", return_value=False):
+            from unified.author import read_author_card as _rac
+            cur_card, _ = _rac(root, "oc-1")
+            res_upd = uwrite.author_update_card(root, "oc-1", {
+                "expected_revision": cur_card["revision"], "body": "不会回滚成功的内容"})
+            assert res_upd.status == 409 and res_upd.code == "rollback_conflict", (res_upd.status, res_upd.code)
+            assert res_upd.payload.get("rolled_back") is False
+            from unified.write import update_entry
+            old_u = update_entry(root, "oc-1", {"title": "旧口也不会回滚"})
+            assert old_u.code == 1 and old_u.error and old_u.error.startswith("rollback_conflict"), (old_u.code, old_u.error)
+        hcalls = {"n": 0}
+        def http_inject_err(r, *a, **kw):
+            res = real_run2(r, *a, **kw)
+            hcalls["n"] += 1
+            if hcalls["n"] % 2 == 0:
+                res.findings.append(canonlint.Finding("CA401", "error", "entries/character/oc-1.md", "注入失败"))
+            return res
+        with patch.object(uwrite, "run_unified", http_inject_err), \
+                patch.object(store_write, "restore_if_unchanged", return_value=False), \
+                running_server(root, writable=True) as base_http:
+            from unified.author import read_author_card as _rac2
+            # HTTP 请求在子线程，子线程 patch 模块全局 run_unified/restore 同样生效
+            hc = _author_get(base_http, "oc-1")
+            st_old_rb, obj_old_rb = _http_json(base_http, "POST", "/api/entry/oc-1",
+                                               {"updates": {"title": "旧 HTTP 回滚冲突"}})
+            assert st_old_rb == 409 and obj_old_rb.get("code") == "rollback_conflict", (st_old_rb, obj_old_rb)
+        # D. create 在审计失败但 unlink 失败时：报 409 rollback_conflict 而非 422 已回滚
+        def create_err_run(r, *a, **kw):
+            res = real_run2(r, *a, **kw)
+            if (root / "entries/character/new-rb.md").exists():
+                res.findings.append(canonlint.Finding("CA401", "error", "entries/character/new-rb.md", "新卡审计失败"))
+            return res
+        with patch.object(uwrite, "run_unified", create_err_run), \
+                patch.object(store_write, "unlink_if_unchanged", return_value=False):
+            res_cr = uwrite.author_create_card(root, {
+                "id": "new-rb", "type": "character", "title": "回滚失败新卡", "body": "正文内容"})
+            assert res_cr.status == 409 and res_cr.code == "rollback_conflict", (res_cr.status, res_cr.code)
+            assert res_cr.payload.get("rolled_back") is False
+
+
+def check_oc16_subject_must_be_character():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "主体类型")
+        with running_server(root, writable=True) as base:
+            bg = _author_create(base, "bg-1", "background", "背景卡", "夜里我在码头。")
+            oc = _author_create(base, "oc-1", "character", "人物卡", "当晚我在城门。")
+            c_bg = [{"id": "one", "subject_id": "bg-1", "slot": "location", "at": "当晚", "value": "城门", "quote": "当晚我在城门。"}]
+            c_bg2 = [{"id": "two", "subject_id": "bg-1", "slot": "location", "at": "当晚", "value": "码头", "quote": "夜里我在码头。"}]
+            st1, _ = _author_save(base, "oc-1", oc["revision"], claims=c_bg)
+            st2, _ = _author_save(base, "bg-1", bg["revision"], claims=c_bg2)
+            assert st1 == 200 and st2 == 200
+            _, rep = _http_json(base, "GET", "/api/author/audit")
+            assert rep["counts"]["claim_conflicts"] == 0 and rep["counts"]["claims_valid"] == 0, rep["counts"]
+            iss = [i for i in rep["claim_issues"] if i["claim_id"] in ("one", "two")]
+            assert len(iss) == 2 and all("subject" in i["reason"] for i in iss), rep["claim_issues"]
+            assert len(_author_get(base, "oc-1")["claims"]) == 1 and len(_author_get(base, "bg-1")["claims"]) == 1
+
+            # 手工在文件里写入指向背景的旧标注也保留且报问题
+            bg_now = _author_get(base, "bg-1")
+            _author_save(base, "bg-1", bg_now["revision"], claims=c_bg2)
+            ghost_claim = [{"id": "gh", "subject_id": "ghost-id", "slot": "location", "at": "当晚", "value": "码头", "quote": "夜里我在码头。"}]
+            oc_now = _author_get(base, "oc-1")
+            _author_save(base, "oc-1", oc_now["revision"], claims=ghost_claim)
+            _, rep_g = _http_json(base, "GET", "/api/author/audit")
+            assert rep_g["counts"]["claim_conflicts"] == 0
+            assert any(i["claim_id"] == "gh" for i in rep_g["claim_issues"])
+
+            # 正对照：有效人物主体仍可产生冲突
+            oc_c1 = [{"id": "ok1", "subject_id": "oc-1", "slot": "location", "at": "当晚", "value": "城门", "quote": "当晚我在城门。"}]
+            bg_c2 = [{"id": "ok2", "subject_id": "oc-1", "slot": "location", "at": "当晚", "value": "码头", "quote": "夜里我在码头。"}]
+            cur_oc = _author_get(base, "oc-1")
+            cur_bg = _author_get(base, "bg-1")
+            assert _author_save(base, "oc-1", cur_oc["revision"], claims=oc_c1)[0] == 200
+            assert _author_save(base, "bg-1", cur_bg["revision"], claims=bg_c2)[0] == 200
+            _, rep_ok = _http_json(base, "GET", "/api/author/audit")
+            assert rep_ok["counts"]["claim_conflicts"] == 1 and rep_ok["counts"]["claims_valid"] == 2, rep_ok["counts"]
+
+
+def check_oc17_rule_finding_field_location_accuracy():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "定位字段")
+        with running_server(root, writable=True) as base:
+            _author_create(base, "oc-1", "character", "状态测试", "正文。")
+            path = root / "entries/character/oc-1.md"
+            text = path.read_text(encoding="utf-8")
+            # 在 canon_refs 行前插入状态字段，确保 canon_refs 物理行号大于 status 以检验定位准确
+            raw_lines = path.read_text(encoding="utf-8").splitlines()
+            clean_lines = []
+            skipped = False
+            for ln in raw_lines:
+                if ln.startswith("canon_refs:") and not skipped:
+                    clean_lines.append("canon_refs: []")
+                    clean_lines.append("status: invalid-value")
+                    skipped = True
+                    continue
+                if ln.startswith("status:"):
+                    continue
+                clean_lines.append(ln)
+            path.write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
+            lines = path.read_text(encoding="utf-8").splitlines()
+            status_line_no = next(i + 1 for i, ln in enumerate(lines) if ln.startswith("status:"))
+
+            _, rep = _http_json(base, "GET", "/api/author/audit")
+            ca102 = [f for f in rep["rule_findings"] if f["rule"] == "CA102" and f["card_id"] == "oc-1"]
+            assert ca102, rep["rule_findings"]
+            for f in ca102:
+                assert f["field"] == "status" and f["field"] != "canon_refs", f
+                assert f["line"] == status_line_no and lines[f["line"] - 1].startswith("status:"), f
+
+            # 修好 status 并制造真实 CA401，核对 CA401 指向 canon_refs
+            txt2 = path.read_text(encoding="utf-8").replace("status: invalid-value", "status: draft").replace("canon_refs: []", 'canon_refs: ["missing-x"]')
+            path.write_text(txt2, encoding="utf-8")
+            lines2 = path.read_text(encoding="utf-8").splitlines()
+            canon_line2 = next(i + 1 for i, ln in enumerate(lines2) if ln.startswith("canon_refs:"))
+            _, rep2 = _http_json(base, "GET", "/api/author/audit")
+            ca401 = [f for f in rep2["rule_findings"] if f["rule"] == "CA401" and f["card_id"] == "oc-1"]
+            assert ca401 and all(f["field"] == "canon_refs" and f["line"] == canon_line2 for f in ca401), ca401
+
+            # 无确认字段映射的规则只定位卡片、行号留空（用未知顶层扩展外字段 CA106 或检查非映射项）
+            txt3 = path.read_text(encoding="utf-8").replace('canon_refs: ["missing-x"]', 'canon_refs: []\nunknown-custom-field: 1')
+            path.write_text(txt3, encoding="utf-8")
+            _, rep3 = _http_json(base, "GET", "/api/author/audit")
+            others = [f for f in rep3["rule_findings"] if f["card_id"] == "oc-1" and f["rule"] not in ("CA401", "CA402", "CA102")]
+            assert others and all(f["field"] is None and f["line"] is None and f["path"] for f in others), others
+
+
+def check_oc18_read_consistency_during_rollback_and_readonly():
+    from unittest.mock import patch
+    import unified.write as uwrite
+    from concurrent.futures import ThreadPoolExecutor
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "读写一致")
+        with running_server(root, writable=True) as base:
+            c = _author_create(base, "oc-1", "character", "沈灯", "当晚我在城门。")
+            path = root / c["path"]
+            old_bytes = path.read_bytes()
+            real_run = uwrite.run_unified
+            ready = threading.Event()
+            release = threading.Event()
+            after_calls = {"n": 0}
+
+            def gate_after(r, *a, **kw):
+                after_calls["n"] += 1
+                if after_calls["n"] == 2 and path.read_bytes() != old_bytes:
+                    ready.set()
+                    if not release.wait(8):
+                        raise RuntimeError("测试等待超时")
+                return real_run(r, *a, **kw)
+
+            with patch.object(uwrite, "run_unified", gate_after), ThreadPoolExecutor(3) as pool:
+                writer = pool.submit(_http_json, base, "POST", "/api/entry/oc-1",
+                                     {"updates": {"body": "审计必回滚的候选稿", "canon_refs": ["missing"]}})
+                try:
+                    assert ready.wait(5), "写线程未进入写后审计"
+                    reader = pool.submit(_http_json, base, "GET", "/api/author/cards/oc-1")
+                    audit_reader = pool.submit(_http_json, base, "GET", "/api/author/audit")
+                    early_bodies = []
+                    for fut in (reader, audit_reader):
+                        try:
+                            fut.result(timeout=0.4)
+                            early_bodies.append(fut.result(timeout=0.1))
+                        except TimeoutError:
+                            pass
+                    # 若提前返回，绝不允许包含未验收正文或该候选造成的未回滚结论
+                    for early in early_bodies:
+                        assert "审计必回滚的候选稿" not in json.dumps(early[1], ensure_ascii=False)
+                finally:
+                    release.set()
+                st_w, obj_w = writer.result(timeout=10)
+                rs_r, got_r = reader.result(timeout=10)
+                rs_a, got_a = audit_reader.result(timeout=10)
+            assert st_w == 422 and path.read_bytes() == old_bytes, (st_w, obj_w)
+            assert rs_r == 409 or (rs_r == 200 and got_r.get("body") == c["body"]), (rs_r, got_r.get("body"))
+            assert "审计必回滚的候选稿" not in json.dumps(got_a, ensure_ascii=False)
+
+            # 正对照：正常提交后读者立即可见
+            cur = _author_get(base, "oc-1")
+            st_ok, _ = _author_save(base, "oc-1", cur["revision"], body="已通过审计的新稿。")
+            assert st_ok == 200 and _author_get(base, "oc-1")["body"] == "已通过审计的新稿。"
+
+        # 只读模式下作者读与审计仍可正常工作，且不在世界目录新增文件
+        snap_files_before = sorted(_tree_snapshot(root))
+        with running_server(root, writable=False) as base_ro:
+            assert _author_get(base_ro, "oc-1")["body"] == "已通过审计的新稿。"
+            st_a, _ = _http_json(base_ro, "GET", "/api/author/audit")
+            assert st_a == 200
+            st_w, _ = _author_save(base_ro, "oc-1", "x", body="只读不许写")
+            assert st_w == 405
+        assert sorted(_tree_snapshot(root)) == snap_files_before, "只读路径在世界目录新增了文件"
+
+
+def check_oc19_blank_quotes_invalid_and_internal_space_preserved():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "空白引文")
+        with running_server(root, writable=True) as base:
+            # 正文只有一个空格（位于「夜里 我在码头」），空格本身恰好唯一命中一次
+            bg = _author_create(base, "bg-1", "background", "背景", "夜里 我在码头")
+            claim_blank = {"id": "sp", "subject_id": "oc-1", "slot": "location",
+                           "at": "当晚", "value": "码头", "quote": " "}
+            st, saved = _author_save(base, "bg-1", bg["revision"], claims=[claim_blank])
+            assert st == 200  # 保留无效标注供作者修复，但审计不得计为有效
+            _, rep = _http_json(base, "GET", "/api/author/audit")
+            assert rep["counts"]["claims_valid"] == 0 and rep["counts"]["claim_issues"] == 1, rep["counts"]
+            iss = rep["claim_issues"][0]
+            assert iss["claim_id"] == "sp" and ("quote" in iss["reason"] or "quote_blank" in iss.get("reasons", []))
+            assert _author_get(base, "bg-1")["claims"][0]["quote"] == " "
+
+            # 含内部空格的非空白引文按原文精确匹配仍有效
+            oc = _author_create(base, "oc-1", "character", "人物", "当晚我在城门。")
+            good1 = {"id": "g1", "subject_id": "oc-1", "slot": "location",
+                     "at": "当晚", "value": "码头", "quote": "夜里 我在码头"}
+            good2 = {"id": "g2", "subject_id": "oc-1", "slot": "location",
+                     "at": "当晚", "value": "城门", "quote": "当晚我在城门。"}
+            bg2 = _author_get(base, "bg-1")
+            oc2 = _author_get(base, "oc-1")
+            assert _author_save(base, "bg-1", bg2["revision"], claims=[good1])[0] == 200
+            assert _author_save(base, "oc-1", oc2["revision"], claims=[good2])[0] == 200
+            _, rep2 = _http_json(base, "GET", "/api/author/audit")
+            assert rep2["counts"]["claims_valid"] == 2 and rep2["counts"]["claim_conflicts"] == 1, rep2["counts"]
+
 CHECKS = (
     ("统一建卡正文落盘", check_unified_create_entry_body),
     ("统一更新正文落盘", check_unified_update_entry_body),
@@ -2199,6 +2589,13 @@ CHECKS = (
     ("OC10 B10 覆盖范围未检查项与 rules:off 禁写", check_oc10_audit_coverage_and_disabled_rules_gate),
     ("OC11 B11 离线无外发、示例隔离与路径越界拒绝", check_oc11_offline_isolated_no_path_input),
     ("OC12 B12 异题材全换 ID 换顺序冲突定位与修复", check_oc12_other_theme_ids_order_and_relocate),
+    ("OC13 R1 旧库作者 GET 只发单个 409 响应", check_oc13_legacy_get_single_409_response),
+    ("OC14 R2 改正文/标题/标注保留 YAML 注释 CRLF 与不安全拒绝", check_oc14_preserve_yaml_comments_crlf_and_safe_refusal),
+    ("OC15 R3 审计间隙外部改稿 409 与回滚冲突如实回包", check_oc15_external_writes_not_overwritten_and_rollback_honest),
+    ("OC16 R4 标注主体须为人物 character 卡", check_oc16_subject_must_be_character),
+    ("OC17 R5 规则定位按确认字段映射与卡片兜底", check_oc17_rule_finding_field_location_accuracy),
+    ("OC18 R6 写后审计回滚期间读者不读未提交稿且只读可用", check_oc18_read_consistency_during_rollback_and_readonly),
+    ("OC19 R8 纯空白引文无效且含内部空格引文正常", check_oc19_blank_quotes_invalid_and_internal_space_preserved),
 )
 
 
