@@ -2155,6 +2155,451 @@ def check_oc12_other_theme_ids_order_and_relocate():
                     _, r3 = _http_json(base, "GET", "/api/author/audit")
                     assert r3["claim_conflicts"] == [], r3["claim_conflicts"]
 
+def _chat_reply(content_obj):
+    text = content_obj if isinstance(content_obj, str) else json.dumps(content_obj, ensure_ascii=False)
+    return {"choices": [{"message": {"role": "assistant", "content": text}}]}
+
+
+def _one_model_cand(ev_quote="没有本人口令，我绝不转交。", seg_id="seg-1", action="暂扣取信人并核对口令"):
+    return {"candidates": [{
+        "action": action,
+        "evidence": [{"segment_id": seg_id, "quote": ev_quote}],
+        "cost": "可能错过末班船",
+        "open_conditions": ["来人的身份能否由在场第三人核实"],
+        "assumption": "假设取信人暂时拿不出本人口令",
+    }]}
+
+
+@contextlib.contextmanager
+def _fake_model_server(responder):
+    import http.server
+    records = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            rec = {"path": self.path, "headers": dict(self.headers), "raw": raw,
+                   "json": json.loads(raw.decode("utf-8"))}
+            records.append(rec)
+            status, payload = responder(rec["json"], len(records))
+            data = payload if isinstance(payload, (bytes, bytearray)) else json.dumps(
+                payload, ensure_ascii=False).encode("utf-8")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    endpoint = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+    try:
+        yield endpoint, records
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def _suggest_call(base, payload):
+    return _http_json(base, "POST", "/api/author/suggest", payload)
+
+
+def _suggest_payload(source_id, rev, quote, situation, req_id, consent=True):
+    return {
+        "subject_id": source_id,
+        "segments": [{"source_id": source_id, "source_revision": rev, "quote": quote}],
+        "situation": situation,
+        "consent": consent,
+        "request_id": req_id,
+    }
+
+
+def check_om01_minimal_payload_consent_and_default_off():
+    acc = _oc_acceptance()
+    canary = acc["fixtures"]["private_canary"]
+    quote = acc["fixtures"]["selected_quote"]
+    situation = "有人在关港前来取信，收件人不在。来人自称受托。"
+    cand_reply = _chat_reply(_one_model_cand(quote))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "模型隐私测试世界"
+        _init_unified_direct(root, "模型隐私测试世界")
+        with _fake_model_server(lambda b, i: (200, cand_reply)) as (ep, records):
+            cfg = {"enabled": True, "endpoint": ep, "model": "test-model",
+                   "api_key": "sk-OC-M01-KEY-123456", "timeout": 5}
+            with running_server(root, writable=True, suggest_config=cfg) as base:
+                for c in acc["fixtures"]["cards"]:
+                    _author_create(base, c["id"], c["type"], c["title"], c["body"])
+                oc1 = _author_get(base, "oc-1")
+                rev = oc1["revision"]
+                st1, r1 = _suggest_call(base, _suggest_payload("oc-1", rev, quote, situation, "m01-r1"))
+                assert st1 == 200 and r1["status"] == "ok" and r1["usable"] is True, (st1, r1)
+                assert r1["title"] == "人物可能会考虑" and r1["footer"] == "尚未发生"
+                assert len(r1["candidates"]) == 1
+                assert len(records) == 1
+                wire1 = records[0]["raw"].decode("utf-8")
+                for forbidden in (canary, "船底", "私记", "oc-1", "bg-1", "oc-2", "沈灯", "东巷",
+                                  str(root), "entries/", "audit", "claim", "mark-"):
+                    assert forbidden not in wire1, (forbidden, wire1[:400])
+                assert "tools" not in records[0]["json"], records[0]["json"].keys()
+                assert "seg-1" in wire1 and quote in wire1 and situation in wire1
+
+                # 改变暗记和未选背景/其他卡后，两次实际模型请求体逐字段相同
+                bg = _author_get(base, "bg-1")
+                st_bg, _ = _author_save(base, "bg-1", bg["revision"],
+                                        body=bg["body"].replace(canary, "K9-NEW-CANARY-8888") + "\n\n新增未授权暗段：绝不能外发。")
+                assert st_bg == 200
+                oc2 = _author_get(base, "oc-2")
+                _author_save(base, "oc-2", oc2["revision"], title="东巷另一个人", body="东巷的守夜人另有其人。")
+                _author_create(base, "bg-extra", "background", "未选背景", "完全未选的背景内容 K9-NEW-CANARY-8888")
+                st2, r2 = _suggest_call(base, _suggest_payload("oc-1", rev, quote, situation, "m01-r2"))
+                assert st2 == 200 and r2["status"] == "ok", (st2, r2)
+                assert len(records) == 2
+                wire2 = records[1]["raw"].decode("utf-8")
+                assert records[0]["json"] == records[1]["json"], "改暗记/未选背景后模型输入发生变化"
+                assert "K9-NEW-CANARY-8888" not in wire2 and "东巷" not in wire2 and "未选背景" not in wire2
+
+                # 取消（未同意）时外发请求数为 0
+                st_c, obj_c = _suggest_call(base, _suggest_payload(
+                    "oc-1", rev, quote, situation, "m01-cancel", consent=False))
+                assert st_c >= 400 and obj_c.get("code") == "consent_required", (st_c, obj_c)
+                assert len(records) == 2
+
+            # 默认未配置/未开启建议入口：一律关闭且 0 外发
+            with running_server(root, writable=True) as base_off:
+                cur = _author_get(base_off, "oc-1")
+                st_off, obj_off = _suggest_call(base_off, _suggest_payload(
+                    "oc-1", cur["revision"], quote, situation, "m01-off"))
+                assert st_off in (403, 503) and obj_off.get("code") == "suggest_disabled", (st_off, obj_off)
+                assert len(records) == 2
+
+
+def check_om02_invalid_suggestions_and_no_retry_or_write():
+    quote = "没有本人口令，我绝不转交。"
+    situation = "有人在关港前来取信，收件人不在。来人自称受托。"
+    holder = {"payload": _chat_reply(_one_model_cand(quote))}
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "建议校验")
+        with _fake_model_server(lambda b, i: (200, holder["payload"])) as (ep, records):
+            cfg = {"enabled": True, "endpoint": ep, "model": "test-model",
+                   "api_key": "sk-OC-M02-KEY-654321", "timeout": 5}
+            with running_server(root, writable=True, suggest_config=cfg) as base:
+                _author_create(base, "oc-1", "character", "沈灯",
+                               "钟响时，我还在城门。\n\n没有本人口令，我绝不转交。")
+                old_rev = _author_get(base, "oc-1")["revision"]
+                # 预发送来源版本过期：拒绝发送且上游请求数 0
+                st_u, _ = _author_save(base, "oc-1", old_rev, title="刚改过的人物")
+                assert st_u == 200
+                st_stale, obj_stale = _suggest_call(base, _suggest_payload(
+                    "oc-1", old_rev, quote, situation, "m02-stale"))
+                assert st_stale == 409 and obj_stale.get("code") == "source_revision_stale", (st_stale, obj_stale)
+                assert len(records) == 0, "过期版本不应发往模型"
+
+                rev_now = _author_get(base, "oc-1")["revision"]
+                st_badq, obj_badq = _suggest_call(base, _suggest_payload(
+                    "oc-1", rev_now, "这句根本不在卡片正文里", situation, "m02-badquote"))
+                assert st_badq == 400 and len(records) == 0, (st_badq, obj_badq, len(records))
+
+                before_tree = _tree_snapshot(root)
+                cases = []
+                # 1. 伪引文
+                bad1 = _one_model_cand("他高举灯笼向港主立誓。")
+                cases.append(("fabricated_quote", _chat_reply(bad1)))
+                # 2. 无效片段号
+                bad2 = _one_model_cand(quote, seg_id="seg-99")
+                cases.append(("unknown_segment", _chat_reply(bad2)))
+                # 3. 非结构化回包
+                cases.append(("non_json", _chat_reply("他可能只是犹豫一下吧，不太好说。")))
+                # 4. 超长输出（合法 JSON，字段超长）
+                long_cand = _one_model_cand(quote)
+                long_cand["candidates"][0]["action"] = "拖" * 5000
+                cases.append(("output_too_long", _chat_reply(long_cand)))
+                # 5. 候选超过 3 个
+                cases.append(("candidates_count", _chat_reply({"candidates": [
+                    _one_model_cand(quote)["candidates"][0] for _ in range(4)]})))
+
+                for idx, (reason, reply_obj) in enumerate(cases):
+                    holder["payload"] = reply_obj
+                    n0 = len(records)
+                    st, obj = _suggest_call(base, _suggest_payload(
+                        "oc-1", rev_now, quote, situation, f"m02-bad-{idx}"))
+                    assert st == 502 and obj.get("code") == "invalid_model_output", (reason, st, obj)
+                    assert obj.get("ok") is False and not obj.get("candidates"), (reason, obj)
+                    assert obj.get("reason") == reason, (reason, obj)
+                    assert isinstance(obj.get("error"), str) and obj["error"]
+                    assert len(records) - n0 == 1, (reason, "发生静默重试", len(records) - n0)
+
+                assert _tree_snapshot(root) == before_tree, "建议请求改写了世界文件/事件"
+
+
+def check_om03_stale_reply_and_inflight_double_click():
+    import time as _time
+    quote = "没有本人口令，我绝不转交。"
+    situation = "有人在关港前来取信。"
+    gate = threading.Event()
+    arrived = threading.Event()
+
+    def responder(body, n):
+        if n == 1:
+            arrived.set()
+            gate.wait(timeout=8)
+            return (200, _chat_reply(_one_model_cand(quote)))
+        return (200, _chat_reply(_one_model_cand(quote)))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "过期与双击")
+        with _fake_model_server(responder) as (ep, records):
+            cfg = {"enabled": True, "endpoint": ep, "model": "test-model",
+                   "api_key": "sk-OC-M03-KEY-112233", "timeout": 15}
+            with running_server(root, writable=True, suggest_config=cfg) as base:
+                c = _author_create(base, "oc-1", "character", "沈灯", quote + "\n\n第二句性格。")
+                payload = _suggest_payload("oc-1", c["revision"], quote, situation, "req-dbl-1")
+                out = {}
+                def run_a():
+                    out["a"] = _suggest_call(base, payload)
+                ta = threading.Thread(target=run_a)
+                ta.start()
+                assert arrived.wait(timeout=5), "首个模型请求未发出"
+                assert len(records) == 1
+
+                out_b = {}
+                def run_b():
+                    out_b["b"] = _suggest_call(base, payload)
+                tb = threading.Thread(target=run_b)
+                tb.start()
+                _time.sleep(0.15)
+
+                # 网络在途时修改人物卡：写锁未被网络占用，编辑立即成功
+                t0 = _time.monotonic()
+                cur = _author_get(base, "oc-1")
+                new_body = quote + "\n\n中途补充的新事实与性格。"
+                st_ed, _ = _author_save(base, "oc-1", cur["revision"], body=new_body)
+                edit_cost = _time.monotonic() - t0
+                assert st_ed == 200 and edit_cost < 2.5, (st_ed, edit_cost, "网络调用疑似占用了世界写锁")
+
+                gate.set()
+                ta.join(timeout=15)
+                tb.join(timeout=15)
+                assert "a" in out and "b" in out_b, "在途请求未结束"
+                assert len(records) == 1, f"双击同一在途请求产生了 {len(records)} 次模型调用"
+                for _, pair in (("a", out["a"]), ("b", out_b["b"])):
+                    st, obj = pair
+                    assert st == 200 and obj["status"] == "stale" and obj["stale"] is True, (st, obj)
+                    assert obj["usable"] is False and obj["candidates"] == []
+                assert _author_get(base, "oc-1")["body"] == new_body
+
+                # 不改卡的在途双击：也只算一次上游调用，双方都拿到同一份有效候选
+                payload2 = _suggest_payload("oc-1", _author_get(base, "oc-1")["revision"],
+                                            quote, situation, "req-dbl-2")
+                # 第二次请求已被 responder 的 n==2 分支直接快速返回，测顺序复用与并发同时到达由后端注册表保护
+                out2 = {}
+                def run_c():
+                    out2["c"] = _suggest_call(base, payload2)
+                def run_d():
+                    out2["d"] = _suggest_call(base, payload2)
+                tc1 = threading.Thread(target=run_c)
+                tc2 = threading.Thread(target=run_d)
+                tc1.start(); tc2.start()
+                tc1.join(timeout=15); tc2.join(timeout=15)
+                assert out2["c"][0] == 200 and out2["d"][0] == 200
+                assert out2["c"][1]["status"] == "ok" and out2["d"][1]["status"] == "ok"
+                assert out2["c"][1]["candidates"] == out2["d"][1]["candidates"]
+                assert len(records) == 2, ("在途/完成去重后模型调用数异常", len(records))
+
+                st_rep, obj_rep = _suggest_call(base, payload2)
+                assert st_rep == 200 and obj_rep.get("deduplicated") is True
+                assert len(records) == 2, "已完成请求号重放又打了一次模型"
+
+                changed = dict(payload2, situation="换了一个新处境")
+                st_reuse, obj_reuse = _suggest_call(base, changed)
+                assert st_reuse == 409 and obj_reuse.get("code") == "request_id_reused", (st_reuse, obj_reuse)
+                assert len(records) == 2
+
+
+def check_om04_offline_auth_timeout_quota_and_secret_hygiene():
+    import time as _time
+    KEY = "sk-OC-SENTINEL-KEY-7f9d2c4e8a"
+    quote = "没有本人口令，我绝不转交。"
+    situation = "有人在关港前来取信。"
+
+    def run_with_cfg(td_name, root, cfg, log_path=None):
+        with running_server(root, writable=True, suggest_config=cfg, write_log=log_path) as base:
+            cur = _author_get(base, "oc-1")
+            payload = _suggest_payload("oc-1", cur["revision"], quote, situation, f"m04-{td_name}")
+            return _suggest_call(base, payload)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "w"
+        _init_unified_direct(root, "故障与密钥")
+        with running_server(root, writable=True) as base:
+            _author_create(base, "oc-1", "character", "沈灯", "城门守夜。\n\n" + quote)
+
+        # 1. 断网（本机未监听端口连接拒绝）
+        import socket as _socket
+        sock = _socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+        st_net, obj_net = run_with_cfg("net", root, {
+            "enabled": True, "endpoint": f"http://127.0.0.1:{dead_port}/v1/chat/completions",
+            "model": "test-model", "api_key": KEY, "timeout": 3})
+        assert st_net == 503 and obj_net.get("code") == "model_unreachable", (st_net, obj_net)
+        assert KEY not in json.dumps(obj_net, ensure_ascii=False)
+
+        # 2. 无效凭据 401：Authorization 头正确发给上游，但绝不回显到错误文本
+        def auth_fail(body, n):
+            return (401, {"error": {"message": f"bad credential {KEY}"}})
+        with _fake_model_server(auth_fail) as (ep_auth, rec_auth):
+            st_a, obj_a = run_with_cfg("auth", root, {
+                "enabled": True, "endpoint": ep_auth, "model": "test-model", "api_key": KEY, "timeout": 5})
+            assert st_a == 502 and obj_a.get("code") == "model_auth_failed", (st_a, obj_a)
+            assert KEY not in json.dumps(obj_a, ensure_ascii=False)
+            assert len(rec_auth) == 1
+            assert rec_auth[0]["headers"].get("Authorization") == f"Bearer {KEY}"
+
+        # 3. 超时：不自动重试， promptly 返回，不含密钥
+        def slow_reply(body, n):
+            _time.sleep(0.7)
+            return (200, _chat_reply(_one_model_cand(quote)))
+        with _fake_model_server(slow_reply) as (ep_slow, rec_slow):
+            t0 = _time.monotonic()
+            st_t, obj_t = run_with_cfg("timeout", root, {
+                "enabled": True, "endpoint": ep_slow, "model": "test-model", "api_key": KEY, "timeout": 0.15},
+                log_path=Path(td) / "suggest-write-log.jsonl")
+            cost = _time.monotonic() - t0
+            assert st_t == 504 and obj_t.get("code") == "model_timeout", (st_t, obj_t, cost)
+            assert cost < 2.0 and len(rec_slow) == 1, (cost, len(rec_slow))
+            assert KEY not in json.dumps(obj_t, ensure_ascii=False)
+
+        # 4. 额度不足/限流 429
+        def quota_fail(body, n):
+            return (429, {"error": {"message": "insufficient_quota"}})
+        log_p = Path(td) / "suggest-write-log.jsonl"
+        with _fake_model_server(quota_fail) as (ep_q, rec_q):
+            st_q, obj_q = run_with_cfg("quota", root, {
+                "enabled": True, "endpoint": ep_q, "model": "test-model", "api_key": KEY, "timeout": 5},
+                log_path=log_p)
+            assert st_q == 502 and obj_q.get("code") == "model_quota_or_rate", (st_q, obj_q)
+            assert len(rec_q) == 1 and KEY not in json.dumps(obj_q, ensure_ascii=False)
+
+        # 世界导出、卡片原文、写审计日志均不含密钥；日志也不含选段与处境原文
+        with running_server(root, writable=True) as base:
+            _, world_exp = _http_json(base, "GET", "/api/world")
+            assert KEY not in json.dumps(world_exp, ensure_ascii=False)
+            # 失败后继续编辑 OC 正常
+            cur = _author_get(base, "oc-1")
+            st_e, _ = _author_save(base, "oc-1", cur["revision"], body=quote + "\n\n故障后照样改。")
+            assert st_e == 200
+        with running_server(root, writable=True) as base_re:
+            assert _author_get(base_re, "oc-1")["body"].endswith("故障后照样改。")
+        if log_p.exists():
+            log_txt = log_p.read_text(encoding="utf-8")
+            assert KEY not in log_txt and quote not in log_txt and situation not in log_txt
+        for f in _tree_snapshot(root).values():
+            assert KEY.encode("utf-8") not in f
+
+
+def check_om05_modern_scene_candidates_insufficient_and_feedback():
+    from unified.suggest import build_feedback_summary
+
+    quote = "没核对签名之前，我不会把钱转给任何人。"
+    situation = "活动截止前，有人自称受会长委托来借经费，会长电话暂时打不通。"
+    multi = {"candidates": [
+        {"action": "核对签名与预留印鉴后再答复", "evidence": [{"segment_id": "seg-1", "quote": "没核对签名"}],
+         "cost": "可能耽误活动筹备进度", "open_conditions": ["预留印鉴是否存放在办公室"], "assumption": ""},
+        {"action": "联系副会长或指导老师作证人", "evidence": [{"segment_id": "seg-1", "quote": quote}],
+         "cost": "额外协调需要几分钟", "open_conditions": ["副会长是否能及时到场"], "assumption": "假设公告栏留有指导老师联系方式"},
+        {"action": "暂缓交付并书面登记来意", "evidence": [{"segment_id": "seg-1", "quote": "我不会把钱转给任何人"}],
+         "cost": "对方可能不满", "open_conditions": [], "assumption": ""},
+    ]}
+    holder = {"reply": (200, _chat_reply(multi))}
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "现代校园世界"
+        _init_unified_direct(root, "现代校园")
+        with _fake_model_server(lambda b, i: holder["reply"]) as (ep, records):
+            cfg = {"enabled": True, "endpoint": ep, "model": "campus-test-model",
+                   "api_key": "sk-OC-M05-KEY-778899", "timeout": 5}
+            with running_server(root, writable=True, suggest_config=cfg) as base:
+                c = _author_create(base, "oc-campus", "character", "陆遥",
+                                   "社团经费由我保管。\n\n" + quote)
+                bg_c = _author_create(base, "bg-campus", "background", "校园公告栏",
+                                      "公告栏位于操场北侧。\n\n社团经费公示流程见张贴栏。")
+                payload = {
+                    "subject_id": "oc-campus",
+                    "segments": [
+                        {"source_id": "oc-campus", "source_revision": c["revision"], "quote": quote},
+                        {"source_id": "bg-campus", "source_revision": bg_c["revision"],
+                         "quote": "公告栏位于操场北侧。"},
+                    ],
+                    "situation": situation, "consent": True, "request_id": "om05-modern-1",
+                }
+                st1, r1 = _suggest_call(base, payload)
+                assert st1 == 200 and r1["status"] == "ok" and len(r1["candidates"]) == 3, (st1, r1)
+                assert r1["title"] == "人物可能会考虑" and r1["footer"] == "尚未发生"
+                assert r1.get("render") == "plain_text"
+                cands = r1["candidates"]
+                for cand in cands:
+                    assert cand["action"] and cand["cost"] and cand["evidence"]
+                    assert isinstance(cand["open_conditions"], list) and isinstance(cand["assumption"], str)
+                assert cands[0]["evidence"][0]["source_id"] == "oc-campus"
+                assert cands[1]["assumption"].startswith("假设")
+                assert cands[0]["evidence"][0]["quote"] in quote
+                meta = r1["meta"]
+                assert meta["protocol"] and meta["model"] == "campus-test-model" and meta["result_state"] == "ok"
+                meta_txt = json.dumps(meta, ensure_ascii=False)
+                assert quote not in meta_txt and situation not in meta_txt
+
+                # 明确材料不足分支
+                holder["reply"] = (200, _chat_reply({"insufficient": "还缺少借款时限与经费审批规则说明，材料不足。"}))
+                st2, r2 = _suggest_call(base, dict(payload, request_id="om05-modern-2"))
+                assert st2 == 200 and r2["status"] == "insufficient", (st2, r2)
+                assert r2["candidates"] == [] and r2["reason"] and r2["usable"] is False
+
+                # 反馈摘要纯函数：区分未体验与不符合，绝不带原文、ID、路径或密钥
+                s_unseen = build_feedback_summary(meta, human_fit=None, steps_completed=True, app_version="0.1", platform="linux")
+                s_bad = build_feedback_summary(meta, human_fit="not_fit", steps_completed=True,
+                                               problem_useful=False, app_version="0.1", platform="linux")
+                assert s_unseen["experienced"] is False and s_bad["experienced"] is True
+                assert s_bad["human_fit"] == "not_fit"
+                for s in (s_unseen, s_bad):
+                    txt = json.dumps(s, ensure_ascii=False)
+                    for bad in (quote, situation, "陆遥", "oc-campus", "bg-campus", str(root), "社团经费", "sk-"):
+                        assert bad not in txt, (bad, txt)
+                try:
+                    build_feedback_summary(meta, human_fit="非常好")
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("非法 human_fit 值未拒绝")
+
+
+def check_om06_suggest_no_write_module_dependency():
+    import ast
+    src = (ROOT / "unified" / "suggest.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        mods = []
+        if isinstance(node, ast.Import):
+            mods = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mods = [node.module]
+        for m in mods:
+            assert m.split(".")[0] != "simulation", f"建议模块不得依赖推演: {m}"
+            assert m != "ledger" and m != "unified.write", f"建议模块不得依赖写入/账本模块: {m}"
+
 CHECKS = (
     ("统一建卡正文落盘", check_unified_create_entry_body),
     ("统一更新正文落盘", check_unified_update_entry_body),
@@ -2199,6 +2644,12 @@ CHECKS = (
     ("OC10 B10 覆盖范围未检查项与 rules:off 禁写", check_oc10_audit_coverage_and_disabled_rules_gate),
     ("OC11 B11 离线无外发、示例隔离与路径越界拒绝", check_oc11_offline_isolated_no_path_input),
     ("OC12 B12 异题材全换 ID 换顺序冲突定位与修复", check_oc12_other_theme_ids_order_and_relocate),
+    ("OM01 M01 最小选段外发、暗记隔离与默认关闭", check_om01_minimal_payload_consent_and_default_off),
+    ("OM02 M02 伪引文/坏片段/过期/非结构/超长拒绝且无重试", check_om02_invalid_suggestions_and_no_retry_or_write),
+    ("OM03 M03 在途改卡标过期与双击在途去重", check_om03_stale_reply_and_inflight_double_click),
+    ("OM04 M04 断网/凭据/超时/额度故障与密钥零泄漏", check_om04_offline_auth_timeout_quota_and_secret_hygiene),
+    ("OM05 M05 现代题材候选、材料不足与无原文反馈摘要", check_om05_modern_scene_candidates_insufficient_and_feedback),
+    ("OM06 P1 建议内核零写入/推演依赖边界", check_om06_suggest_no_write_module_dependency),
 )
 
 
