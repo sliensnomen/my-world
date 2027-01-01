@@ -214,8 +214,8 @@ class WorldRunner:
         in_reconcile = bool(self._in_reconcile or self._bridge.has_pending_reconciliation())
 
         # 全批预检通过后才写入：任何一条拒绝都不留下其他条目（含混合未来项批次）
-        unconsumed = [x for x in self._inputs.values() if x.input_id not in self._consumed_inputs]
-        _check_conflicting_reschedules(new_items, unconsumed)
+        # 冲突核对覆盖全部已登记改期指令（含已消费执行且仍有效的同刻改期），绝不因计算预算走到消费前后而改变冲突结论
+        _check_conflicting_reschedules(new_items, list(self._inputs.values()))
         for it in new_items:
             if it.at < now:
                 raise SchedulingInputError(
@@ -694,8 +694,8 @@ def _validate_input_sequence(items, *, error_prefix: str) -> tuple:
     return tuple(dedup.values())
 
 
-def _check_conflicting_reschedules(new_items, existing_unconsumed) -> None:
-    all_rs = [x for x in tuple(existing_unconsumed) + tuple(new_items) if x.kind == "reschedule"]
+def _check_conflicting_reschedules(new_items, existing_inputs) -> None:
+    all_rs = [x for x in tuple(existing_inputs) + tuple(new_items) if x.kind == "reschedule"]
     by_key = {}
     for r in all_rs:
         k = (r.target, r.at)

@@ -2551,6 +2551,79 @@ def check_r10_enqueue_delivery_rules_extended_cases():
     assert len(send_cnt) == n_sends_before, "幂等重复不得触发任何重发"
 
 
+
+def check_r11_conflict_reschedule_invariant_across_budget():
+    doc = _load_pr10_json()
+    env = dict(doc["defaults"])
+
+    # 对预算 1（首条未消费时暂停）与预算 2（首条已消费、投递未开始时暂停）均须按同一 reschedule_conflict 拒绝第二条
+    baseline = None
+    for bgt in (1, 2):
+        m, b, rcfg, sched = sfx.build_lamp_setup(env, history_id=f"hist-r11-b{bgt}")
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+        r.run_until(1, budget=200)
+        did = next(d.delivery_id for d in b.cognition.deliveries(status="pending") if d.receiver == "b")
+        first = ExternalInput.reschedule("rs-first", 2, did, 4, source_seq=0)
+        assert r.enqueue(first) is True
+        z = r.run_until(2, budget=bgt)
+        assert z.now == 2 and z.work_used == bgt
+        # 第二条要求仍在 T2 送达（new_due=2 == at=2 静态合法，但与本刻已生效/待执行改期冲突）
+        second = ExternalInput.reschedule("rs-second", 2, did, 2, source_seq=0)
+        snap_d = r.schedule_state_digest()
+        e = _expect_exc(SchedulingInputError, lambda: r.enqueue(second),
+                        f"reschedule_conflict_budget_invariant_b{bgt}")
+        assert "reschedule_conflict" in str(e), \
+            f"字段 reschedule_conflict 预算 {bgt} 拒绝第二条须源于同刻冲突规则本身，而非附带规则：{e}"
+        assert r.schedule_state_digest() == snap_d and "rs-second" not in r._inputs and \
+            "rs-second" not in r.consumed_input_ids, \
+            f"字段 reschedule_conflict_reject_clean 预算 {bgt} 拒绝后不得部分写入或消费第二条"
+
+        # 混合批量（第二条冲突 + 未来 T5 报时）同样整批拒绝且原子不变
+        fut = ExternalInput.time_signal("t5-fut-r11", 5, ("a",))
+        _expect_exc(SchedulingInputError, lambda: r.enqueue([fut, second]),
+                    f"reschedule_conflict_batch_atomic_b{bgt}")
+        assert r.schedule_state_digest() == snap_d and "t5-fut-r11" not in r._inputs, \
+            f"字段 reschedule_conflict 预算 {bgt} 混合批次拒绝后不得部分写入"
+
+        r.run_until(4, budget=1000)
+        act = sfx.business_actual(b, r.session)
+        assert act["final_custodian"] == "B" and act["attempts"] == [] and \
+            "rs-first" in r.consumed_input_ids and "rs-second" not in r.consumed_input_ids, \
+            f"字段 reschedule_conflict_history_b{bgt} 仅预算不同不得改变最终保管人/交接：{act}"
+        d_req = next(x for x in b.cognition.deliveries() if x.delivery_id == did)
+        assert d_req.deliver_at == 4 and d_req.delivered_at == 4, \
+            f"字段 actual_delivery_time 预算 {bgt} 下请求应按首条有效改期在 T4 送达：{d_req.deliver_at}"
+        cur = (act, r.consumed_input_ids)
+        if baseline is None:
+            baseline = cur
+        else:
+            assert cur == baseline, f"字段 reschedule_conflict_budget_biz_eq 不同预算最终业务结果与消费顺序须一致：{cur} vs {baseline}"
+
+    # 正对照 A：同 target 同 at 但相同 new_due 不构成冲突（不同 ID 顺序键在后，允许幂等意图并存）
+    m2, b2, rcfg2, sched2 = sfx.build_lamp_setup(env, history_id="hist-r11-pos-same-due")
+    r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    r2.run_until(1, budget=200)
+    did2 = next(d.delivery_id for d in b2.cognition.deliveries(status="pending") if d.receiver == "b")
+    r2.enqueue(ExternalInput.reschedule("rs-a", 2, did2, 4))
+    r2.run_until(2, budget=2)  # 第一条已消费、投递未开始
+    assert r2.enqueue(ExternalInput.reschedule("rs-b-same-due", 2, did2, 4)) is True, \
+        "同 target 同 at 且同 new_due 的两条指令不应误判为冲突"
+    r2.run_until(4, budget=1000)
+    assert sfx.business_actual(b2, r2.session)["final_custodian"] == "B", "同值改期后仍应按延迟到 T4 停在乙"
+
+    # 正对照 B：不同时点 at 的先后连续改期不冲突（T1 先改到 T4，T3 再改到 T5）
+    m3, b3, rcfg3, sched3 = sfx.build_lamp_setup(env, history_id="hist-r11-pos-diff-at")
+    r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg3, schedule=sched3)
+    r3.run_until(1, budget=200)
+    did3 = next(d.delivery_id for d in b3.cognition.deliveries(status="pending") if d.receiver == "b")
+    r3.enqueue(ExternalInput.reschedule("rs-at2", 2, did3, 4))
+    r3.enqueue(ExternalInput.reschedule("rs-at3", 3, did3, 5))
+    r3.run_until(5, budget=1000)
+    d3 = next(x for x in b3.cognition.deliveries() if x.delivery_id == did3)
+    assert d3.deliver_at == 5 and d3.delivered_at == 5 and sfx.business_actual(b3, r3.session)["final_custodian"] == "B", \
+        f"字段 reschedule_diff_at_valid 不同生效时刻的连续改期应合法依次生效：deliver_at={d3.deliver_at}"
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -2603,6 +2676,7 @@ CHECKS = [
     ('R08 跨代旧驱动全入口拒写且合法恢复不受污染', check_r08_cross_generation_blocks_every_entry_before_write_and_restore),
     ('R09 外部输入登记四点时序（改期接入前中后与未来）', check_r09_enqueue_timing_four_points),
     ('R10 投递受阻二轮零预算插入顺序与幂等边界', check_r10_enqueue_delivery_rules_extended_cases),
+    ('R11 同刻冲突改期拒绝不受计算预算影响', check_r11_conflict_reschedule_invariant_across_budget),
 ]
 
 
