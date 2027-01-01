@@ -49,6 +49,8 @@ class WorldRunner:
         self._round_turn_pos = 0
         self._delivery_done_key = None
         self._delivery_blocked = False
+        self._intake_last_key = None
+        self._delivery_started_for_time = False
         self._in_reconcile = False
         self._reconcile_turn_subject = None
         self._reconcile_turn_reason_ids: tuple = ()
@@ -163,6 +165,8 @@ class WorldRunner:
             "seat_cursor": self._seat_cursor,
             "delivery_done_key": (list(self._delivery_done_key) if self._delivery_done_key is not None else None),
             "delivery_blocked": bool(self._delivery_blocked),
+            "intake_last_key": (list(self._intake_last_key) if self._intake_last_key is not None else None),
+            "delivery_started_for_time": bool(self._delivery_started_for_time),
             "wake_pool": [w.to_dict() for w in sorted(self._wake_pool, key=lambda x: x.reason_id)],
             "obs_cursors": {k: self._obs_cursors[k] for k in sorted(self._obs_cursors)},
         }
@@ -191,17 +195,48 @@ class WorldRunner:
         self._bridge.check_branch_active()
         items = [input] if isinstance(input, (ExternalInput, dict)) else list(input)
         norm = _validate_input_sequence(items, error_prefix="enqueue_invalid")
-        now = self._bridge.clock_now()
+
+        # 幂等先行：已在注册表且内容完全相同的请求返回 False，不重登记不重发，也不因后续批次状态被拒
+        new_items = []
         for it in norm:
+            prev = self._inputs.get(it.input_id)
+            if prev is not None:
+                if prev.to_dict() != it.to_dict():
+                    raise SchedulingInputError(f"字段 input_id_conflict 同 input_id 异内容拒绝：{it.input_id}")
+                continue
+            new_items.append(it)
+        if not new_items:
+            return False
+
+        now = self._bridge.clock_now()
+        last_key = self._intake_last_key
+        delivery_started = bool(self._delivery_started_for_time and self._batch_time is not None and self._phase != "select_time")
+        in_reconcile = bool(self._in_reconcile or self._bridge.has_pending_reconciliation())
+
+        # 全批预检通过后才写入：任何一条拒绝都不留下其他条目（含混合未来项批次）
+        unconsumed = [x for x in self._inputs.values() if x.input_id not in self._consumed_inputs]
+        _check_conflicting_reschedules(new_items, unconsumed)
+        for it in new_items:
             if it.at < now:
                 raise SchedulingInputError(
                     f"字段 enqueue_past_time 输入时间 {it.at} 早于当前世界时刻 {now}（禁止向过去写入）")
             if self._last_closed_time is not None and it.at <= self._last_closed_time:
                 raise SchedulingInputError(
                     f"字段 enqueue_closed_batch 输入时间 {it.at} 指向已封闭批次（最后封闭时刻 {self._last_closed_time}）")
-        unconsumed = [x for x in self._inputs.values() if x.input_id not in self._consumed_inputs]
-        _check_conflicting_reschedules(norm, unconsumed)
-        added = self._register_inputs(norm)
+
+            in_open_current_batch = (
+                self._batch_time is not None and self._phase != "select_time" and it.at <= self._batch_time)
+            if in_open_current_batch:
+                if delivery_started or in_reconcile:
+                    raise SchedulingInputError(
+                        f"字段 enqueue_after_delivery 当前时刻 {it.at} 首次投递已开始或处于待对账阶段，"
+                        "禁止向当前时刻追写外部输入（含部分投递失败与同刻后续轮次）")
+                key_it = agenda.intake_sort_key(it)
+                if last_key is not None and key_it < last_key:
+                    raise SchedulingInputError(
+                        f"字段 intake_order_after_executed 新输入排序键 {key_it} 须排在已执行接入键 {last_key} 之前，拒绝插队重排")
+
+        added = self._register_inputs(new_items)
         return added > 0
 
     def _register_inputs(self, items) -> int:
@@ -354,6 +389,8 @@ class WorldRunner:
                     self._round_participants = ()
                     self._round_turn_pos = 0
                     self._delivery_done_key = None
+                    self._intake_last_key = None
+                    self._delivery_started_for_time = False
                     self._phase = "intake"
                     continue
                 if choice.reason in ("advance_to_due", "advance_to_until"):
@@ -383,6 +420,7 @@ class WorldRunner:
                     inp = remaining[0]
                     self._apply_external_input(inp)
                     self._consumed_inputs[inp.input_id] = self._bridge.clock_now()
+                    self._intake_last_key = agenda.intake_sort_key(inp)
                     extra_audit = {}
                     if inp.kind == "time_signal" and self._bridge.last_signal_sender_info is not None:
                         snd_used, src_kind = self._bridge.last_signal_sender_info
@@ -399,10 +437,15 @@ class WorldRunner:
             # ③ 投递 + ④ 唤醒（每轮一次批投递）
             if self._phase == "delivery":
                 key = (self._batch_time, self._round_no)
+                # 首次投递前重读：尚未发起本批投递时，新追加的到期输入先回 intake 按原顺序接入并计费
+                if not self._delivery_started_for_time and self._due_unconsumed_inputs(self._batch_time):
+                    self._phase = "intake"
+                    continue
                 if self._delivery_done_key != key:
                     if work_used >= budget:
                         return finish("budget_exhausted")
                     work_used += 1
+                    self._delivery_started_for_time = True
                     batch = self._bridge.deliver_due_batch()
                     self._update_bound()
                     self._audit("deliver_due", clock_now=self._bridge.clock_now(), delivered_ids=list(batch.delivered_ids),
@@ -576,6 +619,8 @@ class WorldRunner:
         self._round_turn_pos = 0
         self._delivery_done_key = None
         self._delivery_blocked = False
+        self._intake_last_key = None
+        self._delivery_started_for_time = False
 
     def _harvest_observations(self, at_time) -> int:
         new_total = 0

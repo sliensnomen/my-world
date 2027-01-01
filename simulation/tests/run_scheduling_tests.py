@@ -2295,6 +2295,262 @@ def check_r08_cross_generation_blocks_every_entry_before_write_and_restore():
         _expect_exc(SchedulingStateError, lambda: r.enqueue(t5_inp), "r06_old_driver_still_dead_after_restore")
 
 
+
+def check_r09_enqueue_timing_four_points():
+    doc = _load_pr10_json()
+
+    def setup_r09(tag):
+        m, b, rcfg, sched = sfx.build_lamp_setup(dict(doc["defaults"]), history_id=f"hist-r09-{tag}")
+        r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=sched)
+        r.run_until(1, budget=200)
+        did = next(d.delivery_id for d in b.cognition.deliveries(status="pending") if d.receiver == "b")
+        return m, b, r, did
+
+    def learned_of_delivery(br, delivery_id):
+        d = next(x for x in br.cognition.deliveries() if x.delivery_id == delivery_id)
+        assert d.obs_seq is not None
+        obs = br.cognition.view_for(d.receiver).observations[d.obs_seq - 1]
+        return d, obs.learned_time
+
+    # 1) before：T1 封闭后提前登记 T2 改期至 T4 → 灯留乙
+    m_b, b_b, r_b, did_b = setup_r09("before")
+    req_b = ExternalInput.reschedule("move", 2, did_b, 4)
+    assert r_b.enqueue(req_b) is True
+    r_b.run_until(4, budget=500)
+    act_b = sfx.business_actual(b_b, r_b.session)
+    assert act_b["final_custodian"] == "B" and act_b["attempts"] == [] and "move" in r_b.consumed_input_ids, act_b
+    d_b, lt_b = learned_of_delivery(b_b, did_b)
+    assert d_b.deliver_at == 4 and d_b.delivered_at == 4 and lt_b == 4, f"字段 learned_time before 改期后实际获知应为 4：{lt_b}"
+
+    # 2) pre：run_until(2, budget=1) 仅推进时钟仍 pending，暂停在首次投递之前 → 接受改期并先改期再投递批
+    m_p, b_p, r_p, did_p = setup_r09("pre")
+    z = r_p.run_until(2, budget=1)
+    assert z.now == 2 and z.work_used == 1 and did_p in [d.delivery_id for d in b_p.cognition.deliveries(status="pending")], \
+        "pre 前置应只推进时钟到 T2 且请求仍 pending"
+    assert r_p.enqueue(ExternalInput.reschedule("move", 2, did_p, 4)) is True, \
+        f"字段 r07_pre_delivery_reread_accept 投递尚未发起时追加本刻改期应接受"
+    try:
+        r_p.run_until(4, budget=500)
+    except SchedulingError as e:
+        raise AssertionError(f"字段 r07_pre_delivery_reread 投递前重读接入未生效导致运行报错：{e}") from e
+    act_p = sfx.business_actual(b_p, r_p.session)
+    assert act_p == act_b and act_p["final_custodian"] == "B" and act_p["attempts"] == [] and \
+        "move" in r_p.consumed_input_ids, f"字段 r07_pre_delivery_reread 预投递改期后须先改期再批投递，终局同 before：{act_p}"
+    d_p, lt_p = learned_of_delivery(b_p, did_p)
+    assert d_p.deliver_at == 4 and d_p.delivered_at == 4 and lt_p == lt_b == 4, \
+        f"字段 learned_time pre 投递前改期后真实 learned_time 应为 4（与 before 一致）：lt={lt_p}"
+    assert r_p.consumed_input_ids == r_b.consumed_input_ids, \
+        f"字段 r07_pre_delivery_reread_consume_order pre 与 before 的实际消费顺序须一致：{r_p.consumed_input_ids} vs {r_b.consumed_input_ids}"
+    # 审计相对顺序：move 输入接入事件在首个非空投递批次之前，且不重复消费
+    seq_items = [i for i, e in enumerate(r_p.audit_log()) if e.get("kind") == "input" and e.get("input_id") == "move"]
+    first_delivery_idx = next(i for i, e in enumerate(r_p.audit_log()) if e.get("kind") == "deliver_due" and e.get("delivered_count", 0) > 0)
+    assert len(seq_items) == 1 and seq_items[0] < first_delivery_idx, \
+        f"字段 r07_pre_delivery_reread 改期输入接入须发生在批投递之前且只消费一次：{seq_items} vs {first_delivery_idx}"
+
+    # 3) post：T2 已投递、乙尚未行动时整批（未来输入 + 当前改期）拒绝，digest 不变，继续原路径灯归丙
+    m_o, b_o, r_o, did_o = setup_r09("post")
+    for _ in range(30):
+        r_o.step()
+        if did_o not in [d.delivery_id for d in b_o.cognition.deliveries(status="pending")]:
+            break
+    assert did_o not in [d.delivery_id for d in b_o.cognition.deliveries(status="pending")] and \
+        b_o.runtime.execution_count() == 0, "post 前置应为已投递且未发生交接"
+    d_before = r_o.schedule_state_digest()
+    inputs_before = {k: v.to_dict() for k, v in r_o._inputs.items()}
+    cons_before = tuple(r_o.consumed_input_ids)
+    bad_batch = [ExternalInput.time_signal("future-after-post", 5, ("a",)),
+                 ExternalInput.reschedule("move", 2, did_o, 4)]
+    _expect_exc(SchedulingInputError, lambda: r_o.enqueue(bad_batch), "r07_post_delivery_rejected_batch")
+    assert r_o.schedule_state_digest() == d_before and {k: v.to_dict() for k, v in r_o._inputs.items()} == inputs_before and \
+        tuple(r_o.consumed_input_ids) == cons_before, \
+        f"字段 r07_post_delivery_atomic post 整批拒绝不得部分登记（未来输入也不得写入）：diff"
+    r_o.run_until(4, budget=500)
+    assert sfx.business_actual(b_o, r_o.session) == _json_expected_for("S01"), \
+        f"字段 r07_post_continue_original post 拒绝新输入后继续原路径须与 S01 一致：{sfx.business_actual(b_o, r_o.session)}"
+    assert "move" not in r_o.consumed_input_ids and "future-after-post" not in r_o.consumed_input_ids, \
+        "字段 r07_post_batch_atomic 被拒批次内未来输入也不得被消费"
+
+    # 4) future：run_until(2, budget=2) 后仅登记未来 T5 报时 → 正常接受并消费
+    m_f, b_f, r_f, _ = setup_r09("future")
+    r_f.run_until(2, budget=2)
+    assert r_f.enqueue(ExternalInput.time_signal("future-sig", 5, ("a",))) is True
+    r_f.run_until(5, budget=500)
+    assert "future-sig" in r_f.consumed_input_ids and r_f.consumed_input_ids.count("future-sig") == 1 and \
+        sfx.business_actual(b_f, r_f.session)["final_custodian"] == "C", "future 输入登记与终局须正常"
+
+
+def check_r10_enqueue_delivery_rules_extended_cases():
+    from simulation.cognition import BeliefClaim as BC
+
+    # 1) 部分投递失败后：当前时刻追加（单条与混合批量）一律 SchedulingInputError 且原子不变；未来输入可登记；去故障恢复不重送
+    m, b, _ = fx.make_lamp_world(history_id="hist-r10-partfail")
+    b.send_message(message_id="pf-1", sender="a", receiver="b",
+                   claims=(BC("pf_note", "x", "v1", False, 1),), deliver_at=2, sent_time=1)
+    b.send_message(message_id="pf-2", sender="a", receiver="b",
+                   claims=(BC("pf_note", "x", "v2", False, 1),), deliver_at=2, sent_time=1)
+    rcfg = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("b",), decision_subjects=("b",))
+    r = WorldRunner.start(m, str(b.history_id), config=rcfg, schedule=())
+    did_fail = next(d.delivery_id for d in b.cognition.deliveries() if d.message_id == "pf-2")
+    cog = b.cognition
+    orig_do = cog._deliver_one
+    st = {"fired": False}
+
+    def flaky(did, now):
+        if did == did_fail and not st["fired"]:
+            st["fired"] = True
+            raise RuntimeError("injected partial fail")
+        return orig_do(did, now)
+
+    cog._deliver_one = flaky
+    rep = r.run_until(4, budget=200)
+    assert rep.stop_reason == "delivery_blocked" and b.runtime.clock().now == 2, rep.stop_reason
+    d1_before = next((d.status, d.delivered_at, d.obs_seq) for d in b.cognition.deliveries() if d.message_id == "pf-1")
+    dsnap0 = r.schedule_state_digest()
+    cur_in = ExternalInput.message("cur-after-block", 2, "b", "a", (("late_note", "x", "y", False, 2),), deliver_at=2)
+    fut_in = ExternalInput.time_signal("fut-after-block", 5, ("a",))
+    _expect_exc(SchedulingInputError, lambda: r.enqueue(cur_in), "r07_delivery_blocked_no_append")
+    _expect_exc(SchedulingInputError, lambda: r.enqueue([fut_in, cur_in]), "r07_delivery_blocked_no_batch_partial")
+    assert r.schedule_state_digest() == dsnap0 and "fut-after-block" not in r._inputs, \
+        "字段 r07_delivery_blocked_atomic 投递受阻后追加当前时刻或混合批次拒绝不得改动日程/部分写入"
+    assert r.enqueue(fut_in) is True, "投递受阻期间未来时点输入仍应允许登记"
+    cog._deliver_one = orig_do
+    r.run_until(5, budget=500)
+    d1_after = next((d.status, d.delivered_at, d.obs_seq) for d in b.cognition.deliveries() if d.message_id == "pf-1")
+    assert d1_after == d1_before and "cur-after-block" not in r.consumed_input_ids and "fut-after-block" in r.consumed_input_ids, \
+        f"字段 r07_recovery_no_redeliver 恢复后已成功项不得重送、被拒当前输入不得消费：{d1_after}"
+
+    # 1b) 待对账阶段同样禁止向当前时刻追写外部输入（保留待核对锁，digest 不变）
+    m1b, b1b, _ = fx.make_lamp_world(history_id="hist-r10-reconcile-lock")
+    rcfg1b = RunnerConfig(session_config=fx.build_session_config("cooperate"), seats=("a", "b"))
+    r1b = WorldRunner.start(m1b, str(b1b.history_id), config=rcfg1b, schedule=())
+    orig_sb = b1b.send_message
+    fired1b = {"v": False}
+
+    def sb_fail(**kw):
+        if not fired1b["v"] and kw.get("message_id", "").startswith("pm-"):
+            fired1b["v"] = True
+            raise RuntimeError("inject send fault for reconcile lock")
+        return orig_sb(**kw)
+
+    b1b.send_message = sb_fail
+    rep_l = r1b.run_until(4, budget=50)
+    assert rep_l.stop_reason == "reconciliation_required" and r1b.has_pending_reconciliation
+    dlock = r1b.schedule_state_digest()
+    _expect_exc(SchedulingInputError, lambda: r1b.enqueue(ExternalInput.time_signal("cur-in-lock", 1, ("a",))),
+                "r07_reconcile_current_input_forbidden")
+    assert r1b.schedule_state_digest() == dlock and r1b.has_pending_reconciliation, \
+        "字段 r07_reconcile_lock_untouched 待核对期当前刻输入拒绝后不得改变日程或清除锁"
+
+    # 2) 同刻二轮：在 T2 已进入后续轮次且批次未封闭时，禁止向 T2 当前时刻追加输入
+    doc = _load_pr10_json()
+    m2, b2, rcfg2, sched2 = sfx.build_lamp_setup(dict(doc["defaults"]), history_id="hist-r10-round2")
+    # 单探针找 T2 内 round_no >= 1 且批次仍开的 step 次数
+    mp, bp, rcfgp, schedp = sfx.build_lamp_setup(dict(doc["defaults"]), history_id="hist-r10-round2-probe")
+    rp = WorldRunner.start(mp, str(bp.history_id), config=rcfgp, schedule=schedp)
+    steps_to_r2 = None
+    for k in range(1, 80):
+        rp.step()
+        if rp._batch_time == 2 and bp.runtime.clock().now == 2 and rp._round_no >= 1:
+            steps_to_r2 = k
+            break
+    assert steps_to_r2 is not None, "应存在 T2 同刻二轮暂停点"
+    r2 = WorldRunner.start(m2, str(b2.history_id), config=rcfg2, schedule=sched2)
+    for _ in range(steps_to_r2):
+        r2.step()
+    assert r2._batch_time == 2 and b2.runtime.clock().now == 2 and r2._round_no >= 1
+    d2_before = r2.schedule_state_digest()
+    _expect_exc(SchedulingInputError, lambda: r2.enqueue(
+        ExternalInput.message("r2-cur-msg", 2, "a", "b", (("r2x", "lamp", "v", False, 2),), deliver_at=2)),
+        "r07_same_time_round2_forbidden")
+    assert r2.schedule_state_digest() == d2_before, "字段 r07_round2_digest_unchanged 同刻二轮当前刻输入拒绝后日程摘要须不变"
+
+    # 3) 重复预算零：pre 位置登记前后连续多次 budget=0 不消费、不改摘要、不影响后续接受与执行
+    m3, b3, rcfg3, sched3 = sfx.build_lamp_setup(dict(doc["defaults"]), history_id="hist-r10-zero")
+    r3 = WorldRunner.start(m3, str(b3.history_id), config=rcfg3, schedule=sched3)
+    r3.run_until(1, budget=200)
+    r3.run_until(2, budget=1)
+    did3 = next(d.delivery_id for d in b3.cognition.deliveries(status="pending") if d.receiver == "b")
+    r3.enqueue(ExternalInput.reschedule("move-zero", 2, did3, 4))
+    dsnap3 = r3.schedule_state_digest()
+    ccons3 = tuple(r3.consumed_input_ids)
+    for _ in range(3):
+        rz = r3.run_until(4, budget=0)
+        assert rz.stop_reason == "budget_exhausted" and rz.work_used == 0
+    assert r3.schedule_state_digest() == dsnap3 and tuple(r3.consumed_input_ids) == ccons3 and b3.runtime.clock().now == 2, \
+        "字段 r07_zero_budget_repeat 重复 budget=0 不得消费输入或改变游标/摘要/时钟"
+    r3.run_until(4, budget=500)
+    assert sfx.business_actual(b3, r3.session)["final_custodian"] == "B" and "move-zero" in r3.consumed_input_ids, \
+        "重复零预算后恢复正常运行仍须按已登记改期停在乙"
+
+    # 4) 同刻多输入中途插入：排在已接入输入之前拒绝且不重跑；插到中间按 source_seq 顺序接入且各只消费一次
+    m4, b4, _ = fx.make_lamp_world(history_id="hist-r10-insert")
+    ia = ExternalInput.message("in-a", 2, "a", "b", (("ins_note", "x", "v10", False, 2),), deliver_at=4, source_seq=10)
+    ic = ExternalInput.message("in-c", 2, "a", "b", (("ins_note", "x", "v30", False, 2),), deliver_at=4, source_seq=30)
+    rcfg4 = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("b",), decision_subjects=("b",))
+    # 探针定位第一条已消费、第二条未消费的步数
+    mp4, bp4, _ = fx.make_lamp_world(history_id="hist-r10-insert-probe2")
+    rcfg4p = RunnerConfig(session_config=fx.build_session_config("silent"), seats=("b",), decision_subjects=("b",))
+    rp4 = WorldRunner.start(mp4, str(bp4.history_id), config=rcfg4p, schedule=(ia, ic))
+    k_mid = None
+    for k in range(1, 40):
+        rp4.step()
+        if "in-a" in rp4.consumed_input_ids and "in-c" not in rp4.consumed_input_ids:
+            k_mid = k
+            break
+    assert k_mid is not None, "应能定位 T2 intake 已消费第一条而第二条未消费的暂停点"
+    r4 = WorldRunner.start(m4, str(b4.history_id), config=rcfg4, schedule=(ia, ic))
+    created_vals = []
+    orig_sm4 = b4.send_message
+
+    def sm_spy4(**kw):
+        for cl in kw.get("claims", ()):
+            if cl.axis == "ins_note":
+                created_vals.append(cl.value)
+        return orig_sm4(**kw)
+
+    b4.send_message = sm_spy4
+    for _ in range(k_mid):
+        r4.step()
+    assert tuple(r4.consumed_input_ids) == ("in-a",), f"应只消费了 in-a：{r4.consumed_input_ids}"
+    d_mid = r4.schedule_state_digest()
+    early = ExternalInput.message("in-early", 2, "a", "b", (("ins_note", "x", "v05", False, 2),), deliver_at=4, source_seq=5)
+    e_ord = _expect_exc(SchedulingInputError, lambda: r4.enqueue(early), "r07_intake_order_reject_early")
+    assert "intake_order" in str(e_ord), f"应给出接入顺序标签：{e_ord}"
+    assert r4.schedule_state_digest() == d_mid and created_vals == ["v10"], \
+        f"字段 r07_intake_order_reject_state 排前插入拒绝不得改状态或重跑已接入输入：{created_vals}"
+    mid_in = ExternalInput.message("in-mid", 2, "a", "b", (("ins_note", "x", "v20", False, 2),), deliver_at=4, source_seq=20)
+    assert r4.enqueue(mid_in) is True, "按显式来源序号插到尚未接入空位的输入应被接受"
+    r4.run_until(4, budget=500)
+    assert created_vals == ["v10", "v20", "v30"], f"字段 r07_mid_insert_creation_order 实际创建顺序须按 source_seq：{created_vals}"
+    cons_rel = [x for x in r4.consumed_input_ids if x in ("in-a", "in-mid", "in-c")]
+    assert cons_rel == ["in-a", "in-mid", "in-c"] and len(cons_rel) == 3, \
+        f"字段 r07_mid_insert_consume_order 消费顺序须各一次且有序：{r4.consumed_input_ids}"
+
+    # 5) 已投递后相同 ID 幂等重复返回 False 不重发；同 ID 异内容仍拒绝
+    m5, b5, rcfg5, sched5 = sfx.build_lamp_setup(dict(doc["defaults"]), history_id="hist-r10-idem")
+    r5 = WorldRunner.start(m5, str(b5.history_id), config=rcfg5, schedule=sched5)
+    r5.run_until(1, budget=200)
+    # T1 请求投递发生在 T2；T2 投递开始后，重投 T1 已登记的报时输入（T3/T4 schedule 中尚未消费的未来项可构造已消费项测）
+    sig_t1 = ExternalInput.time_signal("tsig-dup-check", 1, ("a",))
+    m5, b5, _ = fx.make_lamp_world(history_id="hist-r10-idem2")
+    r5 = WorldRunner.start(m5, str(b5.history_id), config=rcfg5, schedule=(sig_t1,))
+    send_cnt = []
+    orig_s5 = b5.send_message
+
+    def s5_spy(**kw):
+        send_cnt.append(kw["message_id"])
+        return orig_s5(**kw)
+
+    b5.send_message = s5_spy
+    # 跑完整个 T1（含投递与回合），然后 T2 暂停后继续同 ID 幂等重复（即便已封闭批次/已投递，幂等重复不写入也不抛冲突）
+    r5.run_until(1, budget=200)
+    n_sends_before = len(send_cnt)
+    assert sig_t1.input_id in r5.consumed_input_ids
+    assert r5.enqueue(ExternalInput.from_dict(sig_t1.to_dict())) is False, \
+        "字段 input_idempotent_repeat 已消费同 ID 同内容重复请求须按幂等契约返回 False"
+    assert len(send_cnt) == n_sends_before, "幂等重复不得触发任何重发"
+
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -2345,6 +2601,8 @@ CHECKS = [
     ('R06 送达时间同号信封独立负例', check_r06_delivery_collision_negative),
     ('R07 同发送时刻单字段变体与无写入凭据拒绝', check_r07_other_single_field_and_identical_unowned_collision),
     ('R08 跨代旧驱动全入口拒写且合法恢复不受污染', check_r08_cross_generation_blocks_every_entry_before_write_and_restore),
+    ('R09 外部输入登记四点时序（改期接入前中后与未来）', check_r09_enqueue_timing_four_points),
+    ('R10 投递受阻二轮零预算插入顺序与幂等边界', check_r10_enqueue_delivery_rules_extended_cases),
 ]
 
 
