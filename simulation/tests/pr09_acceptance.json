@@ -1,0 +1,203 @@
+{
+  "schema": "PR09-custody-oracle-v1",
+  "scope": "人工预期，未运行。只读。仅供测试，禁止加载到生产计划或演示策略中。",
+  "initial_custodian": "B",
+  "object": "lamp",
+  "place": "office",
+  "definitions": {
+    "request": "A 发给 B 的带公开请求号的请求。",
+    "refusal": "B 发给 A 的对应拒信。",
+    "counts": "仅统计 PR09 计划发出的消息和交接，外部报时、离场、误导信、冲突信号和夹具准备另计。观察截止到 T4 该批完成，测试期间不引入第二轮补救计划。",
+    "roles": "A 申请并转交，B 原保管人，C 最终接收人。",
+    "report": "attempts 按第一次实际调用返回或经核对确认的业务结果计，重复提交与预览不增加次数。commits 只计 PR03 正式交接，另查询 EffectiveWorld。",
+    "visibility": "常态交接双方观察保管人，A 仍需在 T3 取得本轮意向。无反馈时不从后台读取成败。"
+  },
+  "cases": [
+    {
+      "id": "A01",
+      "setup": "按时送达，乙配合，双方可见，丙在场",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed",
+          "A>C:Committed"
+        ],
+        "commits": [
+          "B>A",
+          "A>C"
+        ],
+        "final_custodian": "C"
+      }
+    },
+    {
+      "id": "A02",
+      "setup": "乙收到请求并选择发拒信，T3 甲收到",
+      "expected": {
+        "messages": [
+          "request",
+          "refusal"
+        ],
+        "attempts": [],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "A03",
+      "setup": "乙收到请求但不回应，甲收到公开时限信号",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "A04",
+      "setup": "请求延迟到 T4，乙可办理的窗口只有 T2",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "A05",
+      "setup": "丙初始在另一地点，甲未获知。乙交甲后，甲仍按原意向尝试转交",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed",
+          "A>C:Rejected"
+        ],
+        "commits": [
+          "B>A"
+        ],
+        "final_custodian": "A"
+      }
+    },
+    {
+      "id": "A06",
+      "setup": "乙已交甲，隐藏甲对第一次交接的观察且没有收据",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed"
+        ],
+        "commits": [
+          "B>A"
+        ],
+        "final_custodian": "A"
+      }
+    },
+    {
+      "id": "A07",
+      "setup": "乙未行动，甲收到可信外观的错误保管收据，按同一办法尝试",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "A>C:Rejected"
+        ],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "A08",
+      "setup": "乙未行动，同一事实时点甲收到冲突保管证据，保留 Both",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [],
+        "commits": [],
+        "final_custodian": "B"
+      }
+    },
+    {
+      "id": "A09",
+      "setup": "甲请求入队后原票重交两次，其余同 A01",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed",
+          "A>C:Committed"
+        ],
+        "commits": [
+          "B>A",
+          "A>C"
+        ],
+        "final_custodian": "C"
+      }
+    },
+    {
+      "id": "A10",
+      "setup": "乙交甲已写世界，模拟同步前中断，核对恢复后继续",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed",
+          "A>C:Committed"
+        ],
+        "commits": [
+          "B>A",
+          "A>C"
+        ],
+        "final_custodian": "C"
+      }
+    },
+    {
+      "id": "A11",
+      "setup": "请求实际入队后调用抛错，核对恢复后继续",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed",
+          "A>C:Committed"
+        ],
+        "commits": [
+          "B>A",
+          "A>C"
+        ],
+        "final_custodian": "C"
+      }
+    },
+    {
+      "id": "A12",
+      "setup": "乙交甲后 T3 先给甲零步骤预算，在原时刻补齐再执行",
+      "expected": {
+        "messages": [
+          "request"
+        ],
+        "attempts": [
+          "B>A:Committed",
+          "A>C:Committed"
+        ],
+        "commits": [
+          "B>A",
+          "A>C"
+        ],
+        "final_custodian": "C"
+      }
+    }
+  ]
+}

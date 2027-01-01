@@ -70,6 +70,8 @@ jobs:
         run: python3 simulation/tests/run_opportunity_tests.py
       - name: 主体动力、归因与目标承诺（目标模板、承诺修订与分支隔离守卫）
         run: python3 simulation/tests/run_motivation_tests.py
+      - name: 复合计划与多主体协作（条件选路、单步提交与配套恢复守卫）
+        run: python3 simulation/tests/run_planning_tests.py
       - name: 事件脊柱骨架（2.0 分支：契约自检 + 依赖方向锁 + 迁移对账）
         run: python3 spine/tests/run_tests.py
         if: hashFiles('spine/tests/run_tests.py') != ''
