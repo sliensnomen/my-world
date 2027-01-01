@@ -68,7 +68,8 @@ def contract_headers(status: dict | None = None) -> dict:
 WEB_DIR = HERE / "web"
 ROUTES = ["/", "/api/health", "/api/world", "/api/timeline", "/api/entry/<id>",
           "/api/raw/<path>", "/api/git/status", "/api/git/log",
-          "/api/git/diff", "/api/git/branches", "/web/..."]
+          "/api/git/diff", "/api/git/branches", "/api/author/cards",
+          "/api/author/cards/<id>", "/api/author/audit", "/web/..."]
 _MAX_BODY = 1 << 20  # 写请求体上限：一张卡的 frontmatter 再大也用不到 1 MiB
 
 _CTYPES = {
@@ -223,6 +224,13 @@ class Handler(BaseHTTPRequestHandler):
             # 时间轴是导出条目的只读投影：不新增判定，也不改 /api/world 的字段合同。
             return self._json(200, canonlint.timeline_from_export(
                 self._export()["entries"]))
+        if path == "/api/author/audit":
+            return self._author_audit()
+        if path == "/api/author/cards":
+            return self._json(405, {"code": "method_not_allowed",
+                                    "error": "列表请用 /api/world；编辑请 GET /api/author/cards/<id>"})
+        if path.startswith("/api/author/cards/"):
+            return self._author_get_card(path[len("/api/author/cards/"):])
         if path.startswith("/api/git/"):
             return self._git_get(path)
         if path.startswith("/api/entry/"):
@@ -232,6 +240,37 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/web" or path.startswith("/web/"):
             return self._static(path)
         return self._json(404, {"error": f"没有这个路由: {path}", "routes": ROUTES})
+
+    def _author_require_unified(self):
+        if not self._is_unified():
+            return self._json(409, {
+                "ok": False, "code": "unified_required", "unified": False,
+                "error": "作者接口仅用于统一世界；旧格式世界不自动迁移、不写标记。请沿用原有 "
+                         "/api/entry/<id> 编辑入口，或新建统一世界副本",
+                "legacy_edit_endpoint": "/api/entry/<id>",
+            })
+        return None
+
+    def _author_get_card(self, entry_id: str):
+        guard = self._author_require_unified()
+        if guard is not None:
+            return guard
+        from unified.author import read_author_card
+        card, err = read_author_card(self.server.wgp_root, entry_id)
+        if card is None:
+            status, obj = err
+            return self._json(status, obj)
+        return self._json(200, card)
+
+    def _author_audit(self):
+        guard = self._author_require_unified()
+        if guard is not None:
+            return guard
+        from unified.author import build_author_audit
+        query = parse_qs(urlparse(self.path).query)
+        include_claims = (query.get("claims", ["on"])[0] != "off")
+        report = build_author_audit(self.server.wgp_root, include_claims=include_claims)
+        return self._json(200, report)
 
     def do_HEAD(self):  # noqa: N802
         self.do_GET()
@@ -312,6 +351,10 @@ class Handler(BaseHTTPRequestHandler):
                   "/api/git/checkout": "git_checkout"}.get(path)
         if action is None and path.startswith("/api/entry/"):
             action = "update"
+        if path == "/api/author/cards":
+            action = "author_create"
+        elif path.startswith("/api/author/cards/"):
+            action = "author_update"
         action = action or "unknown"
         if not getattr(self.server, "wgp_writable", False):
             return self._readonly()
@@ -338,6 +381,8 @@ class Handler(BaseHTTPRequestHandler):
         self._req_id = data.get("id") if isinstance(data.get("id"), str) else None
         if self._req_id is None and path.startswith("/api/entry/"):
             self._req_id = path[len("/api/entry/"):] or None
+        if path.startswith("/api/author/cards/"):
+            self._req_id = path[len("/api/author/cards/"):] or None
         if path.startswith("/api/git/"):
             return self._post_git(path, data, action)
         if self._is_unified():
@@ -363,6 +408,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._post_card(True, data, action)
                 if path == "/api/status":
                     return self._post_status(data, action)
+                if path.startswith("/api/author/"):
+                    return self._finish(action, 409, {
+                        "ok": False, "code": "unified_required", "unified": False,
+                        "error": "作者接口仅用于统一世界；旧格式世界不自动迁移，请使用原有 "
+                                 "/api/entry 或 /api/entry/<id> 编辑入口",
+                        "legacy_edit_endpoint": "/api/entry/<id>",
+                    })
                 return self._finish(action, 404, {
                     "error": f"没有这个路由: {path}", "routes": ROUTES})
         except (BrokenPipeError, ConnectionResetError):
@@ -587,6 +639,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._unified_create(True, data, action)
         if path == "/api/status":
             return self._unified_status(data, action)
+        if path == "/api/author/cards":
+            from unified.write import author_create_card
+            result = author_create_card(self.server.wgp_root, data)
+            return self._finish(action, result.status, result.payload)
+        if path.startswith("/api/author/cards/"):
+            from unified.write import author_update_card
+            result = author_update_card(
+                self.server.wgp_root, path[len("/api/author/cards/"):], data)
+            return self._finish(action, result.status, result.payload)
         if path.startswith("/api/entry/"):
             return self._unified_update(path[len("/api/entry/"):], data, action)
         return self._finish(action, 404, {
