@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from store import write as store_write
 from store.parse import FRONTMATTER_RE, ID_RE, parse_text
 
 from unified.audit import run_unified
@@ -88,23 +89,25 @@ def locate_card_entry(root: Path, entry_id: str):
 
 
 def read_author_card(root: Path, entry_id: str):
-    entry, err = locate_card_entry(root, entry_id)
-    if err is not None:
-        return None, err
-    try:
-        data = entry.path.read_bytes()
-    except OSError as exc:
-        return None, (409, {
-            "ok": False, "code": "card_unreadable",
-            "error": f"读取卡片失败：{exc}", "path": entry.rel,
-        })
-    card = card_from_bytes(data, entry.rel)
-    if card["id"] != entry_id:
-        return None, (409, {
-            "ok": False, "code": "write_conflict",
-            "error": "读取期间卡片身份发生变化，请重试", "path": entry.rel,
-        })
-    return card, None
+    """在短世界事务读段内定位并读取：与写后审计/回滚互斥，不写盘、不占用 wgp_write_lock。"""
+    with store_write.world_transaction(Path(root)):
+        entry, err = locate_card_entry(root, entry_id)
+        if err is not None:
+            return None, err
+        try:
+            data = entry.path.read_bytes()
+        except OSError as exc:
+            return None, (409, {
+                "ok": False, "code": "card_unreadable",
+                "error": f"读取卡片失败：{exc}", "path": entry.rel,
+            })
+        card = card_from_bytes(data, entry.rel)
+        if card["id"] != entry_id:
+            return None, (409, {
+                "ok": False, "code": "write_conflict",
+                "error": "读取期间卡片身份发生变化，请重试", "path": entry.rel,
+            })
+        return card, None
 
 
 def validate_claims(claims) -> str | None:
@@ -134,7 +137,7 @@ def validate_claims(claims) -> str | None:
 
 def _claim_line_and_count(text: str, rel_body: str, quote: str) -> tuple[int, int]:
     disp = rel_body.strip()
-    count = disp.count(quote) if quote else 0
+    count = disp.count(quote) if (quote and quote.strip()) else 0
     line = 1
     if count == 1 and disp:
         m = FRONTMATTER_RE.match(text)
@@ -151,7 +154,13 @@ def analyze_claims(sources) -> tuple[list[dict], list[dict], dict]:
     from collections import Counter
 
     id_counts = Counter(e.id for e in sources.raw_entries if e.id and not e.parse_error)
-    unique_ids = {eid for eid, n in id_counts.items() if n == 1}
+    unique_card_ids = {eid for eid, n in id_counts.items() if n == 1}
+    character_ids = {
+        e.id for e in sources.raw_entries
+        if e.id and not e.parse_error and not e.duplicate_keys
+        and isinstance(e.meta, dict) and e.meta.get("type") == "character"
+        and id_counts[e.id] == 1
+    }
     valid_records: list[dict] = []
     issues: list[dict] = []
     total = 0
@@ -189,9 +198,13 @@ def analyze_claims(sources) -> tuple[list[dict], list[dict], dict]:
                                 f"属性 slot={slot!r} 非首版 location，无法判断"))
             if not subject_id.strip():
                 reasons.append(("missing_subject", CLAIMS_META_KEY, "未指定对照人物（缺 subject_id），无法判断"))
-            elif subject_id not in unique_ids:
-                reasons.append(("unknown_subject", CLAIMS_META_KEY,
-                                f"subject_id `{subject_id}` 未指向唯一已保存卡片，无法判断"))
+            elif subject_id not in character_ids:
+                if subject_id in unique_card_ids:
+                    reasons.append(("subject_not_character", CLAIMS_META_KEY,
+                                    f"subject_id `{subject_id}` 不是人物（character）卡，不能充当人物主体"))
+                else:
+                    reasons.append(("unknown_subject", CLAIMS_META_KEY,
+                                    f"subject_id `{subject_id}` 未指向唯一已保存人物卡，无法判断"))
             if not at.strip():
                 reasons.append(("missing_at", CLAIMS_META_KEY, "未填写明确时点（at 为空），无法判断"))
             if not value.strip():
@@ -200,6 +213,8 @@ def analyze_claims(sources) -> tuple[list[dict], list[dict], dict]:
             line, qcount = _claim_line_and_count(text, body, quote)
             if not quote:
                 reasons.append(("quote_missing", "body", "未填写引文，无法定位，需重新选择"))
+            elif not quote.strip():
+                reasons.append(("quote_blank", "body", "引文仅含空白字符，不能作为设定依据，需重新选择原文"))
             elif qcount == 0:
                 reasons.append(("quote_missing", "body", "引文在本卡正文中已找不到，需重新定位（原标注保留）"))
             elif qcount > 1:
@@ -248,6 +263,9 @@ def analyze_claims(sources) -> tuple[list[dict], list[dict], dict]:
     return conflicts, issues, stats
 
 
+RULE_FIELD_MAP = {"CA401": "canon_refs", "CA402": "canon_refs", "CA102": "status"}
+
+
 def _serialize_rule_finding(f, sources) -> dict:
     card_id = None
     path = f.entry
@@ -259,18 +277,18 @@ def _serialize_rule_finding(f, sources) -> dict:
         if e.id and e.id == f.entry and card_id is None:
             card_id = e.id
             path = e.rel
-    field = "frontmatter"
-    line = 1
-    if card_id is not None:
+    field = None
+    line = None
+    mapped_field = RULE_FIELD_MAP.get(f.rule)
+    if card_id is not None and mapped_field is not None:
+        field = mapped_field
         try:
             raw_text, _ = decode_text(Path(sources.root, path).read_bytes())
             m = FRONTMATTER_RE.match(raw_text)
             if m is not None:
-                fm_start_line = 2  # 第 1 行是 ---
                 for idx, fm_line in enumerate(m.group(1).splitlines()):
-                    if fm_line.startswith("canon_refs:"):
-                        field = "canon_refs"
-                        line = fm_start_line + idx
+                    if fm_line.lstrip().startswith(mapped_field + ":"):
+                        line = 2 + idx
                         break
         except OSError:
             pass
@@ -283,6 +301,13 @@ def _serialize_rule_finding(f, sources) -> dict:
 
 
 def build_author_audit(root: Path, *, include_claims: bool = True, world_result=None) -> dict:
+    """审计已存文件的一致性视图：整段短世界事务内读取，返回前释放，不写盘。"""
+    with store_write.world_transaction(Path(root)):
+        return _build_author_audit_locked(
+            root, include_claims=include_claims, world_result=world_result)
+
+
+def _build_author_audit_locked(root: Path, *, include_claims: bool, world_result) -> dict:
     root = Path(root)
     result = world_result if world_result is not None else run_unified(root)
     sources = result.views.sources

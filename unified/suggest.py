@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from store import write as store_write
 from unified.author import read_author_card
 
 PROTOCOL_NAME = "openai-chat-completions"
@@ -126,12 +127,20 @@ def _validate_request_shape(data) -> tuple[int, dict] | None:
 
 
 def _prepare_material(root: Path, data: dict):
-    """核对来源卡当前版本与选段原文；返回内部映射或 HTTP 错误（此时尚未联网）。"""
+    """选材在短本地世界事务读段内一次读完并核对；返回前已释放锁，绝不跨网络持锁。"""
+    with store_write.world_transaction(Path(root)):
+        return _prepare_material_locked(root, data)
+
+
+def _prepare_material_locked(root: Path, data: dict):
     subject_id = data["subject_id"]
     subj_card, subj_err = read_author_card(root, subject_id)
     if subj_card is None:
         status, obj = subj_err
         return None, _err(status, obj.get("code", "card_unreadable"), obj.get("error", "人物卡不可读"))
+    if subj_card["type"] != "character":
+        return None, _err(400, "subject_not_character",
+                          f"建议主体必须是人物（character）卡，`{subject_id}` 当前类型为 {subj_card['type']!r}；未发送任何模型请求")
 
     watched = {subject_id: subj_card["revision"]}
     temp_segments = []
@@ -281,9 +290,9 @@ def _validate_candidates(content: str, prep: dict):
             if seg_id not in temp_map:
                 return _invalid_output("unknown_segment",
                                        f"模型引用了本次未提供的片段编号 `{seg_id}`，已拒绝整条建议")
-            if not q or q not in temp_map[seg_id]:
+            if not q or not q.strip() or q not in temp_map[seg_id]:
                 return _invalid_output("fabricated_quote",
-                                       "模型给出的引文不是对应已选片段中的原文子串（疑似伪引文），已拒绝整条建议")
+                                       "模型给出的引文为空、仅含空白字符或不是对应已选片段中的原文子串，已拒绝整条建议")
             ev_out.append({"segment_id": seg_id, "quote": q, "source_id": seg_source[seg_id]})
         out_cands.append({
             "action": action, "cost": cost, "assumption": assumption,
@@ -293,11 +302,13 @@ def _validate_candidates(content: str, prep: dict):
 
 
 def _is_stale(root: Path, watched: dict) -> bool:
-    for src_id, old_rev in watched.items():
-        card, err = read_author_card(root, src_id)
-        if card is None or err is not None or card["revision"] != old_rev:
-            return True
-    return False
+    """返回前本地短读锁重验首次依赖版本；网络等待期间从不调用也不持锁。"""
+    with store_write.world_transaction(Path(root)):
+        for src_id, old_rev in watched.items():
+            card, err = read_author_card(root, src_id)
+            if card is None or err is not None or card["revision"] != old_rev:
+                return True
+        return False
 
 
 def _envelope_base(request_id: str, model: str, deduplicated: bool) -> dict:
@@ -355,6 +366,38 @@ def _owner_suggest(root: Path, data: dict, cfg: dict, prep: dict, model: str) ->
     return 200, obj
 
 
+def _replay_from_cache(root: Path, entry: dict, request_id: str) -> tuple[int, dict]:
+    """同版缓存/唤醒返回前重核首次请求实际依赖的全部卡片版本（含未选段的人物卡）。"""
+    status = entry["status"]
+    resp = entry["response"]
+    if status == 200 and resp.get("status") in ("ok", "insufficient"):
+        if _is_stale(root, entry["watched"]):
+            stale_obj = {
+                "title": resp.get("title", "人物可能会考虑"),
+                "footer": resp.get("footer", "尚未发生"),
+                "label": resp.get("label", "尚未发生"),
+                "render": resp.get("render", "plain_text"),
+                "notes": list(resp.get("notes") or []),
+                "request_id": request_id,
+                "deduplicated": True,
+                "status": "stale",
+                "ok": False,
+                "stale": True,
+                "usable": False,
+                "candidates": [],
+                "reason": None,
+                "notice": "自首次请求以来人物或所选来源资料已被修改，缓存结果已过期不可使用；请用新请求号重新发起。",
+                "event_written": False,
+                "world_written": False,
+                "card_modified": False,
+                "meta": {**dict(resp.get("meta") or {}), "result_state": "stale"},
+            }
+            return 200, stale_obj
+    out = dict(resp)
+    out["deduplicated"] = True
+    return status, out
+
+
 def handle_author_suggest(root: Path, data, cfg: dict | None, registry_lock: threading.Lock,
                           registry: dict) -> tuple[int, dict]:
     root = Path(root)
@@ -394,7 +437,7 @@ def handle_author_suggest(root: Path, data, cfg: dict | None, registry_lock: thr
             owner = False
         else:
             entry = {"state": "in_flight", "fp": fp, "event": threading.Event(),
-                     "status": None, "response": None}
+                     "status": None, "response": None, "watched": dict(prep["watched"])}
             registry[request_id] = entry
             event = entry["event"]
             owner = True
@@ -402,9 +445,7 @@ def handle_author_suggest(root: Path, data, cfg: dict | None, registry_lock: thr
     if not owner:
         if not event.wait(timeout=timeout + 20.0):
             return _err(504, "model_timeout", "等待同一在途建议完成超时，未重复发起模型调用")
-        obj = dict(entry["response"])
-        obj["deduplicated"] = True
-        return entry["status"], obj
+        return _replay_from_cache(root, entry, request_id)
 
     fallback = _err(500, "suggest_internal_error", "建议处理内部异常，未写入世界或卡片；本次未自动重试")
     status, obj = fallback

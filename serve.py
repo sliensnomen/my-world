@@ -241,20 +241,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._static(path)
         return self._json(404, {"error": f"没有这个路由: {path}", "routes": ROUTES})
 
-    def _author_require_unified(self):
-        if not self._is_unified():
-            return self._json(409, {
-                "ok": False, "code": "unified_required", "unified": False,
-                "error": "作者接口仅用于统一世界；旧格式世界不自动迁移、不写标记。请沿用原有 "
-                         "/api/entry/<id> 编辑入口，或新建统一世界副本",
-                "legacy_edit_endpoint": "/api/entry/<id>",
-            })
-        return None
+    def _author_require_unified(self) -> bool:
+        """返回 True 表示已拒绝并写出唯一响应，调用方必须立即结束处理。"""
+        if self._is_unified():
+            return False
+        self._json(409, {
+            "ok": False, "code": "unified_required", "unified": False,
+            "error": "作者接口仅用于统一世界；旧格式世界不自动迁移、不写标记。请沿用原有 "
+                     "/api/entry/<id> 编辑入口，或新建统一世界副本",
+            "legacy_edit_endpoint": "/api/entry/<id>",
+        })
+        return True
 
     def _author_get_card(self, entry_id: str):
-        guard = self._author_require_unified()
-        if guard is not None:
-            return guard
+        if self._author_require_unified():
+            return None
         from unified.author import read_author_card
         card, err = read_author_card(self.server.wgp_root, entry_id)
         if card is None:
@@ -263,9 +264,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, card)
 
     def _author_audit(self):
-        guard = self._author_require_unified()
-        if guard is not None:
-            return guard
+        if self._author_require_unified():
+            return None
         from unified.author import build_author_audit
         query = parse_qs(urlparse(self.path).query)
         include_claims = (query.get("claims", ["on"])[0] != "off")
@@ -622,6 +622,15 @@ class Handler(BaseHTTPRequestHandler):
     def _write_http_result(self, action: str, result, ok_code: int):
         errors = [finding for finding in result.findings
                   if finding.level == "error"]
+        if result.code == 1 and result.error and result.error.startswith("rollback_conflict"):
+            return self._finish(action, 409, {
+                "code": "rollback_conflict",
+                "error": result.error,
+                "rolled_back": False,
+                "findings": [{"rule": f.rule, "level": f.level,
+                              "entry": f.entry, "message": f.message}
+                             for f in errors],
+            })
         if errors:
             return self._finish(action, 422, {
                 "error": "审计不通过，已回滚",
