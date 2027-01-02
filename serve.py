@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import html
 import json
 import os
 import sys
@@ -66,6 +67,22 @@ def contract_headers(status: dict | None = None) -> dict:
     return headers
 
 WEB_DIR = HERE / "web"
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _loopback_netloc_ok(netloc: str) -> bool:
+    """netloc（Host 头或 Origin.netloc）是否为无 userinfo、合法端口的回环地址。"""
+    if not netloc or "@" in netloc:
+        return False
+    try:
+        u = urlparse("//" + netloc)
+        _ = u.port
+        hname = (u.hostname or "").lower()
+    except ValueError:
+        return False
+    return u.path == "" and hname in _LOOPBACK_HOSTNAMES
+
+
 ROUTES = ["/", "/api/health", "/api/world", "/api/timeline", "/api/entry/<id>",
           "/api/raw/<path>", "/api/git/status", "/api/git/log",
           "/api/git/diff", "/api/git/branches", "/web/..."]
@@ -143,7 +160,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
         headers = contract_headers()
         if extra:
             headers.update(extra)
@@ -189,9 +205,22 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 路由 -----------------------------------------------------------
 
+    def _check_loopback_host(self) -> bool:
+        """校验 Host 头在回环白名单内；不通过时写出唯一 403 响应并返回 False。"""
+        if _loopback_netloc_ok(self.headers.get("Host") or ""):
+            return True
+        self._json(403, {
+            "code": "forbidden_host",
+            "error": "Host 头必须是本机回环地址（127.0.0.1 / localhost / [::1]，可带端口）；"
+                     "拒绝非回环 Host 以防 DNS 重绑定",
+        })
+        return False
+
     def do_GET(self):  # noqa: N802 （http.server 的命名）
         from unified.config import ConfigError as UnifiedConfigError
 
+        if not self._check_loopback_host():
+            return
         try:
             return self._do_GET()
         except UnifiedConfigError as exc:
@@ -304,6 +333,8 @@ class Handler(BaseHTTPRequestHandler):
         预检，光靠 CORS 响应头挡不住（任意网页都能替用户写卡），所以在这里挡。
         `--token` 再加一道 Bearer 凭据；`--write-log` 把每次写的结果记一行。
         """
+        if not self._check_loopback_host():
+            return
         path = unquote(urlparse(self.path).path)
         self._req_id = None  # keep-alive 会复用 handler 实例，别把上一笔的 id 记进日志
         action = {"/api/entry": "entry", "/api/event": "event",
@@ -436,7 +467,9 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").strip().lower()
         if not host or not parts.netloc:
             return False
-        return parts.scheme in ("http", "https") and parts.netloc.lower() == host
+        return (parts.scheme in ("http", "https")
+                and _loopback_netloc_ok(parts.netloc)
+                and parts.netloc.lower() == host)
 
     def _read_json(self, action: str):
         raw_len = self.headers.get("Content-Length")
@@ -674,17 +707,18 @@ class Handler(BaseHTTPRequestHandler):
         return self._write_http_result(action, result, 200)
 
     def do_OPTIONS(self):  # noqa: N802
-        # 浏览器的 CORS 预检打的就是 OPTIONS。以前没有这个方法 → 501 + HTML 错误页，
-        # 预检失败，前端连 GET 都发不出去。写模式下必须把 POST 列进去，否则
-        # 「同源页面能写、跨源页面预检后却写不了」自相矛盾。
+        # 同源 /web 本不需要 CORS；预检只对与当前 Host 同源的 Origin 回显 ACAO，
+        # 跨源或跨端口预检一律不发 ACAO（浏览器因此不会放行跨源读取/写入）。
+        if not self._check_loopback_host():
+            return
         writable = bool(getattr(self.server, "wgp_writable", False))
         methods = "GET, HEAD, OPTIONS" + (", POST" if writable else "")
         origin = self.headers.get("Origin")
         self.send_response(204)
         self.send_header("Allow", methods)
-        self.send_header("Access-Control-Allow-Origin", origin or "*")
-        if origin:
-            self.send_header("Vary", "Origin")
+        if origin and self._same_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", methods)
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("Access-Control-Max-Age", "86400")
@@ -770,16 +804,19 @@ class Handler(BaseHTTPRequestHandler):
         c = data["counts"]
         rows = "".join(
             f"<tr><td><code>{r}</code></td></tr>" for r in ROUTES)
-        html = f"""<!doctype html>
+        world_name = html.escape(self.server.wgp_root.name, quote=True)
+        pv = html.escape(str(data["protocol_version"]), quote=True)
+        cv = html.escape(str(data["contract_version"]), quote=True)
+        html_doc = f"""<!doctype html>
 <html lang="zh"><meta charset="utf-8">
 <title>WGP 接口</title>
 <style>body{{font:15px/1.6 system-ui,sans-serif;max-width:44rem;margin:3rem auto;padding:0 1rem}}
 code{{background:#f2f2f2;padding:.1em .3em;border-radius:3px}}td{{padding:.2rem 0}}</style>
 <h1>WGP 接口</h1>
-<p>世界：<code>{self.server.wgp_root.name}</code>（目录本身不对外显示）</p>
+<p>世界：<code>{world_name}</code>（目录本身不对外显示）</p>
 <p>{c['entries']} 个条目（{c['unparsed']} 个读不出来）｜{c['relations']} 条边（{c['dangling']} 条指不到人）｜
 {c['errors']} 错误 / {c['warnings']} 警告</p>
-<p>协议 <code>{data['protocol_version']}</code>，数据合同 <code>{data['contract_version']}</code></p>
+<p>协议 <code>{pv}</code>，数据合同 <code>{cv}</code></p>
 <table>{rows}</table>
 <p>默认只读；<code>--writable</code> 时额外开放 <code>POST /api/entry</code>（写卡）、
 <code>POST /api/event</code>（记账）、<code>POST /api/status</code>（升格/降级）；
@@ -791,7 +828,7 @@ code{{background:#f2f2f2;padding:.1em .3em;border-radius:3px}}td{{padding:.2rem 
 <code>/web/index.html</code> 打开，和接口同源。</p>
 </html>
 """.encode("utf-8")
-        return self._send(200, html, "text/html; charset=utf-8")
+        return self._send(200, html_doc, "text/html; charset=utf-8")
 
 
 def make_server(root: Path, host: str, port: int, packs=(), extra_known=frozenset(),

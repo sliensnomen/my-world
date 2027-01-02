@@ -59,6 +59,24 @@ class HistoryManager:
     def create_root(self, source, *, history_id=None, execution_rules=(), visibility_rules=(),
                     policy=None, feedback_rules=(), origin="author", reason="",
                     designation="candidate", author_locked=False, switch=False) -> Branch:
+        src_rt = source.runtime if isinstance(source, CognitionEngine) else source
+        if isinstance(src_rt, Runtime):
+            unbacked = []
+            for delta in src_rt.overrides():
+                if getattr(delta, "origin", None) != "executor":
+                    continue
+                ref = getattr(delta, "ref", None)
+                record = src_rt.execution_lookup(ref) if (ref and hasattr(src_rt, "execution_lookup")) else None
+                backed = record is not None and any(
+                    d.axis == delta.axis and d.subject == delta.subject and d.value == delta.value
+                    for d in record.deltas)
+                if not backed:
+                    unbacked.append((delta.axis, delta.subject, ref))
+            if unbacked:
+                raise BranchStateError(
+                    f"拒绝收编缺少执行账本支撑或值与账本不符的 executor 孤儿覆盖层 {unbacked}："
+                    "请改用含账本的 ExecutionSnapshot / HistorySnapshot 恢复，裸快照不得直接建可运行根历史")
+
         identity = new_history_id() if history_id is None else as_history_id(history_id)
         self._ensure_new(identity)
         self._ensure_designation_allowed(designation, switch)

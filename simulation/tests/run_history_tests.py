@@ -2883,6 +2883,69 @@ def check_h114():
         assert diff is None, f"字段 T08 跨进程恢复后与内存全量参照不一致 path={diff and diff[0]} subject={diff and diff[1]} ref={diff and diff[2]}"
 
 
+def check_h115_orphan_executor_override_rejected():
+    from simulation.runtime import create_runtime_from_snapshot
+    from simulation.execution import EffectiveWorld
+    from simulation.execution.snapshot import ExecutionSnapshot
+
+    with tempfile.TemporaryDirectory() as tmp:
+        source, _ = make_rt(Path(tmp))
+        transfer(source, "ev-h115-live", receiver="wangwu")
+        assert source.execution_count() == 1, f"字段 h115_setup 正式事件应入账：{source.execution_count()}"
+        assert EffectiveWorld(source).effective("custodian", "tongdeng").value == "wangwu"
+
+        # 正对照 A：带完整账本的源 Runtime 可直接建根
+        mgr_direct = HistoryManager()
+        root_direct = mgr_direct.create_root(
+            source, history_id="h115-direct", execution_rules=[CustodyTransferRule()])
+        assert root_direct.lifecycle == "active"
+        assert EffectiveWorld(root_direct.runtime).effective("custodian", "tongdeng").value == "wangwu"
+
+        # 正对照 B：ExecutionSnapshot（含执行账本）恢复后建根与恢复值均正确
+        exec_rt = ExecutionSnapshot.capture(source, source.execution_records()).restore()
+        assert exec_rt.execution_count() == 1
+        mgr_exec = HistoryManager()
+        root_exec = mgr_exec.create_root(
+            exec_rt, history_id="h115-exec", execution_rules=[CustodyTransferRule()])
+        assert root_exec.lifecycle == "active"
+        assert EffectiveWorld(root_exec.runtime).effective("custodian", "tongdeng").value == "wangwu"
+
+        # 反例 A：PR02 裸快照（不含执行账本）恢复出的覆盖层是孤儿，create_root 必须拒绝且不留分支
+        bare_rt = create_runtime_from_snapshot(source.snapshot(snapshot_id="h115-bare"))
+        assert bare_rt.execution_count() == 0 and bare_rt.override("custodian", "tongdeng") is not None
+        mgr_bad = HistoryManager()
+        err_a = None
+        try:
+            mgr_bad.create_root(bare_rt, history_id="h115-bare-root",
+                                execution_rules=[CustodyTransferRule()])
+        except BranchStateError as e:
+            err_a = e
+        assert err_a is not None, "字段 h115_bare_root_rejected 裸快照孤儿覆盖竟被 create_root 收编"
+        assert mgr_bad.branches() == (), f"字段 h115_no_side_effect 拒绝后管理器不应残留分支：{mgr_bad.branches()}"
+        assert "executor" in str(err_a) or "账本" in str(err_a), str(err_a)
+
+        # 反例 B：账本无对应值（覆盖层与账本 delta 不一致）同样拒绝
+        from simulation.runtime.deltas import StateDelta
+        # 用伪造 Snapshot 构造值不一致：覆盖值为非账本记录的值，账本只证明 wangwu
+        from simulation.runtime import Snapshot as _Snap
+        fake_delta = StateDelta("tongdeng", "custodian", "zhaoliu", "executor", "伪造", None, "ev-h115-live")
+        base_snap = source.snapshot(snapshot_id="h115-base-for-forge")
+        forged = _Snap.build(
+            snapshot_id="h115-forged", created_at="2026-01-01T00:00:00Z",
+            origin=base_snap.origin, source_fingerprint=base_snap.source_fingerprint,
+            base_state_text=base_snap.base_state_text(), clock=base_snap.clock(),
+            overrides=(fake_delta,), changes=(fake_delta,))
+        forged_rt = create_runtime_from_snapshot(forged)
+        mgr_f = HistoryManager()
+        err_b = None
+        try:
+            mgr_f.create_root(forged_rt, history_id="h115-forged-root",
+                              execution_rules=[CustodyTransferRule()])
+        except BranchStateError as e:
+            err_b = e
+        assert err_b is not None, "字段 h115_mismatch_rejected 值与账本不符的 executor 覆盖未被拒绝"
+        assert mgr_f.branches() == ()
+
 CHECKS = [
     ("H01 历史身份显式值与同类型转换", check_h01),
     ("H02 非法历史身份拒绝", check_h02),
@@ -3003,6 +3066,7 @@ CHECKS = [
     ("H112 冻结恢复与规则资格差分", check_h112),
     ("H113 切换与恢复失败回滚差分", check_h113),
     ("H114 跨进程恢复后分叉对照", check_h114),
+    ("H115 拒绝孤儿 executor 覆盖收编且正式恢复正对照放行", check_h115_orphan_executor_override_rejected),
 ]
 
 

@@ -164,7 +164,7 @@ print(len(registry.get("demo-tpl", 1).nodes), tpl.digest()[:12], eff.to_send_kwa
 ### 测试分级与套件实测（代码提交 `e2105afc529b` 上的 `.py` 实测，后续仅改 README）
 
 - `simulation/tests/run_planning_tests.py`：字面量 `CHECKS` 共 **42 项（P01–P42）**，全部通过；调度器 AST 精确预期识别 **42** 个唯一用例；文件内只有一处 `print(f"PASS {name}")` 形式的通过打印。支持 `PLANNING_CASE_ID`、`PLANNING_FILTER` 及 CI/`-O` 守卫（P33 用真实子进程逐项验证非零退出）。
-- `python3 -B tools/check.py module planning`：**6 套共 463 PASS / 0 FAIL**（规划 42 + 动力 102 + 机会 46 + 认知 83 + 执行 71 + 历史 119），H71 为原规模 `full-100x100`。
+- `python3 -B tools/check.py module planning`：**6 套共 464 PASS / 0 FAIL**（规划 42 + 动力 102 + 机会 46 + 认知 83 + 执行 71 + 历史 120），H71 为原规模 `full-100x100`。
 - `python3 -B tools/check.py fast`：**9 套共 633 PASS / 0 FAIL**（原 8 套 591 + 规划 42），`tools/check.py`、CI 工作流、`CONTRIBUTING.md` 与磁盘仿真入口四方清单对账通过。
 - 双 Python 完整 L3（19 套）与 GitHub CI 四项在最终提交上的实测结果见 PR 正文（随提交后 CI 一并回填）。
 
