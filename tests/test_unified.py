@@ -1589,6 +1589,7 @@ def check_oc03_full_body_restart_and_no_excerpt_fallback():
         root = Path(td) / "临时 世界"
         _init_unified_direct(root, "试写")
         with running_server(root, writable=True) as base:
+            session = get_json(base, "/api/health")["session"]
             data = dict(id="new", type="character", title="无名骑士", body="")
             for bad in [dict(title=" "), dict(body=None), dict(body=3), dict(type="background")]:
                 assert _http_json(base, "POST", "/api/author/cards", {**data, **bad})[0] == 400
@@ -1601,6 +1602,11 @@ def check_oc03_full_body_restart_and_no_excerpt_fallback():
         path = root / saved["path"]
         path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes().replace(b"\n", b"\r\n"))
         with running_server(root, writable=True) as base:
+            stale = {"X-World-Session": session}
+            for method, route, payload in [("GET", "/api/world", None),
+                                            ("POST", "/api/author/cards", {**data, "id": "lost"})]:
+                status, result = _http_json(base, method, route, payload, headers=stale)
+                assert status == 409 and result["code"] == "world_changed"
             assert _author_get(base, "new")["body"] == ""
             card = _author_get(base, "snow")
             assert card["body"] == rich

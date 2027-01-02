@@ -565,7 +565,7 @@ def _author_error(status: int, code: str, error: str, **extra) -> AuthorWriteRes
 
 
 def author_create_card(root: Path, data: dict) -> AuthorWriteResult:
-    """作者新建 background/character：初次正文非空，claims 映射 x-oc-claims，不建 canon_refs。"""
+    """作者新建 background/character：背景初次正文非空，人物可显式留空，claims 映射 x-oc-claims，不建 canon_refs。"""
     root = Path(root)
     if not isinstance(data, dict):
         return _author_error(400, "invalid_write", "请求体必须是 JSON 对象")

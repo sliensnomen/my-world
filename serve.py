@@ -38,6 +38,7 @@ import json
 import os
 import sys
 import threading
+import secrets
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -217,10 +218,18 @@ class Handler(BaseHTTPRequestHandler):
         })
         return False
 
+    def _same_world_session(self):
+        session = self.headers.get("X-World-Session")
+        if session is None or session == self.server.world_session:
+            return True
+        self._json(409, {"code": "world_changed",
+                         "error": "服务已重启或世界已切换，请复制草稿后重新打开世界"})
+        return False
+
     def do_GET(self):  # noqa: N802 （http.server 的命名）
         from unified.config import ConfigError as UnifiedConfigError
 
-        if not self._check_loopback_host():
+        if not self._check_loopback_host() or not self._same_world_session():
             return
         try:
             return self._do_GET()
@@ -235,10 +244,15 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             return self._index()
         if path == "/api/health":
+            from unified.config import load_world_config
             data = self._export()
+            root = self.server.wgp_root
+            display = load_world_config(root).name if self._is_unified() else root.name
             return self._json(200, {
                 "ok": True,
                 "world": self.server.wgp_root.name,
+                "display_name": display or root.name,
+                "session": self.server.world_session,
                 "protocol_version": data["protocol_version"],
                 "contract_version": data["contract_version"],
                 "counts": data["counts"],
@@ -372,7 +386,7 @@ class Handler(BaseHTTPRequestHandler):
         预检，光靠 CORS 响应头挡不住（任意网页都能替用户写卡），所以在这里挡。
         `--token` 再加一道 Bearer 凭据；`--write-log` 把每次写的结果记一行。
         """
-        if not self._check_loopback_host():
+        if not self._check_loopback_host() or not self._same_world_session():
             return
         path = unquote(urlparse(self.path).path)
         self._req_id = None  # keep-alive 会复用 handler 实例，别把上一笔的 id 记进日志
@@ -803,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):  # noqa: N802
         # 同源 /web 本不需要 CORS；预检只对与当前 Host 同源的 Origin 回显 ACAO，
         # 跨源或跨端口预检一律不发 ACAO（浏览器因此不会放行跨源读取/写入）。
-        if not self._check_loopback_host():
+        if not self._check_loopback_host() or not self._same_world_session():
             return
         writable = bool(getattr(self.server, "wgp_writable", False))
         methods = "GET, HEAD, OPTIONS" + (", POST" if writable else "")
@@ -951,6 +965,7 @@ def make_server(root: Path, host: str, port: int, packs=(), extra_known=frozense
     if not packs:
         packs, extra_known = canonlint.load_packs([])
     httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.world_session = secrets.token_hex(16)
     httpd.wgp_root = root.resolve()            # type: ignore[attr-defined]
     httpd.wgp_packs = tuple(packs)             # type: ignore[attr-defined]
     httpd.wgp_extra_known = extra_known        # type: ignore[attr-defined]
