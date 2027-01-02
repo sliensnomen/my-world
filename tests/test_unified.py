@@ -1584,6 +1584,46 @@ def check_oc02_unified_init_no_overwrite_legacy_unmigrated():
 
 
 def check_oc03_full_body_restart_and_no_excerpt_fallback():
+    from unified.suggest import _prepare_material
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "临时 世界"
+        _init_unified_direct(root, "试写")
+        with running_server(root, writable=True) as base:
+            session = get_json(base, "/api/health")["session"]
+            data = dict(id="new", type="character", title="无名骑士", body="")
+            for bad in [dict(title=" "), dict(body=None), dict(body=3), dict(type="background")]:
+                assert _http_json(base, "POST", "/api/author/cards", {**data, **bad})[0] == 400
+            for cid in ["new", "twin"]:
+                assert _http_json(base, "POST", "/api/author/cards", {**data, "id": cid})[0] == 201
+            assert _http_json(base, "POST", "/api/author/cards", data)[0] == 409
+            rich = "\n    风雪🌨\n北港  \n\n"
+            st, saved = _http_json(base, "POST", "/api/author/cards", {**data, "id": "snow", "body": rich})
+            assert st == 201 and saved["body"] == rich
+        path = root / saved["path"]
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes().replace(b"\n", b"\r\n"))
+        with running_server(root, writable=True) as base:
+            stale = {"X-World-Session": session}
+            for method, route, payload in [("GET", "/api/world", None),
+                                            ("POST", "/api/author/cards", {**data, "id": "lost"})]:
+                status, result = _http_json(base, method, route, payload, headers=stale)
+                assert status == 409 and result["code"] == "world_changed"
+            assert _author_get(base, "new")["body"] == ""
+            card = _author_get(base, "snow")
+            assert card["body"] == rich
+            quote = "    风雪🌨\n北港  "
+            seg = dict(source_id="snow", source_revision=card["revision"], quote=quote)
+            assert _prepare_material(root, dict(subject_id="new", situation="雪", segments=[seg]))[1] is None
+            claim = dict(id="snow-at", subject_id="new", slot="location", at="冬至", value="北港", quote=quote)
+            before = path.read_bytes()
+            for change in [dict(title="雪"), dict(claims=[claim]), dict(body=rich + "    尾  ")]:
+                st, card = _http_json(base, "POST", "/api/author/cards/snow",
+                                      dict(expected_revision=card["revision"], **change))
+                assert st == 200 and card["body"] == change.get("body", rich), card
+                after = path.read_bytes()
+                index = 0 if "body" in change else 1
+                assert after.split(b"\r\n---\r\n")[index] == before.split(b"\r\n---\r\n")[index]
+                before = after
+            assert not _http_json(base, "GET", "/api/author/audit")[1]["claim_issues"]
     acc = _oc_acceptance()
     long_body = "她是掌柜。" * 200 + "末行记号"
     assert len(long_body) == 1004

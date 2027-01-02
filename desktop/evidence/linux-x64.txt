@@ -1,0 +1,65 @@
+模式: full | 覆盖: full-regression | H71 规模: full-100x100
+提交: e39a57f2b3a232e8584553b3cb6d5e909725ba18 | 调度器 Python: 3.14.10 (/usr/bin/python3) | 测试解释器 Python: 3.14.10 (/usr/bin/python3)
+计划脚本: ['tests/run_tests.py', 'tests/test_schema.py', 'tests/test_store.py', 'tests/test_serve.py', 'tests/test_docs.py', 'tests/test_unified.py', 'tests/test_write_parity.py', 'tools/tests/run_check_tests.py', 'simulation/tests/run_tests.py', 'simulation/tests/run_runtime_tests.py', 'simulation/tests/run_execution_tests.py', 'simulation/tests/run_cognition_tests.py', 'simulation/tests/run_history_tests.py', 'simulation/tests/run_dependency_tests.py', 'simulation/tests/run_opportunity_tests.py', 'simulation/tests/run_motivation_tests.py', 'simulation/tests/run_planning_tests.py', 'simulation/tests/run_scheduling_tests.py', 'spine/tests/run_tests.py', 'classlint/tests/run_tests.py']
+实际执行脚本 (20): ['tests/run_tests.py', 'tests/test_schema.py', 'tests/test_store.py', 'tests/test_serve.py', 'tests/test_docs.py', 'tests/test_unified.py', 'tests/test_write_parity.py', 'tools/tests/run_check_tests.py', 'simulation/tests/run_tests.py', 'simulation/tests/run_runtime_tests.py', 'simulation/tests/run_execution_tests.py', 'simulation/tests/run_cognition_tests.py', 'simulation/tests/run_history_tests.py', 'simulation/tests/run_dependency_tests.py', 'simulation/tests/run_opportunity_tests.py', 'simulation/tests/run_motivation_tests.py', 'simulation/tests/run_planning_tests.py', 'simulation/tests/run_scheduling_tests.py', 'spine/tests/run_tests.py', 'classlint/tests/run_tests.py']
+  - tests/run_tests.py: rc=0 耗时=95.874s PASS行=121 FAIL行=0
+  - tests/test_schema.py: rc=0 耗时=0.462s PASS行=12 FAIL行=0
+  - tests/test_store.py: rc=0 耗时=28.595s PASS行=42 FAIL行=0
+  - tests/test_serve.py: rc=0 耗时=6.754s PASS行=40 FAIL行=0
+  - tests/test_docs.py: rc=0 耗时=1.293s PASS行=15 FAIL行=0
+  - tests/test_unified.py: rc=0 耗时=55.523s PASS行=58 FAIL行=0
+  - tests/test_write_parity.py: rc=0 耗时=2.712s PASS行=9 FAIL行=0
+  - tools/tests/run_check_tests.py: rc=0 耗时=134.847s PASS行=10 FAIL行=0
+  - simulation/tests/run_tests.py: rc=0 耗时=3.401s PASS行=65 FAIL行=0
+  - simulation/tests/run_runtime_tests.py: rc=0 耗时=2.863s PASS行=57 FAIL行=0
+  - simulation/tests/run_execution_tests.py: rc=0 耗时=4.370s PASS行=71 FAIL行=0
+  - simulation/tests/run_cognition_tests.py: rc=0 耗时=4.269s PASS行=83 FAIL行=0
+  - simulation/tests/run_history_tests.py: rc=0 耗时=19.436s PASS行=120 FAIL行=0
+  - simulation/tests/run_dependency_tests.py: rc=0 耗时=1.479s PASS行=48 FAIL行=0
+  - simulation/tests/run_opportunity_tests.py: rc=0 耗时=14.418s PASS行=46 FAIL行=0
+  - simulation/tests/run_motivation_tests.py: rc=0 耗时=17.586s PASS行=102 FAIL行=0
+  - simulation/tests/run_planning_tests.py: rc=0 耗时=26.838s PASS行=42 FAIL行=0
+  - simulation/tests/run_scheduling_tests.py: rc=0 耗时=82.041s PASS行=53 FAIL行=0
+  - spine/tests/run_tests.py: rc=0 耗时=1.190s PASS行=5 FAIL行=0
+  - classlint/tests/run_tests.py: rc=0 耗时=0.902s PASS行=51 FAIL行=0
+合计墙钟脚本耗时: 504.851s | PASS 行 1050 / FAIL 行 0 | 替代项: 无 | 跳过项: 无
+
+159.0.8154.112 linux x64
+PASS empty character, service restart, long text and whitespace
+PASS real claims, source selection, split, revision conflict and reload
+PASS namesakes, feedback download, no suggestion traffic
+PASS delayed real response, switching, equivalent 125/150% viewports
+PASS composition guard, offline failure, cancelled close, disk reconciliation
+PASS stale session same port and ID, read-only, legacy
+
+   Compiling canonlint-desktop v0.1.0 (desktop)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.90s
+   Compiling canonlint-desktop v0.1.0 (desktop)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.11s
+     Running unittests src/main.rs (target/debug/build/canonlint-desktop/db5bcc89198549af/out/canonlint_desktop-db5bcc89198549af)
+
+running 5 tests
+test tests::world_name_accepts_normal_names ... ok
+test tests::pick_port_stays_in_range ... ok
+test tests::world_name_rejects_unsafe_names ... ok
+test tests::example_does_not_overwrite_edits ... ok
+test tests::world_path_must_look_like_world ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Checking canonlint-desktop v0.1.0 (desktop)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.04s
+runtime 目录：/tmp/mw-runtime
+已复制应用源码：/tmp/mw-runtime/app
+复用缓存：<cache>/cpython-3.12.16+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+便携 Python 已就绪：/tmp/mw-runtime/python/bin/python3
+安装 pyyaml： /tmp/mw-runtime/python/bin/python3 -m pip install …
+pyyaml 已装到：/tmp/mw-runtime/site-packages
+已裁剪 pip/tk/idle/头文件等开发件
+完成。runtime 总大小约 134.9 MB
+已创建统一世界：/tmp/tmpi2qj38z0/My World 试写（model: unified，layout: entries）
+{'rule_errors': 0, 'rule_warnings': 0, 'rule_infos': 0, 'claim_conflicts': 1, 'claim_issues': 0, 'claims_total': 2, 'claims_valid': 2}
+self-test: world=My World 试写 api=http://127.0.0.1:17800 health_ok=true detail=None
+已验证运行时、独立示例与作者入口 x86_64-unknown-linux-gnu
+
+b76d2a3a3a95d803048daf224ff5824b7cd6fcb3575573e2eba53e32c90e2a2e  desktop/target/debug/canonlint-desktop

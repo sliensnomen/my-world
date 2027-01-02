@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 500 360" stroke="#ae8c51" fill="none" stroke-width=".8">
+<defs>
+<pattern id="h" width="4" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(32)"><path d="M0 0V5"/></pattern>
+<pattern id="l" width="7" height="3" patternUnits="userSpaceOnUse"><path d="M0 0H7"/></pattern>
+<path id="star" fill="#ae8c51" d="M0 -9Q0 0 6 0Q0 0 0 9Q0 0 -6 0Q0 0 0 -9"/>
+<g id="wave"><path d="M38 272H470M83 276H416M118 280H472M158 285H319M355 285H482M255 289H398M104 289H190"/></g>
+</defs>
+<circle cx="271" cy="175" r="153"/><circle cx="271" cy="175" r="144" stroke-dasharray="1 5" stroke-width="5"/>
+<circle cx="271" cy="175" r="130" opacity=".6"/>
+<ellipse cx="271" cy="168" rx="220" ry="78" transform="rotate(-25 271 168)"/>
+<path d="M271 9V83M255 31H287M237 119H306M271 157V180M84 170H450" opacity=".6"/>
+<circle cx="271" cy="119" r="34" fill="url(#l)"/><path fill="#b99558" d="M273 85A34 34 0 1 0 305 118A29 29 0 0 1 273 85"/>
+<use xlink:href="#star" x="271" y="30"/><use xlink:href="#star" x="167" y="118"/><use xlink:href="#star" x="384" y="100"/><use xlink:href="#star" x="424" y="170"/><use xlink:href="#star" x="118" y="170"/>
+<path d="M32 266L88 244L127 239L206 174L229 198L239 194L271 226L297 209L344 152L363 177L375 179L423 221L450 211L500 250" stroke-width="1.4"/>
+<path fill="url(#h)" d="M32 266L88 244L127 239L206 174L180 222L190 216L131 266ZM202 266L278 229L297 209L344 152L332 194L337 191L278 266ZM344 266L387 239L450 211L414 251L433 244L415 266Z"/>
+<path fill="url(#l)" d="M131 266L197 229L211 207L245 234L304 248L358 202L398 237L327 266ZM429 266L472 235L500 244V266Z"/>
+<path d="M206 174L209 192L219 201L234 220M344 152L350 184L374 207M153 230L123 247L65 266M186 252L211 236L238 249L262 251M309 212L287 243M421 236L449 217"/>
+<use xlink:href="#wave"/><use xlink:href="#wave" transform="translate(70 89) scale(.75)"/><use xlink:href="#wave" transform="translate(121 153) scale(.55)"/>
+</svg>

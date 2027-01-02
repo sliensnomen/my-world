@@ -510,9 +510,10 @@ def _p1_embedded_summary_in_fail_message_case():
     names = _p1_names()
     rest = [n for n in names if tc.case_id_of(n) != "H71"]
     embedded = "FAIL H71 探针: dict={'stdout_tail': '1 项检查 | 全部通过\\n'}\n"
-    out = embedded + _pass_lines_for(rest) + "\n\n119 项检查 | 1 项失败\n"
+    total = len(names)
+    out = embedded + _pass_lines_for(rest) + f"\n\n{total} 项检查 | 1 项失败\n"
     rec = tc.evaluate_suite_result(HIST_SCRIPT, rc=1, stdout=out, stderr="", seconds=0.1, mode="full")
-    assert rec["summary_total"] == 119 and rec["summary_failed"] == 1, \
+    assert rec["summary_total"] == total and rec["summary_failed"] == 1, \
         f"字段 p1_summary_line_anchored 汇总解析误吃内嵌字符串：{rec['summary_total']}/{rec['summary_failed']}"
     assert "suite_summary_contradiction" not in _fields_of(rec) and "suite_summary_count_mismatch" not in _fields_of(rec), \
         f"字段 p1_embedded_no_false_contradiction 内嵌文本造成假矛盾：{rec['problems']}"

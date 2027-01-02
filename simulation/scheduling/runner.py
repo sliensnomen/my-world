@@ -79,6 +79,11 @@ class WorldRunner:
             raise SchedulingInputError(f"字段 manager_type start 的 manager 必须是 HistoryManager：{type(manager).__name__}")
         if not isinstance(config, RunnerConfig):
             raise SchedulingInputError(f"字段 config_type start 的 config 必须是 RunnerConfig：{type(config).__name__}")
+        if config.session_config.review_budget is not None:
+            raise SchedulingInputError(
+                "字段 review_budget_unsupported runner 暂不支持内层半审议预算 review_budget"
+                "（半审议尚无内部续审唤醒源，会把未完成审议折叠成普通回合改变正式历史），"
+                "请保持 review_budget=None；待续审唤醒实现后开放")
         try:
             branch = manager.get(history_id)
         except Exception as e:

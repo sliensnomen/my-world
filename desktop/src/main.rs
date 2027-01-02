@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct RecentWorld {
@@ -55,6 +56,7 @@ fn apply_python_env(cmd: &mut Command, rt: &RuntimePaths) {
         cmd.env("PYTHONPATH", joined);
     }
     cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
 }
 
 fn resolve_runtime_with(resource_dir: Option<PathBuf>) -> Result<RuntimePaths, String> {
@@ -329,7 +331,7 @@ fn validate_world(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn open_world(
+async fn open_world(
     app: tauri::AppHandle,
     state: tauri::State<'_, DesktopState>,
     path: String,
@@ -337,14 +339,16 @@ fn open_world(
     let _opening = state.opening.lock().map_err(|_| "状态锁坏了".to_string())?;
     let world_path = PathBuf::from(&path);
     let name = validate_world_path(&world_path)?;
-    stop_child(&state);
-    if let Ok(mut label) = state.world_label.lock() {
-        *label = None;
-    }
-    for (label, win) in app.webview_windows() {
-        if label == "world" || label.starts_with("world-") {
-            let _ = win.close();
+    if let Some(label) = state
+        .world_label
+        .lock()
+        .map_err(|_| "窗口状态不可用")?
+        .as_ref()
+    {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.set_focus();
         }
+        return Err("请先保存并关闭当前世界，再打开其他世界。".into());
     }
     let resource_dir = app.path().resource_dir().ok();
     let rt = resolve_runtime_with(resource_dir)?;
@@ -356,7 +360,19 @@ fn open_world(
     if let Ok(mut p) = state.port.lock() {
         *p = Some(port);
     }
-    let url_str = format!("http://127.0.0.1:{port}/web/index.html");
+    let unified = match check_health(port) {
+        Ok(value) => value,
+        Err(e) => {
+            stop_child(&state);
+            return Err(e);
+        }
+    };
+    let page = if unified {
+        "author/index.html"
+    } else {
+        "index.html"
+    };
+    let url_str = format!("http://127.0.0.1:{port}/web/{page}");
     let url: tauri::Url = url_str.parse().map_err(|e| format!("本地地址非法：{e}"))?;
     let n = {
         let mut seq = state.seq.lock().map_err(|_| "状态锁坏了".to_string())?;
@@ -365,9 +381,9 @@ fn open_world(
     };
     let label = format!("world-{n}");
     let build = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(url))
-        .title(format!("canonlint · {name}"))
+        .title(format!("My World · {name}"))
         .inner_size(1320.0, 880.0)
-        .min_inner_size(900.0, 600.0)
+        .min_inner_size(420.0, 480.0)
         .build();
     if let Err(e) = build {
         stop_child(&state);
@@ -394,10 +410,6 @@ fn open_world(
 #[tauri::command]
 fn stop_world(app: tauri::AppHandle, state: tauri::State<'_, DesktopState>) -> Result<(), String> {
     let _opening = state.opening.lock().map_err(|_| "状态锁坏了".to_string())?;
-    stop_child(&state);
-    if let Ok(mut label) = state.world_label.lock() {
-        *label = None;
-    }
     for (label, win) in app.webview_windows() {
         if label == "world" || label.starts_with("world-") {
             let _ = win.close();
@@ -407,7 +419,12 @@ fn stop_world(app: tauri::AppHandle, state: tauri::State<'_, DesktopState>) -> R
 }
 
 #[tauri::command]
-fn create_world(app: tauri::AppHandle, parent: String, name: String) -> Result<String, String> {
+async fn create_world(
+    app: tauri::AppHandle,
+    parent: String,
+    name: String,
+    example: Option<bool>,
+) -> Result<String, String> {
     validate_world_name(&name)?;
     let name = name.trim();
     let parent_path = PathBuf::from(&parent);
@@ -420,7 +437,9 @@ fn create_world(app: tauri::AppHandle, parent: String, name: String) -> Result<S
     }
     let rt = resolve_runtime_with(app.path().resource_dir().ok())?;
     let mut cmd = Command::new(&rt.python);
-    cmd.arg(&rt.cli).arg("init").arg(&target);
+    cmd.arg(&rt.cli)
+        .args(["init", "--unified", "--name", name])
+        .arg(&target);
     cmd.current_dir(&rt.workdir);
     apply_python_env(&mut cmd, &rt);
     cmd.stdin(Stdio::null())
@@ -441,12 +460,44 @@ fn create_world(app: tauri::AppHandle, parent: String, name: String) -> Result<S
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    if example.unwrap_or(false) {
+        copy_example(&target)?;
+    }
     Ok(target.to_string_lossy().to_string())
+}
+
+fn copy_example(root: &Path) -> Result<(), String> {
+    for (kind, file, body) in [
+        ("character", "deng.md", include_str!("../example/deng.md")),
+        ("character", "tides.md", include_str!("../example/tides.md")),
+    ] {
+        let dir = root.join("entries").join(kind);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::File::create_new(dir.join(file))
+            .and_then(|mut f| f.write_all(body.as_bytes()))
+            .map_err(|e| format!("示例复制未完成，已保留新目录：{e}"))?;
+    }
+    Ok(())
+}
+
+fn check_health(port: u16) -> Result<bool, String> {
+    let response = http_get(port, "/api/health")?;
+    let (_, body) = response.split_once("\r\n\r\n").ok_or("服务响应不完整")?;
+    let health: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    if health["ok"] != true || health["writable"] != true {
+        return Err("世界服务未就绪或不可写".into());
+    }
+    health["unified"]
+        .as_bool()
+        .ok_or_else(|| "无法识别世界格式".into())
 }
 
 fn http_get(port: u16, path: &str) -> Result<String, String> {
     let mut stream =
         TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("连不上 {port}：{e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
     write!(
         stream,
         "GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
@@ -491,14 +542,15 @@ fn self_test(world_arg: Option<String>) -> i32 {
     };
     match spawn_world_server(&rt, &world) {
         Ok((mut child, port, api_url)) => {
-            let health = http_get(port, "/api/health");
-            let ok = match &health {
-                Ok(body) => {
-                    body.contains("protocol_version")
-                        && body.replace(' ', "").contains("\"writable\":true")
-                }
-                Err(_) => false,
-            };
+            let health = check_health(port).and_then(|unified| {
+                let path = if unified {
+                    "/web/author/index.html"
+                } else {
+                    "/web/index.html"
+                };
+                http_get(port, path).map(|_| unified)
+            });
+            let ok = health.is_ok();
             eprintln!(
                 "self-test: world={name} api={api_url} health_ok={ok} detail={:?}",
                 health.err()
@@ -555,6 +607,19 @@ mod tests {
     }
 
     #[test]
+    fn example_does_not_overwrite_edits() {
+        let root =
+            std::env::temp_dir().join(format!("雾海 示例-{}-{}", std::process::id(), now_secs()));
+        fs::create_dir(&root).unwrap();
+        copy_example(&root).unwrap();
+        let file = root.join("entries/character/deng.md");
+        fs::write(&file, "修订").unwrap();
+        assert!(copy_example(&root).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "修订");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn pick_port_stays_in_range() {
         if let Ok(p) = pick_port() {
             assert!((17800..17820).contains(&p), "端口越界：{p}");
@@ -581,6 +646,40 @@ fn main() {
             create_world
         ])
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label().starts_with("world-") {
+                    api.prevent_close();
+                    let win = window.clone();
+                    window
+                        .dialog()
+                        .message(
+                            "关闭会舍弃尚未保存的修改。需要保存时，请返回工作台按 Ctrl / ⌘ + S。",
+                        )
+                        .title("关闭世界？")
+                        .buttons(MessageDialogButtons::OkCancelCustom(
+                            "舍弃并关闭".into(),
+                            "返回工作台".into(),
+                        ))
+                        .show(move |discard| {
+                            if discard {
+                                let _ = win.destroy();
+                            }
+                        });
+                } else if window.label() == "library"
+                    && window
+                        .app_handle()
+                        .webview_windows()
+                        .keys()
+                        .any(|k| k.starts_with("world-"))
+                {
+                    api.prevent_close();
+                    window
+                        .dialog()
+                        .message("请先保存并关闭世界窗口。")
+                        .title("My World")
+                        .show(|_| {});
+                }
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 let label = window.label().to_string();
                 let app = window.app_handle();
@@ -618,5 +717,5 @@ fn main() {
             }
         })
         .run(tauri::generate_context!())
-        .expect("canonlint desktop 启动失败");
+        .expect("My World 启动失败");
 }

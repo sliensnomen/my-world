@@ -2624,6 +2624,44 @@ def check_r11_conflict_reschedule_invariant_across_budget():
         f"字段 reschedule_diff_at_valid 不同生效时刻的连续改期应合法依次生效：deliver_at={d3.deliver_at}"
 
 
+def check_sg01_runner_rejects_non_none_review_budget():
+    doc = _load_pr10_json()
+    env = dict(doc["defaults"])
+    mgr, br, rcfg, schedule = sfx.build_lamp_setup(env, history_id="sg01-review-budget")
+    assert rcfg.session_config.review_budget is None
+
+    # start 拒绝 0、1、3 等非 None 预算：抛参数错 SchedulingInputError 且不留活动 runner 占位
+    for rb in (0, 1, 3):
+        bad_cfg = replace(rcfg, session_config=replace(rcfg.session_config, review_budget=rb))
+        err = _expect_exc(
+            SchedulingInputError,
+            lambda bad_cfg=bad_cfg: WorldRunner.start(mgr, str(br.history_id), config=bad_cfg, schedule=schedule),
+            f"SG01_start_rejects_review_budget_{rb}")
+        assert "review_budget" in str(err), str(err)
+
+    # 正对照：被拒绝的尝试没有留下占用该分支的活动 runner，默认 None 配置随后可正常启动与运行
+    runner = WorldRunner.start(mgr, str(br.history_id), config=rcfg, schedule=schedule)
+    rep = runner.run_until(env["until"], budget=2000)
+    assert rep.now == env["until"], f"字段 SG01_default_none_continues 默认预算应正常跑到终点：{rep.now}"
+
+    # restore_runner 对非 None review_budget 同样在任何恢复写入前抛 SchedulingInputError
+    import types
+    fake_bundle = types.SimpleNamespace(
+        plan_bundle=types.SimpleNamespace(config_snapshot={"review_budget": 1}))
+    err_r = _expect_exc(
+        SchedulingInputError,
+        lambda: restore_runner(mgr, br, fake_bundle),
+        "SG01_restore_rejects_review_budget")
+    assert "review_budget" in str(err_r), str(err_r)
+    # 正对照：在独立分支上以默认 review_budget=None 短跑后保存检查点，restore_runner 正常恢复接管
+    mgr2, br2, rcfg2, schedule2 = sfx.build_lamp_setup(env, history_id="sg01-restore-positive")
+    r2 = WorldRunner.start(mgr2, str(br2.history_id), config=rcfg2, schedule=schedule2)
+    r2.run_until(1, budget=500)
+    bundle2 = r2.save_runner_checkpoint()
+    assert bundle2.plan_bundle.config_snapshot.get("review_budget") is None
+    restored2 = restore_runner(mgr2, br2, bundle2)
+    assert restored2 is not r2 and restored2.session is not None
+
 CHECKS = [
     ('Q01 ExternalInput 三类构造深冻结与往返一致', check_q01_external_input_freeze_and_roundtrip),
     ('Q02 ExternalInput 非法时间极性参数拒绝', check_q02_external_input_invalid_rejected),
@@ -2677,6 +2715,7 @@ CHECKS = [
     ('R09 外部输入登记四点时序（改期接入前中后与未来）', check_r09_enqueue_timing_four_points),
     ('R10 投递受阻二轮零预算插入顺序与幂等边界', check_r10_enqueue_delivery_rules_extended_cases),
     ('R11 同刻冲突改期拒绝不受计算预算影响', check_r11_conflict_reschedule_invariant_across_budget),
+    ("SG01 runner 拒绝非 None review_budget 止血且默认配置正对照通过", check_sg01_runner_rejects_non_none_review_budget),
 ]
 
 

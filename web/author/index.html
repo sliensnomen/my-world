@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>My World</title>
+    <link rel="stylesheet" href="shell.css" />
+  </head>
+  <body>
+    <header>
+      <button id="toggle" title="目录" aria-label="目录">
+        <svg
+          width="20"
+          height="20"
+          viewBox="0 0 20 20"
+          stroke="currentColor"
+          fill="none"
+        >
+          <path d="M2 3H18V17H2ZM8 3V17M4 7H6M4 10H6" />
+        </svg>
+      </button>
+      <button id="home" title="世界首页">
+        <span class="gold">✧</span> My World
+      </button>
+      <span id="name"></span><span class="space"></span>
+      <button id="audit">设定检查</button
+      ><button id="theme" title="切换明暗" aria-label="切换明暗">◐</button
+      ><button id="more" aria-label="更多选项">•••</button>
+    </header>
+    <div id="desk">
+      <nav>
+        <button id="cover">世界首页</button>
+        <div id="tree"></div>
+        <a href="../index.html">旧版工具 ↗</a>
+      </nav>
+      <main>
+        <section id="welcome">
+          <div id="hero">
+            <div class="star">✧</div>
+            <small>THE WORLD OF</small>
+            <h1>正在打开世界</h1>
+            <div id="start"></div>
+          </div>
+        </section>
+      </main>
+      <aside hidden>
+        <div class="line">
+          <h2>设定检查</h2>
+          <button id="closeAudit" aria-label="关闭检查">×</button>
+        </div>
+        <div id="report"></div>
+      </aside>
+    </div>
+    <dialog>
+      <div class="line">
+        <h2></h2>
+        <button id="close" aria-label="关闭">×</button>
+      </div>
+      <div id="content"></div>
+    </dialog>
+    <div id="toast" role="alert" hidden></div>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
