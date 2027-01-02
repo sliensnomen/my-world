@@ -9,6 +9,7 @@ import uuid
 from simulation import Status
 from simulation.execution import ExecutionEngine
 from simulation.execution.effective import EffectiveValue, EffectiveWorld
+from simulation.execution.rule_identity import rule_impl_signature
 
 from .audit import AuditTrail, ExpansionRecord
 from .dependencies import DependencyGraph, RuleDependency
@@ -125,6 +126,7 @@ class AnalysisContext:
         self._audit = AuditTrail()
         self._merger = EvidenceMerger(self, _UNSET)
         self._engines = {}
+        self._canonical_rules = {}
         self._version = 0
 
     @property
@@ -227,11 +229,15 @@ class AnalysisContext:
     def audit_records(self):
         return self._audit.records()
 
+    def _new_child_context(self, history_ref) -> "AnalysisContext":
+        """fork 的子上下文工厂钩子：子类重写它以保留子类类型与自身规则配置。"""
+        return AnalysisContext(history_ref, runtime=self._runtime, world_state=self._world_state,
+                               rule_dependencies=self._rule_dependencies.values(),
+                               visibility_dependencies=self._visibility_dependencies.values(),
+                               origin_id=self._origin_id)
+
     def fork(self, history_ref) -> "AnalysisContext":
-        child = AnalysisContext(history_ref, runtime=self._runtime, world_state=self._world_state,
-                                rule_dependencies=self._rule_dependencies.values(),
-                                visibility_dependencies=self._visibility_dependencies.values(),
-                                origin_id=self._origin_id)
+        child = self._new_child_context(history_ref)
         child._specs = dict(self._specs)
         child._assumptions = dict(self._assumptions)
         child._assumption_tokens = dict(self._assumption_tokens)
@@ -370,19 +376,25 @@ class AnalysisContext:
             return JointResolution(ValueState.UNSATISFIABLE, (), tuple(unresolved), True, "联合约束无可行解")
         return JointResolution(ValueState.RESOLVED, combinations, tuple(unresolved), True, "")
 
-    def _engine(self, rule):
-        key = (rule.rule_id, rule.version, rule.event_type)
+    def _engine_and_canonical_rule(self, rule):
+        """按规则实现签名分桶缓存：同实现实例共享 canonical 规则与执行器，同身份异实现各自独立。"""
+        key = rule_impl_signature(rule)
         if key not in self._engines:
             self._engines[key] = ExecutionEngine(self._runtime, rules=[rule])
-        return self._engines[key]
+            self._canonical_rules[key] = rule
+        return self._engines[key], self._canonical_rules[key]
+
+    def _engine(self, rule):
+        return self._engine_and_canonical_rule(rule)[0]
 
     def _event_outcome(self, rule, proposal, assignment, include_observation=False, visibility=None, reads=None,
                        stage="current") -> dict:
         read_list = reads if reads is not None else []
         world = _ContextWorld(self, assignment, read_list, stage=stage)
-        vr = self._engine(rule).validate(proposal, world=world)
+        engine, canonical_rule = self._engine_and_canonical_rule(rule)
+        vr = engine.validate(proposal, world=world)
         legal = True if vr.verdict == "valid" else (False if vr.verdict == "rejected" else None)
-        effects = tuple((effect.axis, effect.subject, effect.value) for effect in rule.effects(proposal, world)) if vr.verdict == "valid" else ()
+        effects = tuple((effect.axis, effect.subject, effect.value) for effect in canonical_rule.effects(proposal, world)) if vr.verdict == "valid" else ()
         observations = {}
         observation_status = {}
         if include_observation and visibility is not None:

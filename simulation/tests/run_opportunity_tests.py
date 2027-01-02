@@ -2244,7 +2244,7 @@ def check_o49_engine_requires_opportunity_context():
     pr = prop(actor="li", receiver="wang")
     act = handoff_ref()
 
-    # 普通 PR06 AnalysisContext 里先运行宽松规则污染其 _engines 缓存（复现审计入口一前提）
+    # 普通 PR06 AnalysisContext 即便各自独立跑宽松规则，也仍因非 OpportunityContext 类型被 PR07 拒绝
     plain_ctx = AnalysisContext("h-root", runtime=rt, origin_id="base")
     loose_res = plain_ctx.evaluate_event(LooseCustodyRule(), pr, dependency=dep)
     assert loose_res.records and all(rec.outcome["verdict"] == "valid" for rec in loose_res.records), \
@@ -2311,6 +2311,68 @@ def check_o50_explicit_registry_rule_consistency():
         "字段 O50_registry_mismatch_zero_spend 注册表冲突拒绝必须发生在求值前且不耗预算"
 
 
+def check_o51_opportunity_context_fork_preserves_subclass_and_registry():
+    from simulation.opportunity import RuleConflictError
+    from dataclasses import replace as _replace
+    normal = CustodyTransferRule()
+    rt = custody_runtime("li", 5)
+    ctx = OpportunityContext("h-root", runtime=rt, origin_id="base", rules=[normal])
+    assert isinstance(ctx, OpportunityContext)
+
+    child = ctx.fork("h-root")
+    assert isinstance(child, OpportunityContext), f"字段 o51_fork_type fork 应保留 OpportunityContext，实际 {type(child).__name__}"
+    assert hasattr(child, "_pr07_rule_impls") and normal.rule_id in child._pr07_rule_impls, "字段 o51_fork_registry 子上下文未复制规则实现表"
+    assert child is not ctx and child._pr07_rule_impls is not ctx._pr07_rule_impls
+
+    # fork 后的子上下文能直接被 PR07 OpportunityEngine 接受并正常查询与复用
+    dep = RuleDependency.from_event_rule(normal, complete=True)
+    eng = OpportunityEngine(scope=handoff_scope(), ctx=child, event_rules=[normal])
+    r = eng.query_action(handoff_ref(), normal, prop(actor="li", receiver="wang"), dependency=dep)
+    assert r is not None and eng.require_current(r) is r, f"字段 o51_fork_query_usable fork 后查询不可复用：{r}"
+
+    # 子上下文规则表与父隔离：子上下文加其他规则不影响父，冲突实现仍被子上下文拒绝且不污染父
+    # 用一个不同 rule_id/event_type 的合法规则实例测试子表独立性
+    extra = type("ExtraRule", (CustodyTransferRule,), {
+        "rule_id": "other-sg-rule", "event_type": "other-sg-type",
+    })()
+    child.register_rule_implementation(extra)
+    assert extra.rule_id in child._pr07_rule_impls and extra.rule_id not in ctx._pr07_rule_impls
+
+    _expect_raises(RuleConflictError,
+                   lambda: child.register_rule_implementation(LooseCustodyRule()),
+                   "o51_child_still_rejects_conflicting_impl")
+    # 拒绝冲突后原规则查询仍可复用
+    assert eng.require_current(r) and eng.query_action(
+        handoff_ref(), normal, prop(actor="li", receiver="wang"), dependency=dep).premise_verdict == r.premise_verdict
+
+    # 正对照：普通 PR06 AnalysisContext.fork 仍返回普通 AnalysisContext
+    from simulation.dependency import AnalysisContext as _AC
+    plain_child = _AC("h-plain", runtime=custody_runtime("li", 5)).fork("h-plain2")
+    assert type(plain_child) is _AC and plain_child.history_ref == "h-plain2"
+
+
+def check_o52_pr07_strict_single_impl_authority_unchanged():
+    from simulation.opportunity import RuleConflictError
+    normal = CustodyTransferRule()
+    loose = LooseCustodyRule()
+    rt = custody_runtime("li", 5)
+    ctx = OpportunityContext("h-root", runtime=rt, origin_id="base",
+                             rule_dependencies=[RuleDependency.from_event_rule(normal, complete=True)])
+    dep = RuleDependency.from_event_rule(normal, complete=True)
+    pr = prop(actor="li", receiver="wang")
+
+    # 首次登记 normal 后，同身份异实现经公开查询/引擎入口一律抛 RuleConflictError
+    r0 = ctx.evaluate_event(normal, pr, dependency=dep)
+    assert r0.records and all(rec.outcome["verdict"] == "valid" for rec in r0.records)
+    _expect_raises(RuleConflictError, lambda: ctx.evaluate_event(loose, pr, dependency=dep),
+                   "o52_strict_evaluate_rejects_loose")
+    _expect_raises(RuleConflictError, lambda: ctx._engine(loose), "o52_strict_engine_rejects_loose")
+    assert len(ctx._engines) == 1, f"字段 o52_single_engine_cached 严格上下文只应缓存一份 canonical 执行器：{len(ctx._engines)}"
+    # 同实现新实例复用同一 canonical 引擎，不污染缓存
+    r1 = ctx.evaluate_event(CustodyTransferRule(), pr, dependency=dep)
+    assert len(ctx._engines) == 1 and r1.records and all(rec.outcome["verdict"] == "valid" for rec in r1.records)
+    assert r0.records[0].outcome == r1.records[0].outcome
+
 CHECKS = [
     ("O49 引擎只接受 OpportunityContext 拒绝旧上下文", check_o49_engine_requires_opportunity_context),
     ("O50 显式规则注册表与引擎实现一致性核验", check_o50_explicit_registry_rule_consistency),
@@ -2358,6 +2420,8 @@ CHECKS = [
     ("实验 B 港口行会拒绝权与真实 T4 投递", check_experiment_b_full),
     ("实验 C 接线表统一策略与换名对应", check_experiment_c_full),
     ("实验 D 真实 PR03 至 PR06 贯通", check_experiment_d_integration),
+    ('O51 fork 保留 OpportunityContext 子类与规则实现表隔离', check_o51_opportunity_context_fork_preserves_subclass_and_registry),
+    ('O52 PR07 严格单一规则实现登记与 canonical 缓存不退化', check_o52_pr07_strict_single_impl_authority_unchanged),
 ]
 
 

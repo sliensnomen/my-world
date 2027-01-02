@@ -33,8 +33,8 @@ subject_input = build_subject_input(branch.cognition.view_for("li"), known_metho
   1. 结构性范围外（动作类型未在 `scope.declared_actions`、阶段与 `scope.stage` 不符、`scope.rule_versions` 声明的规则 ID 缺失或版本不等于规则对象版本）直接返回 `in_scope=False`、`completion="unsupported"`、`quantifier="undetermined"`。
   2. 身份不自洽（`action.actor != proposal.actor`、映射后 `event_type` 与提案或规则不符、`proposal.rule_version != rule.version`、参与者/客体/提案参数值不符，或出现既无显式映射也不在提案字段中的动作参数）抛类型化异常 `ActionBindingError`（属于 `OpportunityError`）。参数名不同的适配器用 `ProposalBinding(event_type_map=..., param_map=...)` 声明 `participant` / `object_index` / `param` / `location` 映射；也可指定 `rule_id` 绑定。
   3. 主体与时间范围外（动作主体不在 `scope.subjects` 中，或分析时点超过 `scope.horizon`）返回范围外 `unsupported`。
-- **规则实现权威与缓存隔离（`RuleConflictError`）**：PR06 基类的执行器缓存按 `(rule_id, version, event_type)` 存键。`OpportunityContext` 通过 `register_rule_implementation`（或构造参数 `rules=`）登记唯一权威规则对象，`OpportunityEngine` 构造时把 `event_rules` 注册进上下文（同时构造 `registry` 或默认由 `event_rules` 构建）。上下文的 `_engine`、`evaluate_event`/`evaluate_observation` 和 `_event_outcome` 都会先把规则对象规范化为该登记实例再验证，并对同一 `rule_id` 下 `type` 或 `preconditions`/`check_inputs`/`effects` 函数不同的对象抛 `RuleConflictError`——在验证前抛出，零事件求值、零预算消耗，因此「先正常后宽松」与「先宽松后正常」不会改变正常规则判定。同一规则类的新实例允许使用（内部仍用规范实例执行）；共享上下文的第二个引擎若注册冲突实现也会抛错。机会记录保存 `rule_impl`（实现类路径），`is_current` 一并核对。
-- **上下文类型与显式注册表双入口封闭**：`OpportunityEngine` 只接受 `OpportunityContext`，构造时传入普通 PR06 `AnalysisContext` 直接抛 `ScopeError`（不改 PR06，避免普通上下文里先跑其他规则实现污染其 `_engines` 缓存）；即便引擎私有 `_ctx` 被替换成普通上下文，查询（`_check_ctx_bound`）抛 `ScopeError`、`is_current` 返回 `False`。显式传入的 `registry` 与 `event_rules` 中同事件类型的规则在构造时必须满足 `rule_id`、`version` 一致且 `_same_rule_impl` 通过，否则抛 `RuleConflictError`；`query_action` 在预算扣除与 PR06 求值前再核一次 `_assert_registry_rule_consistent`（冲突零求值零预算）；`is_current` 除 ID 与版本外也对 `registry.get(...)` 的结果核对 `_same_rule_impl`，所以注册表被换成同 ID/版本的另一实现后，旧记录 `is_current=False`、`require_current` 抛 `StaleOpportunityError`。
+- **规则实现权威与缓存隔离（`RuleConflictError`）**：PR06 基类的执行器缓存已按规则实现签名分桶（同实现共享、不同实现各自隔离且 `validate`/`effects` 同源）。PR07 在此基础上采用更严格的单一实现权威：`OpportunityContext` 通过 `register_rule_implementation`（或构造参数 `rules=`）登记唯一权威规则对象，`OpportunityEngine` 构造时把 `event_rules` 注册进上下文（同时构造 `registry` 或默认由 `event_rules` 构建）。上下文的 `_engine`、`evaluate_event`/`evaluate_observation` 和 `_event_outcome` 都会先把规则对象规范化为该登记实例再验证，并对同一 `rule_id` 下 `type` 或 `preconditions`/`check_inputs`/`effects` 函数不同的对象抛 `RuleConflictError`——在验证前抛出，零事件求值、零预算消耗，因此「先正常后宽松」与「先宽松后正常」不会改变正常规则判定。同一规则类的新实例允许使用（内部仍用规范实例执行）；共享上下文的第二个引擎若注册冲突实现也会抛错。机会记录保存 `rule_impl`（实现类路径），`is_current` 一并核对。
+- **上下文类型与显式注册表双入口封闭**：`OpportunityEngine` 只接受 `OpportunityContext`，构造时传入普通 PR06 `AnalysisContext` 直接抛 `ScopeError`（普通 PR06 上下文虽已不再发生跨实现缓存污染，但缺少 PR07 单一权威登记约束，PR07 仍按类型门禁拒绝）；即便引擎私有 `_ctx` 被替换成普通上下文，查询（`_check_ctx_bound`）抛 `ScopeError`、`is_current` 返回 `False`。显式传入的 `registry` 与 `event_rules` 中同事件类型的规则在构造时必须满足 `rule_id`、`version` 一致且 `_same_rule_impl` 通过，否则抛 `RuleConflictError`；`query_action` 在预算扣除与 PR06 求值前再核一次 `_assert_registry_rule_consistent`（冲突零求值零预算）；`is_current` 除 ID 与版本外也对 `registry.get(...)` 的结果核对 `_same_rule_impl`，所以注册表被换成同 ID/版本的另一实现后，旧记录 `is_current=False`、`require_current` 抛 `StaleOpportunityError`。
 - **行动参数双向完整性**：默认要求提案 `participants` 的每个角色与 `objects` 的每个客体都由 `ActionRef.params`（或 `param_map` 显式映射）提供且值一致，不能只遍历已给的参数单向检查。省略 `receiver` 的「李成交接灯」无法同时借不同接收者提案返回 `valid`/`rejected`（直接抛 `ActionBindingError` 且不耗预算）；完整提供时不同接收者的 `ActionRef.key()` 必不相同。`ProposalBinding` 提供三类显式声明：`identity_params`（必须出现在动作参数中的额外必需身份参数，如提案 `params` 中的键）、`non_identity_params`（免除映射到提案字段的适配器附加参数名；这些名字仍在 `ActionRef.key()` 中）、`non_identity_proposal_fields`（免除必须由动作参数提供的提案字段，如载体对象 `exog` 或非身份参与者角色）。`identity_params` 与 `non_identity_params` 或与 `param_map` 重叠会在构造时报 `ScopeError`。
 - **horizon 单位与生效点**：`AnalysisScope.horizon` 是与世界时钟同单位的**绝对时间终点**（不是相对跨度）。生效于提案分析时点 `proposal.at`（`at` 未给时取当前世界时钟 `now`）；`t_at > horizon` 判为范围外。实验 A 的 T1–T3 是场景决策时点，终局目标探针统一在分析截面时钟 T5 评估（提案 `at=5`、`horizon=5`）。
 - **机会窗口 `Window` 与未知窗口时间**：记录起止、端点是否包含、持续时长 `duration` 与期限类型 `deadline_basis`（`departure` 看启动时刻，`arrival` 看启动+持续后的到达时刻）。窗口时间未知（`proposal.at` 与当前时钟都不可得）时 `OpportunityRecord.window_open` 为 `None` 而不是 `False`，不会直接认定窗口已关闭，`quantifier` 保持 `undetermined`。
@@ -150,20 +150,20 @@ subject_input = build_subject_input(branch.cognition.view_for("li"), known_metho
 
 ## 维护地图
 
-测试证据均在 `simulation/tests/run_opportunity_tests.py`（46 项检查：`O01`–`O14`、`O20`–`O25`、`O28`、`O29`、`O31`–`O50` 与 `实验 A`–`实验 D`，唯一编号、字面 `CHECKS` 表，支持 `case opportunity <编号>` 精确匹配）：
+测试证据均在 `simulation/tests/run_opportunity_tests.py`（48 项检查：`O01`–`O14`、`O20`–`O25`、`O28`、`O29`、`O31`–`O52` 与 `实验 A`–`实验 D`，唯一编号、字面 `CHECKS` 表，支持 `case opportunity <编号>` 精确匹配）：
 
 | 要改什么 | 主要代码 | 测试证据 |
 |---|---|---|
 | 行动标识、参数绑定映射与窗口 | `model.py` | O20、O21、O35、O47、O05 |
 | 范围声明、horizon 单位 | `scope.py` | O20、O25、O35 |
 | 三栏记录、条件矩阵、共同摘要与深冻结 | `records.py`、`engine.py` | O22、O23、O39 |
-| 查询绑定/范围校验、规则实现权威与上下文/注册表入口、预算与前提分栏、rebind、视图复用 | `engine.py` | O24、O25、O35、O37、O38、O41、O46–O50、O11 |
+| 查询绑定/范围校验、规则实现权威与上下文/注册表入口、预算与前提分栏、rebind、fork 与视图复用 | `engine.py` | O24、O25、O35、O37、O38、O41、O46–O52、O11 |
 | 四视角、考虑时点/Both、社会规则占位与参数 | `perspectives.py` | O28、O36、O40、O08、O10 |
 | 主体侧菜单、可见参数指纹与集合/顺序/主观比较 | `subject.py` | O03、O04、O29、O40 |
 | 有限前缀比较、确定缺失 vs 未展开、共享前缀预算 | `compare.py` | O01、O02、O06、O07、O14、O32、O42 |
 | 实验 A/B/C 独立参照（禁导 PR07） | 测试侧 `simulation/tests/opportunity_reference.py` | 实验 A–C、O01–O14、O43、O44 |
 | 场景适配器与 R7 条件决策前缀模块 | 测试侧 `simulation/tests/opportunity_candidate.py` | 实验 A–D、O41、O43、O44、O45 |
 
-首轮与复审新增用例分工（O46/O47/O48 为复审 P1/P2/P3）：O35（绑定/范围/horizon/未知窗口）、O36（同动作四视角与错配负例、社会主体隔离）、O37（四类依赖与 rebind/origin）、O38（规则注册表与视图指纹复用入口）、O39（条件矩阵与深冻结）、O40（考虑时点/Both/版本与菜单比较契约）、O41（共享组合与作用域预算、局部/全局覆盖分离）、O42（确定缺失 vs 未展开、已证差异与默认时间/主体核对）、O43（途中两段账变异、按需档案 0 预取、真实二次运输拒绝）、O44（行会消息因果三类独立变异与乙完整信念）、O45（条件赋值覆盖、图可达性与真实故障终局保持三项分离验证）；O46（规则实现注册权威、冲突实现拒绝、同类新实例放行与 `rule_impl` 绑定）、O47（参与者/客体反向完整性、`identity_params` 与两类非身份声明）、O48（部分出现条件不进共同摘要、预算不足整体前提 `None` 而局部判断保留）；复审追加 O49（引擎拒绝普通 `AnalysisContext`、普通旧上下文先跑宽松规则不影响 PR07、`_ctx` 替换防护）、O50（显式 `registry` 与 `event_rules` 实现冲突构造即拒、求值前零预算拦截、旧记录 `require_current` 拒绝）。
+首轮与复审新增用例分工（O46/O47/O48 为复审 P1/P2/P3）：O35（绑定/范围/horizon/未知窗口）、O36（同动作四视角与错配负例、社会主体隔离）、O37（四类依赖与 rebind/origin）、O38（规则注册表与视图指纹复用入口）、O39（条件矩阵与深冻结）、O40（考虑时点/Both/版本与菜单比较契约）、O41（共享组合与作用域预算、局部/全局覆盖分离）、O42（确定缺失 vs 未展开、已证差异与默认时间/主体核对）、O43（途中两段账变异、按需档案 0 预取、真实二次运输拒绝）、O44（行会消息因果三类独立变异与乙完整信念）、O45（条件赋值覆盖、图可达性与真实故障终局保持三项分离验证）；O46（规则实现注册权威、冲突实现拒绝、同类新实例放行与 `rule_impl` 绑定）、O47（参与者/客体反向完整性、`identity_params` 与两类非身份声明）、O48（部分出现条件不进共同摘要、预算不足整体前提 `None` 而局部判断保留）；复审追加 O49（引擎拒绝普通 `AnalysisContext`、普通旧上下文先跑宽松规则不影响 PR07、`_ctx` 替换防护）、O50（显式 `registry` 与 `event_rules` 实现冲突构造即拒、求值前零预算拦截、旧记录 `require_current` 拒绝）；后续补 O51（`ctx.fork` 保留 `OpportunityContext` 子类与 `_pr07_rule_impls`，子上下文可直接交给 `OpportunityEngine` 使用且规则表与父隔离，普通 `AnalysisContext.fork` 仍返回基类）、O52（PR07 单一登记严格性正对照：同身份异实现仍抛 `RuleConflictError`、同实现新实例复用唯一引擎缓存）。
 
 文档入口：本 README 为模块功能底账与维护入口；完整测试纪律与 CI 分级见仓库根 `CONTRIBUTING.md` 第 4 节。
