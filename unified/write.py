@@ -17,6 +17,7 @@ from store.parse import FRONTMATTER_RE, ID_RE, parse_text
 
 from unified.audit import run_unified
 from unified.author import (
+    author_body,
     card_from_bytes,
     locate_card_entry,
     read_author_card,
@@ -52,7 +53,8 @@ def _errors(findings) -> list:
 def create_entry(root: Path, type_: str | None, title: str | None,
                  entry_id: str | None, *, fields: dict | None = None,
                  author: str | None = None, load_bearing: bool = False,
-                 layer: str | None = None, body: str | None = None) -> WriteResult:
+                 layer: str | None = None, body: str | None = None,
+                 preserve_body: bool = False) -> WriteResult:
     """建卡：任意合法 type；CA 五类默认治理字段，其余类型只写 id/title/type。"""
     root = Path(root)
     if not isinstance(type_, str) or not ID_RE.match(type_):
@@ -94,7 +96,9 @@ def create_entry(root: Path, type_: str | None, title: str | None,
         text = ("---\n"
                 + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
                 + "---\n")
-        if isinstance(body, str) and body.strip():
+        if preserve_body and isinstance(body, str):
+            text += "\n" + body.replace("\r\n", "\n").replace("\r", "\n") + "\n"
+        elif isinstance(body, str) and body.strip():
             text += "\n" + body.strip() + "\n"
         else:
             # 与旧格式建卡一致：不传正文就留占位提示
@@ -319,7 +323,8 @@ def _field_dump_lines(key: str, value) -> list[str]:
 
 
 def _build_candidate_text(text: str, nl: str, rel: str, before, want_meta: dict,
-                          body_given: bool, new_body, meta_updates: dict | None = None) -> tuple[str | None, str | None]:
+                          body_given: bool, new_body, meta_updates: dict | None = None,
+                          *, preserve_body: bool = False) -> tuple[str | None, str | None]:
     """一次拼出完整候选文件并自检：仅改正文时头部字节原样复用，改元数据只做目标键行段最小拼接。"""
     match = FRONTMATTER_RE.match(text)
     if match is None:
@@ -332,7 +337,9 @@ def _build_candidate_text(text: str, nl: str, rel: str, before, want_meta: dict,
 
     body_text = None
     if body_given:
-        body_text = (new_body or "").strip().replace("\r\n", "\n").replace("\n", nl)
+        value = new_body if preserve_body else (new_body or "").strip()
+        norm_expect = value.replace("\r\n", "\n").replace("\r", "\n")
+        body_text = norm_expect.replace("\n", nl)
 
     if not meta_updates:
         # 仅改正文：开场围栏到闭合围栏整段（含全部注释、行尾与键顺序）逐字节不动
@@ -352,8 +359,7 @@ def _build_candidate_text(text: str, nl: str, rel: str, before, want_meta: dict,
     if parsed.parse_error or parsed.duplicate_keys or parsed.meta != want_meta:
         return None, "写入自检失败（改后的内容与预期不一致），拒绝写入磁盘"
     if body_given:
-        norm_expect = (new_body or "").strip().replace("\r\n", "\n").replace("\r", "\n")
-        norm_got = parsed.body.strip().replace("\r\n", "\n").replace("\r", "\n")
+        norm_got = author_body(parsed.body) if preserve_body else parsed.body.strip().replace("\r\n", "\n").replace("\r", "\n")
         if norm_got != norm_expect:
             return None, "写入自检失败（正文读回与预期不一致），拒绝写入磁盘"
     elif parsed.body != before.body:
@@ -579,8 +585,10 @@ def author_create_card(root: Path, data: dict) -> AuthorWriteResult:
         return _author_error(400, "invalid_type", f"type={type_!r} 不支持（作者建卡限 background 与 character）")
     if not isinstance(title, str) or not title.strip():
         return _author_error(400, "invalid_title", "title 必须是非空字符串")
-    if not isinstance(body, str) or not body.strip():
-        return _author_error(400, "empty_body", "初次保存正文必须非空（避免产生「正文 200 字起步」占位文字）")
+    if not isinstance(body, str):
+        return _author_error(400, "invalid_body", "body 必须是字符串")
+    if type_ == "background" and not body.strip():
+        return _author_error(400, "empty_body", "新建背景时正文不能为空")
     if "claims" in data:
         claim_err = validate_claims(data["claims"])
         if claim_err:
@@ -591,14 +599,14 @@ def author_create_card(root: Path, data: dict) -> AuthorWriteResult:
         if any(e.id == entry_id for e in sources.raw_entries):
             return _author_error(409, "id_exists", f"ID `{entry_id}` 已被现有卡片使用，拒绝覆盖")
         fields = {"x-oc-claims": data["claims"]} if "claims" in data else None
-        result = create_entry(root, type_, title, entry_id, fields=fields, body=body)
+        result = create_entry(root, type_, title, entry_id, fields=fields, body=body, preserve_body=True)
         if result.code == 0:
             card, err = read_author_card(root, entry_id)
             if card is None:
                 return _author_error(500, "write_verify_failed",
                                      f"建卡后读回失败：{(err or (0, {}))[1].get('error')}")
             want_claims = data["claims"] if "claims" in data else []
-            if card["title"] != title or card["body"] != body.strip() or card["claims"] != want_claims:
+            if card["title"] != title or card["body"] != body.replace("\r\n", "\n").replace("\r", "\n") or card["claims"] != want_claims:
                 return _author_error(409, "write_conflict",
                                      "建卡后文件被外部改动，读回内容不是本次候选，未当作本次成功")
             return AuthorWriteResult(201, "created", {"ok": True, **card})
@@ -677,7 +685,7 @@ def author_update_card(root: Path, entry_id: str, data: dict) -> AuthorWriteResu
             want["x-oc-claims"] = data["claims"]
         candidate, problem = _build_candidate_text(
             text, nl, entry.rel, before, want, "body" in data, data.get("body"),
-            meta_updates=meta_updates)
+            meta_updates=meta_updates, preserve_body=True)
         if problem is not None:
             code = "unsafe_frontmatter" if "保留注释" in problem or "行段" in problem or "顶层行首" in problem else "self_check_failed"
             return _author_error(422 if code == "unsafe_frontmatter" else 500, code, problem)

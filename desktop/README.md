@@ -73,3 +73,5 @@ npx @tauri-apps/cli@2.13.1 build --bundles deb
 - 桌面壳没有进 CI（runner 需要 webkit2gtk 等系统依赖）；改动后按上面的本地验证命令跑。
 - `prepare_runtime.py` 默认取 python-build-standalone 的 latest；正式打包请用 `--pbs-tag` 固定发行、
   `--sha256` 校验下载资产（不给 `--sha256` 时脚本会打印实际哈希，但不做校验）。
+
+My World 新建调用 `init --unified --name 名称 目标目录`，同名目录拒绝覆盖，旧库不会自动迁移。

@@ -420,7 +420,7 @@ fn create_world(app: tauri::AppHandle, parent: String, name: String) -> Result<S
     }
     let rt = resolve_runtime_with(app.path().resource_dir().ok())?;
     let mut cmd = Command::new(&rt.python);
-    cmd.arg(&rt.cli).arg("init").arg(&target);
+    cmd.arg(&rt.cli).args(["init", "--unified", "--name", name]).arg(&target);
     cmd.current_dir(&rt.workdir);
     apply_python_env(&mut cmd, &rt);
     cmd.stdin(Stdio::null())

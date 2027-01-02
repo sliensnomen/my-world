@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
 from store import write as store_write
@@ -28,6 +29,11 @@ def decode_text(data: bytes) -> tuple[str, str]:
     return raw.decode("utf-8"), bom
 
 
+def author_body(raw: str) -> str:
+    """编辑视图只去掉约定的一对排版换行，保留缩进和额外空行。"""
+    return raw.replace("\r\n", "\n").replace("\r", "\n").removeprefix("\n").removesuffix("\n")
+
+
 def card_from_bytes(data: bytes, rel: str) -> dict:
     text, _ = decode_text(data)
     parsed = parse_text(text, rel)
@@ -39,7 +45,7 @@ def card_from_bytes(data: bytes, rel: str) -> dict:
         "id": meta.get("id"),
         "type": meta.get("type"),
         "title": meta.get("title"),
-        "body": parsed.body.strip(),
+        "body": author_body(parsed.body),
         "revision": card_revision(data),
         "claims": claims,
         "path": rel,
@@ -136,13 +142,16 @@ def validate_claims(claims) -> str | None:
 
 
 def _claim_line_and_count(text: str, rel_body: str, quote: str) -> tuple[int, int]:
-    disp = rel_body.strip()
-    count = disp.count(quote) if (quote and quote.strip()) else 0
+    disp = rel_body
+    count = 0
+    if quote.strip() and quote in disp:
+        count = sum(1 for _ in re.finditer("(?=" + re.escape(quote) + ")", disp))
     line = 1
     if count == 1 and disp:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
         m = FRONTMATTER_RE.match(text)
         body_start = m.end() if m else 0
-        base_off = text.find(disp, body_start)
+        base_off = body_start + int(text.startswith("\n", body_start))
         rel_off = disp.find(quote)
         if base_off >= 0 and rel_off >= 0:
             line = 1 + text.count("\n", 0, base_off + rel_off)
@@ -174,7 +183,7 @@ def analyze_claims(sources) -> tuple[list[dict], list[dict], dict]:
         except (OSError, UnicodeDecodeError):
             continue
         parsed = parse_text(text, e.rel)
-        body = parsed.body.strip()
+        body = author_body(parsed.body)
         for idx, claim in enumerate(raw_claims):
             total += 1
             if not isinstance(claim, dict):
