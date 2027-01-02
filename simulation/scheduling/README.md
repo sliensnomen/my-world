@@ -110,8 +110,8 @@ report = runner.run_until(4, budget=200)   # 作者只调用这一次；运行�
 - 独立套件 `simulation/tests/run_scheduling_tests.py`：字面量 `CHECKS` 共 **52 项全部通过**：`Q01–Q09`（模型/纯队列/分级原生守卫 9 项）、`S01–S28`（对应任务书验收表 S01–S28 逐项各 1 个独立可单跑用例 28 项）、`C01–C04`（四个小规模成本实验 4 项）、`R01–R07`（首轮架构审计 R1–R5 独立回归 7 项）、`R08–R10`（第二轮复审 R6–R7 独立回归 3 项）、`R11`（同刻冲突改期预算不变性回归 1 项）。调度器 AST 精确预期识别 **52** 个唯一用例；文件内只有一处 `print(f"PASS {name}")`。
 - `tools/check.py case scheduling S01`、`module scheduling`、`fast`、`full` 均已接入，CI 原四个检查名（`canonlint (3.12)`、`canonlint (3.14)`、`classlint (3.12)`、`classlint (3.14)`）不变。`fast` 为 10 套仿真，`full` 为 20 套脚本（canonlint job 19 个 + classlint job 1 个）；O33、P33 的数量断言已更新为 10/20 并保留全部成员核验。
 - 分级实测（最终 `.py` 代码提交 `ecd2d83fc247d55874561931b71dbb5ad7a58334` 上的工作区实测，其后仅 README 文档提交）：
-  - `python3 -B tools/check.py fast`：10 套仿真共 **685 PASS / 0 FAIL**（原 9 套 633 + 调度 52），H71 原规模 `full-100x100`，无替代项、无跳过项。
-  - `python3 -B tools/check.py module scheduling`：6 套（调度 52 + 规划 42 + 动力 102 + 认知 83 + 执行 71 + 历史 119）共 **469 PASS / 0 FAIL**，H71 原规模。
+  - `python3 -B tools/check.py fast`：10 套仿真共 **687 PASS / 0 FAIL**（685 + 本轮止血新增 H115、SG01 各 1 项），H71 原规模 `full-100x100`，无替代项、无跳过项。
+  - `python3 -B tools/check.py module scheduling`：6 套（调度 53 + 规划 42 + 动力 102 + 认知 83 + 执行 71 + 历史 120）共 **471 PASS / 0 FAIL**，H71 原规模。
   - 双版本完整 L3（20 套）与 GitHub CI 实测结果记录于本分支 PR 正文（含最终提交 SHA 与 run 链接）。
 
 ### S01–S28 实际结果对照摘要

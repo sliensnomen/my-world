@@ -324,7 +324,7 @@ def check_只读() -> None:
 
 def check_响应头() -> None:
     status, _, headers = get(server_for(WORLD) + "/api/world")
-    assert headers.get("Access-Control-Allow-Origin") == "*", "没有 CORS 头，前端跨端口取不到"
+    assert headers.get("Access-Control-Allow-Origin") is None, "同源服务不应发送通配 CORS（F-05）"
     assert headers.get("Cache-Control") == "no-store", "不能缓存：改了 Markdown 要立刻看到"
     assert "application/json" in headers.get("Content-Type", ""), "Content-Type 不对"
 
@@ -881,7 +881,7 @@ def check_跨源写被挡_同源放行():
             {"Content-Type": "text/plain"})
         assert code == 415, f"非 JSON 写应 415，实际 {code}：{body[:300]}"
 
-        # 4. 预检：可写模式列出 POST，并回显 Origin（不广播 *）
+        # 4. 预检：可写模式列出 POST；跨端口（跨源）预检不回显 ACAO（F-05），同源预检回显精确 Origin
         req = urllib.request.Request(f"{base}/api/entry", method="OPTIONS",
                                      headers={"Origin": "http://127.0.0.1:9999",
                                               "Access-Control-Request-Method": "POST"})
@@ -891,9 +891,16 @@ def check_跨源写被挡_同源放行():
         assert "POST" in hdrs.get("Allow", ""), f"预检 Allow 不含 POST：{hdrs.get('Allow')}"
         assert hdrs.get("Access-Control-Allow-Methods", "").count("POST") == 1, \
             f"预检方法不对：{hdrs.get('Access-Control-Allow-Methods')}"
-        assert hdrs.get("Access-Control-Allow-Origin") == "http://127.0.0.1:9999", \
-            f"预检应回显 Origin：{hdrs.get('Access-Control-Allow-Origin')}"
+        assert hdrs.get("Access-Control-Allow-Origin") is None, \
+            f"跨源预检不应回显 ACAO：{hdrs.get('Access-Control-Allow-Origin')}"
         assert "Origin" in hdrs.get("Vary", ""), "写模式预检缺 Vary: Origin"
+        req_same = urllib.request.Request(f"{base}/api/entry", method="OPTIONS",
+                                          headers={"Origin": f"http://{host}",
+                                                   "Access-Control-Request-Method": "POST"})
+        with urllib.request.urlopen(req_same, timeout=20) as res:
+            same_hdrs = dict(res.headers)
+        assert same_hdrs.get("Access-Control-Allow-Origin") == f"http://{host}", \
+            f"同源预检应回显精确 Origin：{same_hdrs.get('Access-Control-Allow-Origin')}"
 
         # 5. 只读模式：预检不提 POST
         ro_base = server_for(WORLD)
@@ -1210,6 +1217,110 @@ def check_回滚冲突回_409_且不覆盖第三方():
         assert card.read_bytes() == b"third-party", "覆盖或删掉了第三方的更新"
 
 
+def _raw_with_headers(base: str, method: str, path: str, headers: dict, body: bytes = b""):
+    import http.client as _hc
+    u = urllib.parse.urlsplit(base)
+    conn = _hc.HTTPConnection(u.hostname, u.port, timeout=15)
+    try:
+        hdrs = {"Host": f"{u.hostname}:{u.port}", "Connection": "close"}
+        if method == "POST":
+            hdrs["Content-Type"] = "application/json"
+        hdrs.update(headers)
+        conn.request(method, path, body=body or None, headers=hdrs)
+        resp = conn.getresponse()
+        return resp.status, resp.read(), {k.lower(): v for k, v in resp.getheaders()}
+    finally:
+        conn.close()
+
+
+def check_本机Host白名单防重绑定():
+    with tempfile.TemporaryDirectory() as td:
+        world = Path(td) / "host-guard-world"
+        (world / "entries/item").mkdir(parents=True)
+        (world / "entries/item/lamp.md").write_text(
+            "---\nid: lamp\ntitle: 灯\ntype: item\n---\n\n正文\n", encoding="utf-8")
+        srv = serve.make_server(world, "127.0.0.1", 0, quiet=True, writable=True)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        port = srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        try:
+            card_file = world / "entries/item/lamp.md"
+            before = card_file.read_bytes()
+            # DNS 重绑定形态：Host 与 Origin 同为攻击者域名，且指向同一真实端口
+            evil_host = f"rebinding.evil.example:{port}"
+            st_reb, body_reb, _ = _raw_with_headers(
+                base, "POST", "/api/entry",
+                {"Host": evil_host, "Origin": f"http://{evil_host}"},
+                json.dumps({"type": "location", "title": "被重绑定", "id": "evil-rebind"}).encode())
+            assert st_reb == 403, (st_reb, body_reb[:200])
+            assert json.loads(body_reb)["code"] == "forbidden_host", body_reb
+            assert card_file.read_bytes() == before, "DNS 重绑定请求改写了磁盘卡片"
+            assert not list(world.rglob("*evil-rebind*")), "DNS 重绑定请求新建了卡片文件"
+
+            # 伪造 Host 连只读导出和首页也拒绝
+            st_rw, _, _ = _raw_with_headers(base, "GET", "/api/world", {"Host": evil_host})
+            assert st_rw == 403, st_rw
+            st_idx, _, _ = _raw_with_headers(base, "GET", "/", {"Host": evil_host})
+            assert st_idx == 403, st_idx
+
+            # 正常 Host 配跨源 Origin 仍是原有 cross_origin 语义，不被混淆成 Host 错
+            st_co, body_co, _ = _raw_with_headers(
+                base, "POST", "/api/entry/lamp",
+                {"Origin": "http://evil.example"},
+                json.dumps({"updates": {"title": "跨源"}}).encode())
+            assert st_co == 403 and json.loads(body_co)["code"] == "cross_origin", (st_co, body_co)
+            assert card_file.read_bytes() == before
+
+            # 正对照：127.0.0.1、localhost（带不带端口）均正常
+            st_a, _, _ = _raw_with_headers(base, "GET", "/api/world", {"Host": f"localhost:{port}"})
+            assert st_a == 200, st_a
+            st_b, body_b, _ = _raw_with_headers(
+                base, "POST", "/api/entry",
+                {"Host": f"localhost:{port}", "Origin": f"http://localhost:{port}"},
+                json.dumps({"type": "location", "title": "本机新港", "id": "port-local"}).encode())
+            assert st_b == 201, (st_b, body_b)
+            st_c, _, _ = _raw_with_headers(base, "GET", "/api/world", {"Host": "127.0.0.1"})
+            assert st_c == 200, st_c
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+
+
+def check_去通配CORS与首页目录名转义():
+    payload_name = "<img src=x onerror=alert(1)>"
+    with tempfile.TemporaryDirectory() as td:
+        world = Path(td) / payload_name
+        (world / "entries").mkdir(parents=True)
+        (world / "private-notes.txt").write_text("未公开设定-DUMMY-SECRET-CORS", encoding="utf-8")
+        srv = serve.make_server(world, "127.0.0.1", 0, quiet=True, writable=True)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            # 跨源 GET 非隐藏文本与世界导出：不带 ACAO 头（非浏览器直连仍可读属正常 CORS 边界）
+            st_w, _, hw = _raw_with_headers(base, "GET", "/api/world", {"Origin": "https://unrelated.example"})
+            assert st_w == 200 and "access-control-allow-origin" not in hw, (st_w, hw)
+            st_r, br, hr = _raw_with_headers(base, "GET", "/api/raw/private-notes.txt",
+                                             {"Origin": "https://unrelated.example"})
+            assert st_r == 200 and b"DUMMY-SECRET-CORS" in br and "access-control-allow-origin" not in hr
+            # 恶意预检也不回显 ACAO
+            st_o, _, ho = _raw_with_headers(base, "OPTIONS", "/api/entry", {"Origin": "https://evil.example"})
+            assert st_o == 204 and "access-control-allow-origin" not in ho, (st_o, ho)
+            # 正对照：同源预检回显精确同源（或不发 *），Allow 正常
+            st_so, _, hso = _raw_with_headers(base, "OPTIONS", "/api/entry", {"Origin": base})
+            assert st_so == 204 and hso.get("access-control-allow-origin") == base, (st_so, hso)
+            # 首页目录名 HTML 转义
+            st_i, bi, _ = _raw_with_headers(base, "GET", "/", {})
+            text = bi.decode("utf-8")
+            assert st_i == 200 and payload_name not in text, text[:300]
+            assert "&lt;img src=x onerror=alert(1)&gt;" in text
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+
 CHECKS = [
     ("接口给的数据 = CLI 导出的数据", check_world_同_CLI_导出),
     ("两次请求一致，且不漏绝对路径", check_两次请求一致_且没有绝对路径),
@@ -1249,6 +1360,8 @@ CHECKS = [
     ("慢请求体不挡写（读 body 在锁外）", check_慢请求体不挡写),
     ("写审计日志（成功与回滚都记）", check_写审计日志),
     ("回滚冲突回 409 且不覆盖第三方（#77）", check_回滚冲突回_409_且不覆盖第三方),
+("本机 Host 白名单与 DNS 重绑定防护", check_本机Host白名单防重绑定),
+    ("去通配 CORS 与首页目录名转义", check_去通配CORS与首页目录名转义),
 ]
 
 

@@ -350,6 +350,13 @@ def restore_runner(manager, branch, bundle: RunnerCheckpointBundle):
     from .bridge import LegacyBridge
     from .runner import WorldRunner
 
+    cfg_snap = getattr(getattr(bundle, "plan_bundle", None), "config_snapshot", None)
+    rb = cfg_snap.get("review_budget") if hasattr(cfg_snap, "get") else None
+    if rb is not None:
+        raise SchedulingInputError(
+            "字段 review_budget_unsupported 恢复包含非 None review_budget：runner 暂不支持内层半审议预算，"
+            "请在 review_budget=None 下运行与保存，待续审唤醒实现后开放")
+
     _verify_semantics_before_write(manager, branch, bundle)
 
     try:
