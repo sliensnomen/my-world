@@ -630,6 +630,10 @@ def main() -> int:
         if cmd == "init":
             sp.add_argument("root_pos", type=Path, nargs="?", default=None,
                             help="世界仓库目录（位置参数，等价 --root）")
+            sp.add_argument("--unified", action="store_true",
+                            help="在不存在的目标目录新建统一世界（写 world.yaml）；旧 init 默认行为不变")
+            sp.add_argument("--name", default=None,
+                            help="统一世界显示名（仅 --unified 使用，默认取目录名）")
         if cmd == "new":
             # 统一世界允许 flow/moment/shift 等任意合法 type；legacy 由 store.cmd_new 拒绝。
             sp.add_argument("type", nargs="?")
@@ -672,6 +676,19 @@ def main() -> int:
                             help="世界仓库目录（位置参数，等价 --root）")
         a = sp.parse_args(sys.argv[2:])
         if cmd == "init":
+            if a.unified:
+                from unified.write import init_unified_world
+                if a.root_pos is None and a.root == Path("."):
+                    print("error: init --unified 必须显式指定一个尚不存在的新世界目录",
+                          file=sys.stderr)
+                    return 2
+                target = a.root_pos if a.root_pos is not None else a.root
+                ok, err = init_unified_world(target, name=a.name)
+                if not ok:
+                    print(f"error: {err}", file=sys.stderr)
+                    return 2
+                print(f"已创建统一世界：{target}（model: unified，layout: entries）")
+                return 0
             # exe 从这里传进去：store 里算不出「用户敲的 canonlint 在哪」
             exe = shutil.which("canonlint") or str(Path(__file__).resolve())
             return store.cmd_init(a.root_pos or a.root, exe=exe)
